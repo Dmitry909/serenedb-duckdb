@@ -38,6 +38,7 @@ struct DependencyDependent {
 	CatalogEntryInfo entry;
 	//! The type of dependency this is (e.g, blocking, non-blocking, ownership)
 	DependencyDependentFlags flags;
+	subdependency_set_t subdependencies;
 };
 
 //! Every dependency consists of a subject (the entry being depended on) and a dependent (the entry that has the
@@ -94,6 +95,7 @@ public:
 	void RemoveDependencyBetween(CatalogTransaction transaction, CatalogEntry &dependent, CatalogEntry &subject);
 
 	void AddOwnership(CatalogTransaction transaction, CatalogEntry &owner, CatalogEntry &entry);
+	optional_ptr<CatalogEntry> OwnerOf(CatalogTransaction transaction, CatalogEntry &entry);
 
 	//! Get the order of entries needed by EXPORT, the objects with no dependencies are exported first
 	void ReorderEntries(catalog_entry_vector_t &entries);
@@ -112,7 +114,8 @@ private:
 	//! Look up a trigger dependency through the table it is defined on
 	optional_ptr<CatalogEntry> LookupTrigger(CatalogTransaction transaction, SchemaCatalogEntry &schema_entry,
 	                                         const CatalogEntryInfo &info);
-	string CollectDependents(CatalogTransaction transaction, catalog_entry_set_t &entries, CatalogEntryInfo &info);
+	string CollectDependents(CatalogTransaction transaction, catalog_entry_set_t &entries, CatalogEntryInfo &info,
+	                         catalog_entry_set_t &listed);
 	void CleanupDependencies(CatalogTransaction transaction, CatalogEntry &entry);
 
 public:
@@ -128,6 +131,9 @@ public:
 	//! empty path (the entry lives in the catalog root) or if a schema along the path does not exist.
 	optional_ptr<SchemaCatalogEntry> NavigateSchemaPath(CatalogTransaction transaction,
 	                                                    const vector<Identifier> &schema_path);
+	//! Returns the objects that should be dropped alongside the object
+	catalog_entry_map_t<subdependency_set_t> CheckDropDependencies(CatalogTransaction transaction, CatalogEntry &object,
+	                                                               bool cascade);
 
 private:
 	void ReorderEntry(CatalogTransaction transaction, CatalogEntry &entry, catalog_entry_set_t &visited,
@@ -136,10 +142,14 @@ private:
 	void AddObject(CatalogTransaction transaction, CatalogEntry &object, const LogicalDependencyList &dependencies);
 	void VerifyExistence(CatalogTransaction transaction, DependencyEntry &object);
 	void VerifyCommitDrop(CatalogTransaction transaction, VisibilityBound visibility_bound, CatalogEntry &object);
-	//! Returns the objects that should be dropped alongside the object
-	catalog_entry_set_t CheckDropDependencies(CatalogTransaction transaction, CatalogEntry &object, bool cascade);
+	void DropSubDependencies(CatalogTransaction transaction, CatalogEntry &table,
+	                         const subdependency_set_t &subdependencies);
+	void OrderDrop(CatalogTransaction transaction, CatalogEntry &entry,
+	               const catalog_entry_map_t<subdependency_set_t> &to_drop, catalog_entry_set_t &visited,
+	               catalog_entry_vector_t &order);
 	void DropObject(CatalogTransaction transaction, CatalogEntry &object, bool cascade);
 	void AlterObject(CatalogTransaction transaction, CatalogEntry &old_obj, CatalogEntry &new_obj, AlterInfo &info);
+	void RenameSchema(CatalogTransaction transaction, CatalogEntry &old_schema, CatalogEntry &new_schema);
 
 private:
 	void RemoveDependency(CatalogTransaction transaction, const DependencyInfo &info);
