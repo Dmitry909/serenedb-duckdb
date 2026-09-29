@@ -332,6 +332,8 @@ public:
 			compression_buffer[compression_buffer_idx] = value;
 			minimum = MinValue<T>(minimum, value);
 			maximum = MaxValue<T>(maximum, value);
+		} else if constexpr (!std::is_same_v<OP, EmptyBitpackingWriter>) {
+			compression_buffer[compression_buffer_idx] = T(0);
 		}
 
 		compression_buffer_idx++;
@@ -1084,57 +1086,176 @@ void BitpackingScan(ColumnSegment &segment, ColumnScanState &state, idx_t scan_c
 //===--------------------------------------------------------------------===//
 // Fetch
 //===--------------------------------------------------------------------===//
-template <class T, class T_U = typename MakeUnsigned<T>::type>
-void BitpackingFetchRow(ColumnSegment &segment, ColumnFetchState &state, row_t row_id, Vector &result,
-                        idx_t result_idx) {
-	D_ASSERT(row_id >= 0);
-	auto row_index = NumericCast<idx_t>(row_id);
-	D_ASSERT(row_index < segment.count);
-	auto &buffer_manager = BufferManager::GetBufferManager(segment.GetDatabase());
-	auto handle = buffer_manager.Pin(state.context, segment.GetBlockHandle());
-	BitpackingScanState<T> scan_state(std::move(handle), segment);
-	scan_state.Skip(row_index);
+template <class T, class T_S = typename MakeSigned<T>::type, class T_U = typename MakeUnsigned<T>::type>
+struct BitpackingFetchState : public SegmentScanState {
+	using Group = typename BitpackingScanState<T>::CurrentGroup;
+	static constexpr idx_t ALGORITHM_GROUP_SIZE = BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
+	static constexpr idx_t ALGORITHM_GROUPS = BITPACKING_METADATA_GROUP_SIZE / ALGORITHM_GROUP_SIZE;
 
-	if (!scan_state.HasCurrentGroup()) {
-		ThrowBitpackingReadPastEnd();
+	BitpackingFetchState(BufferHandle handle, ColumnSegment &segment) : scan_state(std::move(handle), segment) {
 	}
-	auto &group = scan_state.GetCurrentGroup();
-	D_ASSERT(!group.AtEnd());
+
+	Group &LoadGroup(idx_t group_index) {
+		if (group_index != current_group) {
+			current = scan_state.ReadGroup(group_index);
+			current_group = group_index;
+			decoded_algorithm_group = DConstants::INVALID_INDEX;
+			known_current_starts = 0;
+		}
+		return current;
+	}
+
+	T FetchValue(Group &group, idx_t offset_in_group) {
+		const auto algorithm_group = offset_in_group / ALGORITHM_GROUP_SIZE;
+		if (group.metadata.mode == BitpackingMode::DELTA_FOR) {
+			uint8_t *known;
+			auto starts = StartsUpTo(group, algorithm_group, known);
+			return static_cast<T>(static_cast<T_U>(starts[algorithm_group]) +
+			                      DeltaSum(group, algorithm_group, offset_in_group % ALGORITHM_GROUP_SIZE + 1));
+		}
+		D_ASSERT(group.metadata.mode == BitpackingMode::FOR);
+		T_U value = 0;
+		if (group.width > 0) {
+			group.offset = offset_in_group;
+			value = static_cast<T_U>(BitpackingPrimitives::UnPackValue<T>(
+			    group.GetAlgorithmGroup().data(), offset_in_group % ALGORITHM_GROUP_SIZE, group.width));
+		}
+		return static_cast<T>(value + static_cast<T_U>(group.frame_of_reference));
+	}
+
+	void Decode(Group &group, idx_t algorithm_group) {
+		if (decoded_algorithm_group == algorithm_group) {
+			return;
+		}
+		if (group.metadata.mode != BitpackingMode::DELTA_FOR) {
+			DecodeAlgorithmGroup(group, algorithm_group, T(0));
+			return;
+		}
+		uint8_t *known;
+		auto starts = StartsUpTo(group, algorithm_group, known);
+		DecodeAlgorithmGroup(group, algorithm_group, starts[algorithm_group]);
+		if (*known == algorithm_group + 1) {
+			starts[*known] = scan_state.decompression_buffer[ALGORITHM_GROUP_SIZE - 1];
+			(*known)++;
+		}
+	}
+
+	BitpackingScanState<T> scan_state;
+	idx_t calls = 0;
+	Group current;
+	idx_t current_group = DConstants::INVALID_INDEX;
+	idx_t decoded_algorithm_group = DConstants::INVALID_INDEX;
+	idx_t previous_row = DConstants::INVALID_INDEX;
+	uint8_t known_current_starts = 0;
+	vector<T> block_starts;
+	vector<uint8_t> known_block_starts;
+	T current_starts[ALGORITHM_GROUPS + 1];
+
+	static constexpr idx_t DECODE_DISTANCE = ALGORITHM_GROUP_SIZE / 4;
+
+	static bool Near(idx_t row, idx_t other) {
+		return other != DConstants::INVALID_INDEX && row / ALGORITHM_GROUP_SIZE == other / ALGORITHM_GROUP_SIZE &&
+		       (row > other ? row - other : other - row) <= DECODE_DISTANCE;
+	}
+
+private:
+	T *StartsUpTo(Group &group, idx_t algorithm_group, uint8_t *&known) {
+		T *starts = current_starts;
+		known = &known_current_starts;
+		if (calls > 1) {
+			if (block_starts.empty()) {
+				block_starts.resize(scan_state.group_count * (ALGORITHM_GROUPS + 1));
+				known_block_starts.resize(scan_state.group_count, 0);
+			}
+			starts = block_starts.data() + group.index * (ALGORITHM_GROUPS + 1);
+			known = &known_block_starts[group.index];
+		}
+		if (*known == 0) {
+			starts[0] = group.delta_offset;
+			*known = 1;
+		}
+		while (*known <= algorithm_group) {
+			starts[*known] = static_cast<T>(static_cast<T_U>(starts[*known - 1]) +
+			                                DeltaSum(group, *known - 1, ALGORITHM_GROUP_SIZE));
+			(*known)++;
+		}
+		return starts;
+	}
+
+	T_U DeltaSum(Group &group, idx_t algorithm_group, idx_t count) {
+		group.offset = algorithm_group * ALGORITHM_GROUP_SIZE;
+		T unpacked[ALGORITHM_GROUP_SIZE];
+		group.UnpackAlgorithmGroup(unpacked, true);
+		auto deltas = reinterpret_cast<const T_U *>(unpacked);
+		T_U sum = static_cast<T_U>(group.frame_of_reference) * static_cast<T_U>(count);
+		for (idx_t i = 0; i < count; i++) {
+			sum += deltas[i];
+		}
+		return sum;
+	}
+
+	void DecodeAlgorithmGroup(Group &group, idx_t algorithm_group, T block_start) {
+		group.offset = algorithm_group * ALGORITHM_GROUP_SIZE;
+		// FOR residuals are non-negative.
+		group.UnpackAlgorithmGroup(scan_state.decompression_buffer, true);
+		unsafe_array_ptr<T_S> values(reinterpret_cast<T_S *>(scan_state.decompression_buffer), ALGORITHM_GROUP_SIZE);
+		ApplyFrameOfReference<T_S>(values, static_cast<T_S>(group.frame_of_reference));
+		if (group.metadata.mode == BitpackingMode::DELTA_FOR) {
+			DeltaDecode<T_S>(values, static_cast<T_S>(block_start));
+		}
+		decoded_algorithm_group = algorithm_group;
+	}
+};
+
+template <class T, class T_U = typename MakeUnsigned<T>::type>
+void BitpackingFetchRows(ColumnSegment &segment, ColumnFetchState &state, const idx_t *rows, idx_t count,
+                         Vector &result, const SelectionVector &result_sel, idx_t result_offset) {
+	using FetchState = BitpackingFetchState<T>;
+	auto &fetch_state = state.GetOrCreateSegmentState<FetchState>(segment, [&] {
+		auto &buffer_manager = BufferManager::GetBufferManager(segment.GetDatabase());
+		return make_uniq<FetchState>(buffer_manager.Pin(state.context, segment.GetBlockHandle()), segment);
+	});
+
+	fetch_state.calls++;
 
 	D_ASSERT(result.GetVectorType() == VectorType::FLAT_VECTOR);
 	T *result_data = FlatVector::GetDataMutable<T>(result);
-	T *current_result_ptr = result_data + result_idx;
+	for (idx_t i = 0; i < count; i++) {
+		auto offset_in_group = rows[i] % BITPACKING_METADATA_GROUP_SIZE;
+		auto &group = fetch_state.LoadGroup(rows[i] / BITPACKING_METADATA_GROUP_SIZE);
+		D_ASSERT(offset_in_group < group.count);
 
-	if (group.metadata.mode == BitpackingMode::CONSTANT) {
-		*current_result_ptr = group.constant;
-		return;
+		T *current_result_ptr = result_data + result_offset + result_sel.get_index(i);
+
+		if (group.metadata.mode == BitpackingMode::CONSTANT) {
+			*current_result_ptr = group.constant;
+			continue;
+		}
+
+		if (group.metadata.mode == BitpackingMode::CONSTANT_DELTA) {
+			// Operands read from disk can contain any T value, so use defined wrapping.
+			idx_t multiplier = offset_in_group;
+			*current_result_ptr = static_cast<T>((static_cast<T_U>(group.constant) * multiplier) +
+			                                     static_cast<T_U>(group.frame_of_reference));
+			continue;
+		}
+
+		D_ASSERT(group.metadata.mode == BitpackingMode::FOR || group.metadata.mode == BitpackingMode::DELTA_FOR);
+
+		auto algorithm_group = offset_in_group / FetchState::ALGORITHM_GROUP_SIZE;
+		if (fetch_state.decoded_algorithm_group != algorithm_group) {
+			auto previous_row = fetch_state.previous_row;
+			fetch_state.previous_row = rows[i];
+			if (!FetchState::Near(rows[i], previous_row) &&
+			    (i + 1 == count || !FetchState::Near(rows[i], rows[i + 1]))) {
+				*current_result_ptr = fetch_state.FetchValue(group, offset_in_group);
+				continue;
+			}
+		}
+		fetch_state.Decode(group, algorithm_group);
+		*current_result_ptr =
+		    fetch_state.scan_state.decompression_buffer[offset_in_group % FetchState::ALGORITHM_GROUP_SIZE];
 	}
-
-	if (group.metadata.mode == BitpackingMode::CONSTANT_DELTA) {
-		// Operands read from disk can contain any T value, so use defined wrapping.
-		idx_t multiplier = group.offset;
-		*current_result_ptr = static_cast<T>((static_cast<T_U>(group.constant) * multiplier) +
-		                                     static_cast<T_U>(group.frame_of_reference));
-		return;
-	}
-
-	D_ASSERT(group.metadata.mode == BitpackingMode::FOR || group.metadata.mode == BitpackingMode::DELTA_FOR);
-
-	idx_t offset_in_compression_group = group.offset % BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
-
-	// FOR residuals are non-negative.
-	bool skip_sign_extend = true;
-
-	group.UnpackAlgorithmGroup(scan_state.decompression_buffer, skip_sign_extend);
-
-	// Use unsigned arithmetic to avoid signed overflow on corrupt data.
-	T_U value = static_cast<T_U>(scan_state.decompression_buffer[offset_in_compression_group]);
-	value += static_cast<T_U>(group.frame_of_reference);
-
-	if (group.metadata.mode == BitpackingMode::DELTA_FOR) {
-		value += static_cast<T_U>(group.delta_offset);
-	}
-	*current_result_ptr = static_cast<T>(value);
 }
 
 template <class T>
@@ -1352,7 +1473,7 @@ CompressionFunction GetBitpackingFunction(PhysicalType data_type) {
 	    CompressionType::COMPRESSION_BITPACKING, data_type, BitpackingInitAnalyze<T>, BitpackingAnalyze<T>,
 	    BitpackingFinalAnalyze<T>, BitpackingInitCompression<T, WRITE_STATISTICS>,
 	    BitpackingCompress<T, WRITE_STATISTICS>, BitpackingFinalizeCompress<T, WRITE_STATISTICS>, BitpackingInitScan<T>,
-	    BitpackingScan<T>, BitpackingScanPartial<T>, BitpackingFetchRow<T>, BitpackingSkip<T>);
+	    BitpackingScan<T>, BitpackingScanPartial<T>, BitpackingFetchRows<T>, BitpackingSkip<T>);
 	bitpacking.filter = BitpackingFilter<T>;
 	bitpacking.get_segment_info = BitpackingGetSegmentInfo<T>;
 	return bitpacking;
