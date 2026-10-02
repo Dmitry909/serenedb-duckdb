@@ -19,6 +19,7 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/parser/tableref/match_recognize_ref.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/query_node.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/result_modifier.hpp"
@@ -230,8 +231,11 @@ class Binder : public enable_shared_from_this<Binder> {
 public:
 	DUCKDB_API static shared_ptr<Binder> CreateBinder(ClientContext &context, optional_ptr<Binder> parent = nullptr,
 	                                                  BinderType binder_type = BinderType::REGULAR_BINDER);
-	static vector<reference<TableCatalogEntry>> TruncateReferencingTables(ClientContext &context,
-	                                                                      TableCatalogEntry &table);
+	static vector<QualifiedName> TruncateIdentitySequences(ClientContext &context, TableCatalogEntry &table);
+	static bool DefaultNamesSequence(const ColumnDefinition &column, const QualifiedName &sequence,
+	                                 const IdentifierEquality &equals);
+	static Identifier FreeSequenceName(CatalogTransaction transaction, SchemaCatalogEntry &schema,
+	                                   const Identifier &table, const Identifier &column);
 
 	//! The client context
 	ClientContext &context;
