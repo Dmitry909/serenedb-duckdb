@@ -660,6 +660,23 @@
         "default_value": "ALL_ERRORS_INVALIDATE_TRANSACTION"
     },
     {
+        "name": "default_transaction_isolation",
+        "description": "Sets the transaction isolation level of each new transaction.",
+        "type": "ENUM<TransactionIsolationLevel>",
+        "default_scope": "local",
+        "default_value": "repeatable read",
+        "custom_implementation": [
+            "set"
+        ]
+    },
+    {
+        "name": "default_transaction_read_only",
+        "description": "Sets the default read-only status of new transactions.",
+        "type": "BOOLEAN",
+        "default_scope": "local",
+        "default_value": "false"
+    },
+    {
         "name": "delim_join_as_cte",
         "description": "Rewrite delim joins to materialized CTEs during dependent join flattening.",
         "type": "BOOLEAN",
@@ -790,17 +807,6 @@
         "type": "BOOLEAN",
         "default_scope": "global",
         "default_value": "false"
-    },
-    {
-        "name": "enable_object_cache",
-        "description": "Deprecated legacy setting, does nothing.",
-        "type": "BOOLEAN",
-        "default_scope": "global",
-        "default_value": "false",
-        "on_callbacks": [
-            "set"
-        ],
-        "is_deprecated": true
     },
     {
         "name": "enable_optimistic_write",
@@ -1319,13 +1325,6 @@
         "default_value": "100"
     },
     {
-        "name": "password",
-        "description": "The password to use. Kept for legacy compatibility.",
-        "type": "VARCHAR",
-        "default_scope": "global",
-        "default_value": ""
-    },
-    {
         "name": "perfect_ht_threshold",
         "description": "Threshold in bytes for when to use a perfect hash table.",
         "type": "UBIGINT",
@@ -1565,14 +1564,11 @@
         "custom_implementation": true
     },
     {
-        "name": "username",
-        "description": "The username to use. Kept for legacy compatibility.",
-        "type": "VARCHAR",
-        "default_scope": "global",
-        "default_value": "",
-        "aliases": [
-            "user"
-        ]
+        "name": "transaction_isolation",
+        "description": "Sets the current transaction's isolation level.",
+        "type": "ENUM<TransactionIsolationLevel>",
+        "scope": "local",
+        "custom_implementation": true
     },
     {
         "name": "vacuum_rebuild_indexes",
