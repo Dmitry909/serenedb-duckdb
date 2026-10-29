@@ -1,4 +1,7 @@
 #include "duckdb/storage/table/table_index_list.hpp"
+
+#include <absl/cleanup/cleanup.h>
+
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/catalog/catalog.hpp"
 
@@ -83,11 +86,11 @@ TableIndexList::~TableIndexList() {
 }
 
 shared_ptr<IndexEntry> TableIndexList::AddIndex(unique_ptr<Index> index, idx_t index_oid,
-                                                const ConstraintCheckMode check_mode) {
+                                                const ConstraintCheckMode check_mode, transaction_t built_through) {
 	D_ASSERT(index);
 	D_ASSERT(index_oid != DConstants::INVALID_INDEX);
 	annotated_lock_guard lock(index_entries_lock);
-	auto index_entry = make_shared_ptr<IndexEntry>(std::move(index), index_oid, check_mode);
+	auto index_entry = make_shared_ptr<IndexEntry>(std::move(index), index_oid, check_mode, built_through);
 	if (index_entry->GetBindState() != IndexBindState::BOUND) {
 		unbound_count++;
 	}
@@ -198,6 +201,16 @@ bool TableIndexList::HasUniqueIndexes() const {
 	annotated_lock_guard lock(index_entries_lock);
 	for (const auto &entry : index_entries) {
 		if (entry->IsUnique()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool TableIndexList::HasDeleteIndexes() const {
+	annotated_lock_guard lock(index_entries_lock);
+	for (const auto &entry : index_entries) {
+		if (entry->IsUnique() || entry->IsForeign()) {
 			return true;
 		}
 	}
@@ -414,8 +427,21 @@ void TableIndexList::Bind(ClientContext &context, DataTableInfo &table_info, con
 	while (true) {
 		shared_ptr<IndexEntry> index_entry;
 		for (auto &entry : index_entries) {
-			if (entry->GetBindState() != IndexBindState::BOUND &&
-			    (!index_type || entry->GetIndexType() == *index_type)) {
+			if (entry->GetBindState() == IndexBindState::BOUND) {
+				continue;
+			}
+			bool should_bind;
+			if (index_type) {
+				should_bind = entry->GetIndexType() == *index_type;
+			} else {
+				// Implicit "bind all" pass: skip index types that opt out of it
+				// (bound explicitly by name once their dependencies are ready).
+				// Keeps external indexes (e.g. serenedb's inverted index) from
+				// being bound during an ALTER-driven rebuild / WAL replay.
+				auto idx_type = context.db->config.GetIndexTypes().FindByName(entry->GetIndexType());
+				should_bind = !(idx_type && idx_type->defer_implicit_bind);
+			}
+			if (should_bind) {
 				index_entry = entry;
 				break;
 			}
@@ -439,6 +465,10 @@ void TableIndexList::Bind(ClientContext &context, DataTableInfo &table_info, con
 		} else {
 			throw InternalException("index entry bind state cannot be BOUND here");
 		}
+		absl::Cleanup unbind = [&]() noexcept {
+			lock.lock();
+			index_entry->SetBindState(IndexBindState::UNBOUND);
+		};
 
 		// Create a binder to bind this index.
 		auto binder = Binder::CreateBinder(context);
@@ -463,6 +493,7 @@ void TableIndexList::Bind(ClientContext &context, DataTableInfo &table_info, con
 
 		// Commit the bound index to the index entry.
 		lock.lock();
+		std::move(unbind).Cancel();
 		auto current_entry = std::find(index_entries.begin(), index_entries.end(), index_entry);
 		if (current_entry == index_entries.end()) {
 			continue;
@@ -517,6 +548,19 @@ unordered_set<column_t> TableIndexList::GetIndexedColumns() const {
 	return column_ids;
 }
 
+unordered_set<column_t> TableIndexList::GetRemovalColumns() const {
+	annotated_lock_guard lock(index_entries_lock);
+	unordered_set<column_t> column_ids;
+	for (const auto &entry : index_entries) {
+		auto index_info = entry->GetStorageInfo();
+		if (unbound_count == 0 && !index_info.removal_needs_column_values) {
+			continue;
+		}
+		column_ids.insert(index_info.column_set.begin(), index_info.column_set.end());
+	}
+	return column_ids;
+}
+
 vector<unordered_set<column_t>> TableIndexList::GetConflictTargetColumns(const ConflictInfo &conflict_info) const {
 	annotated_lock_guard lock(index_entries_lock);
 	vector<unordered_set<column_t>> result;
@@ -532,12 +576,12 @@ vector<unordered_set<column_t>> TableIndexList::GetConflictTargetColumns(const C
 	return result;
 }
 
-unordered_set<column_t> TableIndexList::GetUniqueIndexColumns() const {
+unordered_set<column_t> TableIndexList::GetDeleteIndexColumns() const {
 	annotated_lock_guard lock(index_entries_lock);
 	unordered_set<column_t> result;
 	for (const auto &entry : index_entries) {
 		auto index_info = entry->GetStorageInfo();
-		if (!index_info.is_unique) {
+		if (!index_info.is_unique && !index_info.is_foreign) {
 			continue;
 		}
 		result.insert(index_info.column_set.begin(), index_info.column_set.end());
@@ -551,11 +595,16 @@ IndexSerializationResult TableIndexList::SerializeToDisk(QueryContext context, c
 	IndexSerializationResult result;
 
 	result.owned_infos.reserve(index_entries.size());
-	for (const auto &entry : index_entries) {
-		auto storage_info = entry->SerializeToDisk(context, info.options);
-		D_ASSERT(!storage_info.name.empty());
-		result.owned_infos.push_back(std::move(storage_info));
-		result.ordered_infos.push_back(result.owned_infos.back());
+	for (const bool constraint_indexes : {true, false}) {
+		for (const auto &entry : index_entries) {
+			if (info.constraint_index_oids.contains(entry->GetIndexOid()) != constraint_indexes) {
+				continue;
+			}
+			auto storage_info = entry->SerializeToDisk(context, info.options);
+			D_ASSERT(!storage_info.name.empty());
+			result.owned_infos.push_back(std::move(storage_info));
+			result.ordered_infos.push_back(result.owned_infos.back());
+		}
 	}
 
 	return result;
