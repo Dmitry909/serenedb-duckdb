@@ -69,7 +69,10 @@
 
 namespace duckdb {
 
-Optimizer::Optimizer(Binder &binder, ClientContext &context) : context(context), binder(binder), rewriter(context) {
+Optimizer::Optimizer(Binder &binder, ClientContext &context)
+    : context(context), binder(binder), rewriter(context),
+      enable_optimizer(Settings::Get<EnableOptimizerSetting>(context)),
+      optimizer_extensions(OptimizerExtension::Iterate(context)) {
 	rewriter.rules.push_back(make_uniq<ConstantOrderNormalizationRule>(rewriter));
 	rewriter.rules.push_back(make_uniq<ConstantFoldingRule>(rewriter));
 	rewriter.rules.push_back(make_uniq<StructExtractStructPackFoldingRule>(rewriter));
@@ -123,7 +126,11 @@ ClientContext &Optimizer::GetContext() {
 }
 
 bool Optimizer::OptimizerDisabled(OptimizerType type) {
-	return OptimizerDisabled(context, type);
+	if (!enable_optimizer) {
+		// all optimizers are disabled
+		return true;
+	}
+	return OptimizerDisabledInternal(context, type);
 }
 
 bool Optimizer::OptimizerDisabled(ClientContext &context_p, OptimizerType type) {
@@ -131,8 +138,16 @@ bool Optimizer::OptimizerDisabled(ClientContext &context_p, OptimizerType type) 
 		// all optimizes are disabled
 		return true;
 	}
+	return OptimizerDisabledInternal(context_p, type);
+}
+
+bool Optimizer::OptimizerDisabledInternal(ClientContext &context_p, OptimizerType type) {
+	auto &client_config = ClientConfig::GetConfig(context_p);
+	if (client_config.has_disabled_optimizers) {
+		return client_config.disabled_optimizers.contains(type);
+	}
 	auto &config = DBConfig::GetConfig(context_p);
-	return config.options.disabled_optimizers.find(type) != config.options.disabled_optimizers.end();
+	return config.options.disabled_optimizers.contains(type);
 }
 
 void Optimizer::RunOptimizer(OptimizerType type, const std::function<void()> &callback) {
@@ -146,9 +161,12 @@ void Optimizer::RunOptimizer(OptimizerType type, const std::function<void()> &ca
 	}
 	auto &profiler = QueryProfiler::Get(context);
 	{
-		auto optimizer_timer = profiler.StartTimerInternal("optimizer." + StringUtil::Lower(EnumUtil::ToString(type)));
+		MetricsTimer optimizer_timer;
+		if (profiler.IsEnabled()) {
+			optimizer_timer = profiler.StartTimerInternal("optimizer." + StringUtil::Lower(EnumUtil::ToString(type)));
+		}
 		// Fire anchored Before-rules registered for this built-in pass.
-		for (auto &ext : OptimizerExtension::Iterate(context)) {
+		for (auto &ext : optimizer_extensions) {
 			if (!ext.rule || ext.anchor != type || ext.where != OptimizerHookPosition::Before) {
 				continue;
 			}
@@ -160,7 +178,7 @@ void Optimizer::RunOptimizer(OptimizerType type, const std::function<void()> &ca
 		}
 		callback();
 		// Fire anchored After-rules registered for this built-in pass.
-		for (auto &ext : OptimizerExtension::Iterate(context)) {
+		for (auto &ext : optimizer_extensions) {
 			if (!ext.rule || ext.anchor != type || ext.where != OptimizerHookPosition::After) {
 				continue;
 			}
@@ -240,7 +258,7 @@ static bool CTEContainsDML(const LogicalOperator &op) {
 }
 
 void Optimizer::OptimizeStatement(unique_ptr<SQLStatement> &statement) {
-	if (!Settings::Get<EnableOptimizerSetting>(context)) {
+	if (!enable_optimizer) {
 		return;
 	}
 	if (DatabaseManager::Get(context).GetRemoteCatalogCount() > 0) {
@@ -591,7 +609,7 @@ unique_ptr<LogicalOperator> Optimizer::LowerMandatoryAggregateRewrites(unique_pt
 
 unique_ptr<LogicalOperator> Optimizer::Optimize(unique_ptr<LogicalOperator> plan_p) {
 	plan_p = LowerMandatoryAggregateRewrites(std::move(plan_p));
-	if (!Settings::Get<EnableOptimizerSetting>(context)) {
+	if (!enable_optimizer) {
 		CTEFilterPusher::ClearDependencies(*plan_p);
 		return plan_p;
 	}
@@ -606,7 +624,7 @@ unique_ptr<LogicalOperator> Optimizer::Optimize(unique_ptr<LogicalOperator> plan
 		}
 	}
 
-	for (auto &pre_optimizer_extension : OptimizerExtension::Iterate(context)) {
+	for (auto &pre_optimizer_extension : optimizer_extensions) {
 		if (pre_optimizer_extension.anchor != OptimizerType::INVALID) {
 			continue; // anchored: fires inside RunOptimizer instead
 		}
@@ -621,7 +639,7 @@ unique_ptr<LogicalOperator> Optimizer::Optimize(unique_ptr<LogicalOperator> plan
 
 	RunBuiltInOptimizers();
 
-	for (auto &optimizer_extension : OptimizerExtension::Iterate(context)) {
+	for (auto &optimizer_extension : optimizer_extensions) {
 		if (optimizer_extension.anchor != OptimizerType::INVALID) {
 			continue; // anchored: fires inside RunOptimizer instead
 		}

@@ -12,6 +12,7 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/enums/output_type.hpp"
 #include "duckdb/common/progress_bar/progress_bar.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -58,6 +59,11 @@ struct ClientConfig {
 	int progress_update_interval_ms = 0;
 	//! Called per chunk flowing into a write sink (INSERT, COPY ... TO) so an embedding server can report progress
 	std::function<void(idx_t rows, idx_t bytes)> sink_progress_callback;
+
+	//! Session-scoped override of the disabled_optimizers setting; when unset
+	//! the database-wide DBConfig set applies.
+	bool has_disabled_optimizers = false;
+	set<OptimizerType> disabled_optimizers;
 
 	optional_idx threads;
 	optional_idx async_threads;
