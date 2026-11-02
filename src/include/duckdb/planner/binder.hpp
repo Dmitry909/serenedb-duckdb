@@ -463,6 +463,7 @@ public:
 	void RequireReplaceOwner(SchemaCatalogEntry &schema, const CreateInfo &info, const Identifier &name);
 	optional_ptr<CatalogEntry> ClusterEntry(CatalogType type, const Identifier &name);
 	QualifiedName ClusterName(const QualifiedName &name);
+	Catalog &SubscriptionCatalog(const Identifier &catalog_name);
 	idx_t RoleId(const Identifier &name);
 	optional_idx RoleSpecKeyword(const string &name);
 	idx_t RoleSpecId(const string &name);
