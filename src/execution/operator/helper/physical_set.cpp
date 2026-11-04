@@ -60,11 +60,6 @@ void PhysicalSet::SetExtensionVariable(ClientContext &context, ExtensionOption &
 void PhysicalSet::SetVariable(ClientContext &context, const Identifier &name, SetScope scope, const Value &value) {
 	auto &config = DBConfig::GetConfig(context);
 	config.CheckLock(name);
-	// SET LOCAL is only meaningful inside an explicit transaction; PG rejects
-	// it outside with an error.
-	if (scope == SetScope::LOCAL && context.transaction.IsAutoCommit()) {
-		throw InvalidInputException("SET LOCAL can only be used in transaction blocks");
-	}
 	auto option = DBConfig::GetOptionByName(name);
 	if (!option) {
 		ExtensionOption extension_option;
@@ -74,11 +69,14 @@ void PhysicalSet::SetVariable(ClientContext &context, const Identifier &name, Se
 				throw InvalidInputException("Extension parameter %s was not found after autoloading", name);
 			}
 		}
+		if (value.IsNull() && extension_option.refuses_null) {
+			throw InvalidInputException("%s setting cannot be NULL", name.GetIdentifierName());
+		}
 		// Invoke the pre-SET observer after resolution so the handler only sees
 		// valid option names and can safely snapshot the current value.
 		Value casted_value = value.CastAs(context, extension_option.type);
 		context.OnSettingChange(name.GetIdentifierName(), scope,
-		                        SessionValue(context, name, extension_option.setting_index));
+		                        SessionValue(context, name, extension_option.setting_index), false);
 		SetExtensionVariable(context, extension_option, name, scope, casted_value);
 		if (extension_option.rebind) {
 			Rebind(context, GetSettingScope(extension_option, scope));
@@ -90,7 +88,8 @@ void PhysicalSet::SetVariable(ClientContext &context, const Identifier &name, Se
 	context.OnSettingChange(
 	    name.GetIdentifierName(), scope,
 	    option->get_local ? option->get_local(context)
-	                      : SessionValue(context, name, option->default_value ? option->setting_idx : optional_idx()));
+	                      : SessionValue(context, name, option->default_value ? option->setting_idx : optional_idx()),
+	    false);
 	if (option->default_value) {
 		if (option->set_callback) {
 			SettingCallbackInfo info(context, variable_scope);
@@ -165,6 +164,12 @@ SetScope PhysicalSet::GetSettingScope(const ConfigurationOption &option, SetScop
 
 SourceResultType PhysicalSet::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                               OperatorSourceInput &input) const {
+	if (scope == SetScope::LOCAL && context.client.transaction.IsAutoCommit()) {
+		const char *msg = "SET LOCAL can only be used in transaction blocks";
+		if (!context.client.EmitWarning(msg)) {
+			throw InvalidInputException(msg);
+		}
+	}
 	SetVariable(context.client, Identifier(std::string_view(name.data(), name.size())), scope, value);
 	return SourceResultType::FINISHED;
 }
