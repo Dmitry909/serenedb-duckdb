@@ -58,6 +58,14 @@ public:
 	virtual void TransactionPreCheckpoint(AttachedDatabase &db, ClientContext &context, idx_t wal_generation,
 	                                      idx_t wal_end_offset) {
 	}
+	virtual void TransactionDurable(AttachedDatabase &db, ClientContext &context) {
+	}
+	//! `commit_lock` is the held commit lock, or null where this fires without it: the prepared path takes it only
+	//! for a transaction the catalog does not own. A hook that reads the WAL needs the difference, because that lock
+	//! is what fixes which file a WAL path names, and it is not recursive.
+	virtual void TransactionPreWalWrite(AttachedDatabase &db, ClientContext &context,
+	                                    optional_ptr<unique_lock<mutex>> commit_lock) {
+	}
 	virtual void TransactionPreRollback(MetaTransaction &transaction, ClientContext &context,
 	                                    optional_ptr<ErrorData> error) {
 	}

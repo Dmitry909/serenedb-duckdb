@@ -17,6 +17,7 @@
 #include "duckdb/transaction/delete_info.hpp"
 #include "duckdb/transaction/update_info.hpp"
 #include "duckdb/transaction/local_storage.hpp"
+#include "duckdb/transaction/transaction_log_writer.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/storage/table/column_data.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -25,6 +26,9 @@
 #include "duckdb/storage/storage_lock.hpp"
 #include "duckdb/storage/table/data_table_info.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/common/algorithm.hpp"
+
+#include <functional>
 
 namespace duckdb {
 
@@ -204,13 +208,34 @@ vector<SequenceValue> DuckTransaction::ReserveSequenceUsage(WriteAheadLog &catal
 }
 
 bool DuckTransaction::ChangesMade() {
-	return undo_buffer.ChangesMade() || storage->ChangesMade();
+	return undo_buffer.ChangesMade() || storage->ChangesMade() || !log_writers.empty();
 }
 
 UndoBufferProperties DuckTransaction::GetUndoProperties() {
 	auto properties = undo_buffer.GetProperties();
 	properties.estimated_size += storage->EstimatedSize();
 	return properties;
+}
+
+vector<unique_ptr<StorageLockKey>> DuckTransaction::LockModifiedTables() {
+	vector<reference<DataTableInfo>> tables;
+	for (auto &table : storage->GetTables()) {
+		tables.push_back(*table.get().GetDataTableInfo());
+	}
+	undo_buffer.AddModifiedTables(tables);
+	std::sort(tables.begin(), tables.end(), [](const DataTableInfo &left, const DataTableInfo &right) {
+		return std::less<const DataTableInfo *>()(&left, &right);
+	});
+	vector<unique_ptr<StorageLockKey>> locks;
+	optional_ptr<DataTableInfo> previous;
+	for (auto &table : tables) {
+		if (previous.get() == &table.get()) {
+			continue;
+		}
+		previous = table.get();
+		locks.push_back(table.get().alter_lock.GetSharedLock());
+	}
+	return locks;
 }
 
 bool DuckTransaction::AutomaticCheckpoint(AttachedDatabase &db, const UndoBufferProperties &properties) {
@@ -287,6 +312,9 @@ ErrorData DuckTransaction::AppendLocalStorage(ClientContext &context, AttachedDa
 		auto &profiler = *context.client_data->profiler;
 		auto commit_timer = profiler.StartTimer<MetricStorageCommitLocalStorageLatency>();
 		storage->Commit(commit_state.get());
+		for (auto &writer : log_writers) {
+			writer->Append();
+		}
 		commit_timer.EndTimer();
 	} catch (std::exception &ex) {
 		// Call RevertCommit() outside this try-catch as it itself may throw
@@ -309,6 +337,11 @@ ErrorData DuckTransaction::WriteToWAL(ClientContext &context, AttachedDatabase &
 		auto &profiler = *context.client_data->profiler;
 		auto wal_timer = profiler.StartTimer<MetricStorageWriteToWALLatency>();
 		undo_buffer.WriteToWAL(wal, commit_state.get(), catalog_run);
+		if (wal) {
+			for (auto &writer : log_writers) {
+				writer->WriteToWAL(*wal);
+			}
+		}
 		wal_timer.EndTimer();
 
 		// no FileSync is required here: any optimistically written blocks that the WAL references
