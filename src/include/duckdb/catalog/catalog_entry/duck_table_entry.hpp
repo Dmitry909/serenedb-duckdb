@@ -128,6 +128,8 @@ private:
 	                                   const vector<unique_ptr<BoundConstraint>> &bound_constraints, bool is_generated);
 
 protected:
+	bool OwnsIndex(const IndexCatalogEntry &index) const override;
+
 	//! A list of columns that are part of this table
 	ColumnList columns;
 

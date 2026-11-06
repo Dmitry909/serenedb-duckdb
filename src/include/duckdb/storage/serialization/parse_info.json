@@ -24,6 +24,9 @@
     "finalize_deserialization": [
       "if (!qualified_name.Path().empty()) {",
       "\tresult->SetQualifiedName(std::move(qualified_name));",
+      "}",
+      "if (new_dependencies) {",
+      "\tresult->new_dependencies = std::move(new_dependencies);",
       "}"
     ],
     "members": [
@@ -76,6 +79,13 @@
         "name": "oid",
         "type": "idx_t",
         "version": "serenedb_v1"
+      },
+      {
+        "id": 16591,
+        "name": "new_dependencies",
+        "type": "unique_ptr<LogicalDependencyList>",
+        "version": "serenedb_v1",
+        "deserialize_skip_assign": true
       }
     ],
     "methods": {
@@ -426,6 +436,23 @@
         "id": 301,
         "name": "comment_value",
         "type": "Value"
+      }
+    ]
+  },
+  {
+    "class": "SetSchemaInfo",
+    "base": "AlterInfo",
+    "enum": "SET_SCHEMA",
+    "members": [
+      {
+        "id": 300,
+        "name": "entry_catalog_type",
+        "type": "CatalogType"
+      },
+      {
+        "id": 301,
+        "name": "new_schema",
+        "type": "Identifier"
       }
     ]
   },

@@ -34,7 +34,8 @@ enum class AlterType : uint8_t {
 	ALTER_ROLE = 201,
 	ALTER_INDEX = 202,
 	REPLACE_DEFINITION = 203,
-	ALTER_JOB = 204
+	ALTER_JOB = 204,
+	SET_SCHEMA = 205
 };
 
 enum class AlterBindMode { BIND_ON_ALTER, SKIP_BINDING };
@@ -104,10 +105,14 @@ public:
 	virtual optional_ptr<const Identifier> GetNewName() const {
 		return nullptr;
 	}
+	virtual optional_ptr<const Identifier> GetNewSchema() const {
+		return nullptr;
+	}
 
 	AlterEntryData GetAlterEntryData() const;
 	bool IsAddPrimaryKey() const;
 	bool IsAddUniqueConstraint() const;
+	void ResolveNewDependencies(LogicalDependencyList &dependencies);
 
 protected:
 	explicit AlterInfo(AlterType type);
