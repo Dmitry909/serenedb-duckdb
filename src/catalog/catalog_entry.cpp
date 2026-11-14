@@ -198,6 +198,10 @@ void CatalogEntry::BeforeDrop(CatalogTransaction transaction) {
 void CatalogEntry::OnDrop() {
 }
 
+optional_idx CatalogEntry::GetDataVersion(ClientContext &context) const {
+	return optional_idx();
+}
+
 InCatalogEntry::InCatalogEntry(CatalogType type, Catalog &catalog, Identifier name, idx_t oid)
     : CatalogEntry(type, catalog, std::move(name), oid), catalog(catalog) {
 }
