@@ -22,8 +22,10 @@
 namespace duckdb {
 
 DatabaseManager::DatabaseManager(DatabaseInstance &db)
-    : db(db), next_oid(FIRST_OID), next_system_oid(FIRST_SYSTEM_OID), current_query_number(1),
-      current_transaction_id(0), remote_catalog_count(0) {
+    : db(db), case_sensitive_names(DBConfig::GetConfig(db).options.case_sensitive_database_names),
+      databases(0, IdentifierHashFunction(case_sensitive_names), IdentifierEquality(case_sensitive_names)),
+      next_oid(FIRST_OID), next_system_oid(FIRST_SYSTEM_OID), current_query_number(1), current_transaction_id(0),
+      remote_catalog_count(0) {
 	system = make_shared_ptr<AttachedDatabase>(db);
 	auto &config = DBConfig::GetConfig(db);
 	path_manager = config.path_manager;
@@ -127,7 +129,7 @@ static void VerifyReattachOptions(AttachedDatabase &database, const AttachInfo &
 		}
 	}
 	if (database.GetCatalog().HasConflictingAttachOptions(info.path, options)) {
-		throw BinderException("Cannot attach \"%s\" - the database file \"%s\" is already attached with "
+		throw BinderException("Cannot attach %s - the database file \"%s\" is already attached with "
 		                      "different options",
 		                      info.name, info.path);
 	}
@@ -187,7 +189,7 @@ shared_ptr<AttachedDatabase> DatabaseManager::AttachDatabase(ClientContext &cont
 				auto existing_mode = existing_db->IsReadOnly() ? AccessMode::READ_ONLY : AccessMode::READ_WRITE;
 				auto existing_mode_str = EnumUtil::ToString(existing_mode);
 				auto attached_mode = EnumUtil::ToString(options.access_mode);
-				throw BinderException("Database \"%s\" is already attached in %s mode, cannot re-attach in %s mode",
+				throw BinderException("Database %s is already attached in %s mode, cannot re-attach in %s mode",
 				                      info.name, existing_mode_str, attached_mode);
 			}
 			if (!options.default_table.Name().empty()) {
@@ -355,7 +357,7 @@ shared_ptr<AttachedDatabase> DatabaseManager::FinalizeAttach(ClientContext &cont
 				// way: another attach may have taken it since we looked
 				return entry.first->second;
 			} else {
-				throw BinderException("Failed to attach database: database with name \"%s\" already exists", name);
+				throw BinderException("Failed to attach database: database with name %s already exists", name);
 			}
 		}
 	}
