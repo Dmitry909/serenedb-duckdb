@@ -19,6 +19,7 @@
 #include "duckdb/common/thread.hpp"
 #endif
 
+#include <absl/strings/str_cat.h>
 #include <cinttypes>
 #include <cstdio>
 
@@ -31,38 +32,39 @@ DebugVerificationMode DBConfigOptions::global_verification_mode = DebugVerificat
 
 #define DUCKDB_SETTING(_PARAM)                                                                                         \
 	{                                                                                                                  \
-		_PARAM::Name, _PARAM::Description, _PARAM::InputType, nullptr, nullptr, nullptr, nullptr, nullptr,             \
+		_PARAM::Name, _PARAM::Description, _PARAM::InputType, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,    \
 		    _PARAM::Scope, _PARAM::DefaultValue, nullptr, _PARAM::SettingIndex, _PARAM::IsDebug, _PARAM::IsDeprecated, \
 		    _PARAM::NoResetAll                                                                                         \
 	}
 #define DUCKDB_SETTING_CALLBACK(_PARAM)                                                                                \
 	{                                                                                                                  \
-		_PARAM::Name, _PARAM::Description, _PARAM::InputType, nullptr, nullptr, nullptr, nullptr, nullptr,             \
+		_PARAM::Name, _PARAM::Description, _PARAM::InputType, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,    \
 		    _PARAM::Scope, _PARAM::DefaultValue, _PARAM::OnSet, _PARAM::SettingIndex, _PARAM::IsDebug,                 \
 		    _PARAM::IsDeprecated, _PARAM::NoResetAll                                                                   \
 	}
 #define DUCKDB_GLOBAL(_PARAM)                                                                                          \
 	{                                                                                                                  \
 		_PARAM::Name, _PARAM::Description, _PARAM::InputType, _PARAM::SetGlobal, nullptr, _PARAM::ResetGlobal,         \
-		    nullptr, _PARAM::GetSetting, SettingScopeTarget::INVALID, nullptr, nullptr, optional_idx(),                \
+		    nullptr, _PARAM::GetSetting, nullptr, SettingScopeTarget::INVALID, nullptr, nullptr, optional_idx(),       \
 		    _PARAM::IsDebug, _PARAM::IsDeprecated, _PARAM::NoResetAll                                                  \
 	}
 #define DUCKDB_LOCAL(_PARAM)                                                                                           \
 	{                                                                                                                  \
 		_PARAM::Name, _PARAM::Description, _PARAM::InputType, nullptr, _PARAM::SetLocal, nullptr, _PARAM::ResetLocal,  \
-		    _PARAM::GetSetting, SettingScopeTarget::INVALID, nullptr, nullptr, optional_idx(), _PARAM::IsDebug,        \
-		    _PARAM::IsDeprecated, _PARAM::NoResetAll                                                                   \
+		    _PARAM::GetSetting, nullptr, SettingScopeTarget::INVALID, nullptr, nullptr, optional_idx(),                \
+		    _PARAM::IsDebug, _PARAM::IsDeprecated, _PARAM::NoResetAll                                                  \
 	}
 #define DUCKDB_GLOBAL_LOCAL(_PARAM)                                                                                    \
 	{                                                                                                                  \
 		_PARAM::Name, _PARAM::Description, _PARAM::InputType, _PARAM::SetGlobal, _PARAM::SetLocal,                     \
-		    _PARAM::ResetGlobal, _PARAM::ResetLocal, _PARAM::GetSetting, SettingScopeTarget::INVALID, nullptr,         \
-		    nullptr, optional_idx(), _PARAM::IsDebug, _PARAM::IsDeprecated, _PARAM::NoResetAll                         \
+		    _PARAM::ResetGlobal, _PARAM::ResetLocal, _PARAM::GetSetting, _PARAM::GetLocal,                             \
+		    SettingScopeTarget::INVALID, nullptr, nullptr, optional_idx(), _PARAM::IsDebug, _PARAM::IsDeprecated,      \
+		    _PARAM::NoResetAll                                                                                         \
 	}
 #define FINAL_SETTING                                                                                                  \
 	{                                                                                                                  \
-		nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, SettingScopeTarget::INVALID, nullptr,  \
-		    nullptr, optional_idx(), false, false, false                                                               \
+		nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, SettingScopeTarget::INVALID,  \
+		    nullptr, nullptr, optional_idx(), false, false, false                                                      \
 	}
 
 #define DUCKDB_SETTING_ALIAS(_ALIAS, _PARAM)                                                                           \
@@ -625,6 +627,10 @@ bool DBConfig::IsInMemoryDatabase(const char *database_path) {
 	return false;
 }
 
+string DBConfig::SystemObjectName(std::string_view name) const {
+	return absl::StrCat(options.system_object_prefix, name);
+}
+
 CastFunctionSet &DBConfig::GetCastFunctions() {
 	return type_manager->GetCastFunctions();
 }
@@ -898,12 +904,10 @@ OrderByNullType DBConfig::ResolveNullOrder(ClientContext &context, OrderType ord
 	}
 }
 
-string GetDefaultUserAgent() {
-	return StringUtil::Format("duckdb/%s(%s)", DuckDB::LibraryVersion(), DuckDB::Platform());
-}
-
 const string DBConfig::UserAgent() const {
-	auto user_agent = GetDefaultUserAgent();
+	auto version = options.product_version.empty() ? string(DuckDB::LibraryVersion()) : options.product_version;
+	auto user_agent =
+	    StringUtil::Format("%s/%s(%s)", StringUtil::Lower(options.product_name), version, DuckDB::Platform());
 
 	auto duckdb_api = Settings::Get<DuckDBAPISetting>(*this);
 	if (!duckdb_api.empty()) {

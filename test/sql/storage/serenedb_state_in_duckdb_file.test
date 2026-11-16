@@ -54,7 +54,7 @@ Cannot write RENAME_SEQUENCE to a database file with DuckDB storage version
 statement error
 ALTER SCHEMA sch RENAME TO sch2
 ----
-Cannot write RENAME_SCHEMA to a database file with DuckDB storage version
+Altering schemas is not yet supported
 
 statement ok
 CREATE TABLE trig (a INTEGER)
@@ -79,7 +79,7 @@ ALTER TABLE u ADD UNIQUE (a)
 statement error
 CREATE JOB j AFTER 1 HOUR AS SELECT 1
 ----
-Jobs are not supported by this catalog
+Jobs are not supported in schema "main"
 
 statement ok
 CREATE TABLE sch.in_schema AS SELECT range AS a FROM range(3)
@@ -148,11 +148,11 @@ statement ok
 ALTER TABLE mem.u ADD UNIQUE (a)
 
 statement error
-ATTACH '{TEST_DIR}/serenedb_state_in_serenedb_file.db' AS sdb (STORAGE_VERSION 'serenedb_latest')
+ATTACH '{TEST_DIR}/serenedb_state_in_serenedb_file.db' AS sdb (STORAGE_VERSION 'sdb_latest')
 ----
 a SereneDB storage version is for SereneDB databases, a DuckDB database takes a DuckDB storage version
 
 statement error
-ATTACH '{TEST_DIR}/serenedb_state_in_serenedb_file.db' AS sdb (STORAGE_VERSION 'serenedb_v1')
+ATTACH '{TEST_DIR}/serenedb_state_in_serenedb_file.db' AS sdb (STORAGE_VERSION 'sdb_v1')
 ----
 a SereneDB storage version is for SereneDB databases, a DuckDB database takes a DuckDB storage version
