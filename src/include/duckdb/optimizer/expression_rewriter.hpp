@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/optimizer/rule.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/common/identifier.hpp"
@@ -48,6 +47,12 @@ public:
 	void MarkThrows() {
 		throws = true;
 	}
+	bool ChildNotFoldable() const {
+		return child_not_foldable;
+	}
+	void MarkNotFoldable() {
+		not_foldable = true;
+	}
 
 private:
 	struct RuleSet {
@@ -56,9 +61,9 @@ private:
 	};
 
 	//! Apply a set of rules to a specific expression
-	unique_ptr<Expression> ApplyRules(LogicalOperator &op, const vector<rewrite_barrier_t> &barriers,
-	                                  unique_ptr<Expression> expr, bool &changes_made, bool is_root = false);
-	bool RewriteLambdaBody(LogicalOperator &op, const vector<rewrite_barrier_t> &barriers, Expression &expr);
+	unique_ptr<Expression> ApplyRules(LogicalOperator &op, unique_ptr<Expression> expr, bool &changes_made,
+	                                  bool is_root = false);
+	bool RewriteLambdaBody(LogicalOperator &op, Expression &expr);
 	const vector<reference<Rule>> &RulesFor(const Expression &expr);
 	vector<reference<Rule>> SelectRules(ExpressionClass expression_class, ExpressionType expression_type,
 	                                    optional_ptr<const Identifier> function_name) const;
@@ -67,7 +72,8 @@ private:
 	optional_ptr<Expression> current_parent;
 	bool child_throws = false;
 	bool throws = false;
-	vector<rewrite_barrier_t> to_apply_barriers;
+	bool child_not_foldable = false;
+	bool not_foldable = false;
 	unordered_map<uint16_t, RuleSet> rule_sets;
 	idx_t rule_sets_rule_count = 0;
 };
