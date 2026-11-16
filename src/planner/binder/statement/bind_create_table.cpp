@@ -797,6 +797,40 @@ static void BindSerialSequences(ClientContext &context, SchemaCatalogEntry &sche
 	}
 }
 
+static bool NamesUserType(const LogicalType &type, idx_t oid) {
+	if (type.HasExtensionInfo()) {
+		auto &properties = type.GetExtensionInfo()->properties;
+		auto entry = properties.find(ExtensionTypeInfo::CATALOG_OID_PROPERTY);
+		if (entry != properties.end()) {
+			return entry->second.GetValue<idx_t>() == oid;
+		}
+	}
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (NamesUserType(child.second, oid)) {
+				return true;
+			}
+		}
+		return false;
+	case LogicalTypeId::UNION:
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			if (NamesUserType(UnionType::GetMemberType(type, i), oid)) {
+				return true;
+			}
+		}
+		return false;
+	case LogicalTypeId::LIST:
+		return NamesUserType(ListType::GetChildType(type), oid);
+	case LogicalTypeId::ARRAY:
+		return NamesUserType(ArrayType::GetChildType(type), oid);
+	case LogicalTypeId::MAP:
+		return NamesUserType(MapType::KeyType(type), oid) || NamesUserType(MapType::ValueType(type), oid);
+	default:
+		return false;
+	}
+}
+
 static bool NamesPendingSerialSequence(BoundCreateTableInfo &info, const Identifier &column) {
 	IdentifierEquality equals(info.Base().columns.IsCaseSensitive());
 	for (auto &serial : info.serial_sequences) {
@@ -871,8 +905,7 @@ unique_ptr<BoundCreateTableInfo> Binder::BindCreateTableInfo(unique_ptr<CreateIn
 
 	} else {
 		SetCatalogLookupCallback([&dependencies, &subdependency = result->subdependency, &schema](CatalogEntry &entry) {
-			if (&schema.ParentCatalog() != &entry.ParentCatalog()) {
-				// Don't register dependencies between catalogs
+			if (!DependencyManager::CanDepend(schema.ParentCatalog(), entry.ParentCatalog())) {
 				return;
 			}
 
@@ -892,25 +925,26 @@ unique_ptr<BoundCreateTableInfo> Binder::BindCreateTableInfo(unique_ptr<CreateIn
 		auto type_binder = Binder::CreateBinder(context, *this);
 		type_binder->SetSearchPath(result->schema.catalog, result->schema.name);
 		const bool column_types_are_dependencies = catalog.Compatibility() == SqlCompatibility::POSTGRES;
+		auto dependency_manager = catalog.GetDependencyManager();
 		for (idx_t i = 0; i < base.columns.PhysicalColumnCount(); i++) {
 			auto &column = base.columns.GetColumnMutable(PhysicalIndex(i));
 			result->AddSubDependency(AlterTableType::REMOVE_COLUMN, column.Name());
 			type_binder->BindLogicalType(column.TypeMutable());
-			if (!column_types_are_dependencies || !column.Type().HasAlias()) {
+			if (!column_types_are_dependencies) {
 				continue;
 			}
 			for (auto &previous : previous_dependencies.Set()) {
-				if (previous.entry.type != CatalogType::TYPE_ENTRY ||
-				    previous.entry.name != Identifier(column.Type().GetAlias())) {
+				if (previous.entry.type != CatalogType::TYPE_ENTRY || !NamesUserType(column.Type(), previous.oid)) {
 					continue;
 				}
-				EntryLookupInfo lookup(CatalogType::TYPE_ENTRY,
-				                       QualifiedName::FromCatalogSchema(previous.catalog, previous.entry.schema_path,
-				                                                        previous.entry.name));
-				auto entry = type_binder->EntryRetriever().GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
-				if (entry && entry->Cast<TypeCatalogEntry>().user_type == column.Type()) {
-					break;
+				auto current = previous;
+				if (dependency_manager && previous.catalog == catalog.GetName()) {
+					current = dependency_manager->WithCurrentNames(catalog.GetCatalogTransaction(context), previous);
 				}
+				EntryLookupInfo lookup(
+				    CatalogType::TYPE_ENTRY,
+				    QualifiedName::FromCatalogSchema(current.catalog, current.entry.schema_path, current.entry.name));
+				type_binder->EntryRetriever().GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
 			}
 		}
 
@@ -959,8 +993,6 @@ unique_ptr<BoundCreateTableInfo> Binder::BindCreateTableInfo(unique_ptr<CreateIn
 	if (base.columns.PhysicalColumnCount() == 0 && schema.catalog.IsDuckCatalog()) {
 		throw BinderException("Creating a table without physical (non-generated) columns is not supported");
 	}
-
-	base.dependencies.VerifyDependencies(schema.catalog, base.GetTableName());
 
 #ifdef DEBUG
 	// Ensure all types are bound

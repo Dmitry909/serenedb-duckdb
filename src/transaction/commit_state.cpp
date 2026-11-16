@@ -228,6 +228,7 @@ void CommitState::CommitEntryDrop(CatalogEntry &entry, data_ptr_t dataptr, Commi
 		}
 		break;
 	case CatalogType::SCHEMA_ENTRY:
+	case CatalogType::JOB_ENTRY:
 		break;
 	case CatalogType::RENAMED_ENTRY:
 		// This is a rename, nothing needs to be done for this
@@ -306,6 +307,9 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 			auto &dep = new_entry.Cast<DependencyEntry>();
 			if (dep.Side() == DependencyEntryType::SUBJECT) {
 				new_entry.set->VerifyExistenceOfDependency(commit_id, new_entry);
+				if (transaction.prepared && !dep.EntryInfo().catalog.empty()) {
+					transaction.prepared->foreign_dependencies.push_back(dep);
+				}
 			}
 		} else if (new_entry.type == CatalogType::DELETED_ENTRY && old_entry.set) {
 			old_entry.set->CommitDrop(commit_id, transaction.view.visibility_bound, old_entry);
