@@ -38,32 +38,11 @@ bool ExpressionFilterExecutor::FilterValue(const_data_ptr_t value, bool valid) {
 	throw InternalException("FilterValue called on a filter executor that does not filter single values");
 }
 
-static constexpr idx_t MASK_WORDS = STANDARD_VECTOR_SIZE / 64;
-
-static void ClearMaskTail(uint64_t *mask, idx_t count) {
-	if (count % 64 != 0) {
-		mask[count / 64] &= (uint64_t(1) << (count % 64)) - 1;
-	}
-}
-
 void ExpressionFilterExecutor::FilterMask(Vector &vector, idx_t count, uint64_t *mask) {
-	D_ASSERT(count <= STANDARD_VECTOR_SIZE);
-	SelectionVector sel;
-	idx_t approved = count;
-	FilterSelection(sel, vector, count, approved);
-	if (approved == count) {
-		ClearMaskTail(mask, count);
-		return;
-	}
-	uint64_t kept[MASK_WORDS] = {};
-	for (idx_t i = 0; i < approved; i++) {
-		const auto row = sel.get_index(i);
-		kept[row / 64] |= uint64_t(1) << (row % 64);
-	}
-	for (idx_t w = 0; w < (count + 63) / 64; w++) {
-		mask[w] &= kept[w];
-	}
+	throw InternalException("FilterMask called on a filter executor that does not filter masks");
 }
+
+static constexpr idx_t MASK_WORDS = STANDARD_VECTOR_SIZE / 64;
 
 static idx_t MaskToSelection(const uint64_t *mask, idx_t count, sel_t *sel) {
 	idx_t result_count = 0;
@@ -80,8 +59,10 @@ public:
 	explicit ConjunctionAndFilterExecutor(vector<unique_ptr<ExpressionFilterExecutor>> children_p)
 	    : children(std::move(children_p)) {
 		filters_values = true;
+		filters_masks = true;
 		for (auto &child : children) {
 			filters_values = filters_values && child->FiltersValues();
+			filters_masks = filters_masks && child->FiltersMasks();
 		}
 	}
 
@@ -94,6 +75,10 @@ public:
 			}
 		}
 		return approved_tuple_count;
+	}
+
+	bool FiltersMasks() const override {
+		return filters_masks;
 	}
 
 	void FilterMask(Vector &vector, idx_t count, uint64_t *mask) override {
@@ -118,6 +103,7 @@ public:
 private:
 	vector<unique_ptr<ExpressionFilterExecutor>> children;
 	bool filters_values;
+	bool filters_masks;
 };
 
 class OptionalFilterExecutor final : public ExpressionFilterExecutor {
@@ -125,10 +111,6 @@ public:
 	idx_t FilterSelection(SelectionVector &sel, Vector &vector, idx_t scan_count,
 	                      idx_t &approved_tuple_count) override {
 		return approved_tuple_count;
-	}
-
-	void FilterMask(Vector &vector, idx_t count, uint64_t *mask) override {
-		ClearMaskTail(mask, count);
 	}
 
 	bool FiltersValues() const override {
@@ -160,7 +142,7 @@ static auto DispatchComparison(ExpressionType comparison, FUNC &func) {
 	}
 }
 
-template <class FUNC>
+template <bool STRINGS = true, class FUNC>
 static auto DispatchComparison(PhysicalType type, ExpressionType comparison, FUNC &&func) {
 	switch (type) {
 	case PhysicalType::BOOL:
@@ -192,7 +174,11 @@ static auto DispatchComparison(PhysicalType type, ExpressionType comparison, FUN
 	case PhysicalType::INTERVAL:
 		return DispatchComparison<interval_t>(comparison, func);
 	case PhysicalType::VARCHAR:
-		return DispatchComparison<string_t>(comparison, func);
+		if constexpr (STRINGS) {
+			return DispatchComparison<string_t>(comparison, func);
+		} else {
+			throw InternalException("Comparison filter executor has no mask kernel for strings");
+		}
 	default:
 		throw InternalException("Unsupported physical type for comparison filter executor");
 	}
@@ -256,30 +242,28 @@ public:
 		return approved_tuple_count;
 	}
 
+	bool FiltersMasks() const override {
+		return !constant.IsNull() && TypeIsConstantSize(constant.type().InternalType());
+	}
+
 	void FilterMask(Vector &vector, idx_t count, uint64_t *mask) override {
-		if (constant.IsNull()) {
-			std::fill_n(mask, (count + 63) / 64, uint64_t(0));
-			return;
-		}
-		if (vector.GetVectorType() != VectorType::FLAT_VECTOR) {
-			ExpressionFilterExecutor::FilterMask(vector, count, mask);
-			return;
-		}
-		DispatchComparison(constant.type().InternalType(), comparison_type,
-		                   [&]<class T, class OP>() { MaskFlat<T, OP>(vector, count, mask); });
+		D_ASSERT(vector.GetVectorType() == VectorType::FLAT_VECTOR && FiltersMasks());
+		DispatchComparison<false>(constant.type().InternalType(), comparison_type,
+		                          [&]<class T, class OP>() { MaskFlat<T, OP>(vector, count, mask); });
 	}
 
 private:
 	template <class T, class OP>
 	void MaskFlat(const Vector &vector, idx_t count, uint64_t *mask) const {
-		const auto data = FlatVector::GetData<T>(vector);
+		using STORED = std::conditional_t<std::is_same_v<T, bool>, uint8_t, T>;
+		const auto data = FlatVector::GetData<STORED>(vector);
 		const auto validity = FlatVector::Validity(vector).GetData();
 		const auto predicate = constant.GetValueUnsafe<T>();
 		for (idx_t first = 0; first < count; first += 64) {
 			const auto rows = MinValue<idx_t>(64, count - first);
 			uint64_t bits = 0;
 			for (idx_t j = 0; j < rows; j++) {
-				bits |= uint64_t(OP::Operation(data[first + j], predicate)) << j;
+				bits |= uint64_t(OP::Operation(static_cast<T>(data[first + j]), predicate)) << j;
 			}
 			const auto w = first / 64;
 			mask[w] &= validity ? bits & validity[w] : bits;
@@ -338,15 +322,6 @@ public:
 			return approved_tuple_count;
 		}
 		return comparison->FilterSelection(sel, vector, scan_count, approved_tuple_count);
-	}
-
-	void FilterMask(Vector &vector, idx_t count, uint64_t *mask) override {
-		Refresh();
-		if (comparison) {
-			comparison->FilterMask(vector, count, mask);
-		} else {
-			ClearMaskTail(mask, count);
-		}
 	}
 
 	bool FiltersValues() const override {
@@ -414,26 +389,6 @@ public:
 			approved_tuple_count = result_count;
 		}
 		return approved_tuple_count;
-	}
-
-	void FilterMask(Vector &vector, idx_t count, uint64_t *mask) override {
-		if (vector.GetVectorType() != VectorType::FLAT_VECTOR) {
-			ExpressionFilterExecutor::FilterMask(vector, count, mask);
-			return;
-		}
-		const auto words = (count + 63) / 64;
-		const auto validity = FlatVector::Validity(vector).GetData();
-		if (!validity) {
-			if (IS_NULL) {
-				std::fill_n(mask, words, uint64_t(0));
-			}
-			ClearMaskTail(mask, count);
-			return;
-		}
-		for (idx_t w = 0; w < words; w++) {
-			mask[w] &= IS_NULL ? ~validity[w] : validity[w];
-		}
-		ClearMaskTail(mask, count);
 	}
 
 	bool FiltersValues() const override {
