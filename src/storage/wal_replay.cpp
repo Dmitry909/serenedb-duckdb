@@ -50,6 +50,8 @@
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/main/profiler/metrics.hpp"
 #include "duckdb/main/query_profiler.hpp"
+#include "duckdb/storage/table_storage_load.hpp"
+#include "duckdb/main/database_manager.hpp"
 
 namespace duckdb {
 enum class WALReplayState { MAIN_WAL, CHECKPOINT_WAL };
@@ -57,13 +59,18 @@ enum class WALReplayState { MAIN_WAL, CHECKPOINT_WAL };
 class ReplayState {
 public:
 	ReplayState(AttachedDatabase &db, ClientContext &context, WALReplayState replay_state_p)
-	    : db(db), context(context), catalog(db.GetCatalog()), replay_state(replay_state_p) {
+	    : db(db), context(context), catalog(db.GetCatalog()),
+	      table_storage(db.GetStorageManager().GetTableStorageLoad()), replay_state(replay_state_p) {
 	}
 
 	AttachedDatabase &db;
 	ClientContext &context;
-	Catalog &catalog;
+	reference<Catalog> catalog;
 	optional_ptr<DuckTableEntry> current_table;
+	optional_idx current_table_oid;
+	optional_ptr<TableStorageLoad> table_storage;
+	optional<hugeint_t> prepared_txid;
+	vector<pair<hugeint_t, vector<pair<idx_t, idx_t>>>> committed_prepared;
 	MetaBlockPointer checkpoint_id;
 	idx_t wal_version = 1;
 	optional_idx current_position;
@@ -98,13 +105,13 @@ public:
 class WriteAheadLogDeserializer {
 public:
 	WriteAheadLogDeserializer(ReplayState &state_p, BufferedFileReader &stream_p, bool deserialize_only = false)
-	    : state(state_p), db(state.db), context(state.context), catalog(state.catalog), data(nullptr),
+	    : state(state_p), db(state.db), context(state.context), catalog(state.catalog.get()), data(nullptr),
 	      stream(nullptr, 0), deserializer(stream_p), deserialize_only(deserialize_only) {
 		deserializer.Set<Catalog &>(catalog);
 	}
 	WriteAheadLogDeserializer(ReplayState &state_p, unique_ptr<data_t[]> data_p, idx_t size, idx_t entry_offset_p,
 	                          bool deserialize_only = false)
-	    : state(state_p), db(state.db), context(state.context), catalog(state.catalog), data(std::move(data_p)),
+	    : state(state_p), db(state.db), context(state.context), catalog(state.catalog.get()), data(std::move(data_p)),
 	      stream(data.get(), size), deserializer(stream), deserialize_only(deserialize_only),
 	      entry_offset(entry_offset_p) {
 		deserializer.Set<Catalog &>(catalog);
@@ -236,6 +243,11 @@ public:
 			deserializer.End();
 			return true;
 		}
+		if (wal_type == WALType::WAL_PREPARED) {
+			state.prepared_txid = WALPrepared::Deserialize(deserializer).txid;
+			deserializer.End();
+			return true;
+		}
 		if (CanSkipPayload(wal_type)) {
 			// Framed entries have already been read and integrity-checked, so jump directly to the root terminator.
 			D_ASSERT(stream.GetCapacity() >= sizeof(field_id_t));
@@ -343,6 +355,8 @@ protected:
 	void ReplayCreateForeignServer();
 	void ReplayDropForeignServer();
 
+	void ReplayUseCatalog();
+	void ReplayCommitPrepared();
 	void ReplayUseTable();
 	void ReplayInsert();
 	void ReplayRowGroupData();
@@ -515,8 +529,11 @@ unique_ptr<WriteAheadLog> WriteAheadLogReplayer::ReplayLog(unique_ptr<FileHandle
 	idx_t last_wal_flush_end = 0;
 	idx_t checkpoint_truncate_offset = 0;
 	idx_t last_wal_flush_row_group_blocks = 0;
+	auto &db_manager = DatabaseManager::Get(database.GetDatabase());
+	unordered_set<idx_t> undecided_batches;
 	try {
 		idx_t replay_entry_count = 0;
+		idx_t batch_start = reader.CurrentOffset();
 		while (true) {
 			replay_entry_count++;
 			// read the current entry (deserialize only)
@@ -528,6 +545,13 @@ unique_ptr<WriteAheadLog> WriteAheadLogReplayer::ReplayLog(unique_ptr<FileHandle
 				checkpoint_truncate_offset = last_wal_flush_end;
 			}
 			if (is_wal_flush) {
+				if (checkpoint_state.prepared_txid) {
+					if (!db_manager.IsPreparedCommitted(*checkpoint_state.prepared_txid)) {
+						undecided_batches.insert(batch_start);
+					}
+					checkpoint_state.prepared_txid.reset();
+				}
+				batch_start = reader.CurrentOffset();
 				last_wal_flush_end = reader.CurrentOffset();
 				last_wal_flush_row_group_blocks = checkpoint_state.row_group_blocks.size();
 				// check if the file is exhausted
@@ -685,18 +709,28 @@ unique_ptr<WriteAheadLog> WriteAheadLogReplayer::ReplayLog(unique_ptr<FileHandle
 	idx_t successful_offset = 0;
 	bool all_succeeded = false;
 	try {
+		bool skip_batch = undecided_batches.contains(wal_reader.CurrentOffset());
 		while (wal_reader.CurrentOffset() < last_wal_flush_end) {
 			duck_manager.SetReplayCommitOffset(wal_reader.CurrentOffset());
 			// read the current entry
-			auto deserializer = WriteAheadLogDeserializer::GetEntryDeserializer(state, wal_reader);
+			auto deserializer = WriteAheadLogDeserializer::GetEntryDeserializer(state, wal_reader, skip_batch);
 			if (deserializer.ReplayEntry()) {
+				state.prepared_txid.reset();
 				con.Commit();
+				for (auto &decision : state.committed_prepared) {
+					db_manager.CommitPrepared(decision.first, std::move(decision.second));
+				}
+				state.committed_prepared.clear();
+				skip_batch = undecided_batches.contains(wal_reader.CurrentOffset());
 
 				// Commit any outstanding indexes.
 				for (auto &info : state.replay_index_infos) {
 					info.index_list.get().AddIndex(std::move(info.index), info.index_oid, info.check_mode);
 				}
 				state.replay_index_infos.clear();
+				if (state.table_storage) {
+					state.table_storage->AttachPendingIndexes();
+				}
 
 				successful_offset = wal_reader.CurrentOffset();
 				// check if the file is exhausted or all committed entries were replayed
@@ -844,6 +878,12 @@ void WriteAheadLogDeserializer::ReplayEntry(WALType entry_type) {
 	case WALType::DROP_FOREIGN_SERVER:
 		ReplayDropForeignServer();
 		break;
+	case WALType::USE_CATALOG:
+		ReplayUseCatalog();
+		break;
+	case WALType::COMMIT_PREPARED:
+		ReplayCommitPrepared();
+		break;
 	default:
 		throw InternalException("Invalid WAL entry type!");
 	}
@@ -923,6 +963,10 @@ void WriteAheadLogDeserializer::ReplayCreateTable() {
 	if (DeserializeOnly()) {
 		return;
 	}
+	if (state.table_storage) {
+		state.table_storage->Create(context, std::move(info));
+		return;
+	}
 	// bind the constraints to the table again
 	auto binder = Binder::CreateBinder(context);
 	// the qualified name is [catalog, schema_path..., name] - navigate the (possibly nested) schema path
@@ -943,6 +987,11 @@ void WriteAheadLogDeserializer::ReplayDropTable() {
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
 	info.SetQualifiedName(ReplayEntryName(catalog, entry.qualified_name));
 	if (DeserializeOnly()) {
+		return;
+	}
+	if (state.table_storage) {
+		state.table_storage->Drop(state.current_table_oid);
+		state.current_table = nullptr;
 		return;
 	}
 
@@ -1017,7 +1066,20 @@ void WriteAheadLogDeserializer::ReplayAlter() {
 	auto info = deserializer.ReadProperty<unique_ptr<ParseInfo>>(101, "info");
 	auto &alter_info = info->Cast<AlterInfo>();
 	alter_info.bind_mode = AlterBindMode::SKIP_BINDING;
-	if (!alter_info.IsAddUniqueConstraint()) {
+	if (state.table_storage) {
+		if (!DeserializeOnly()) {
+			state.table_storage->Alter(context, state.current_table_oid, alter_info);
+			if (state.current_table_oid.IsValid()) {
+				state.current_table = state.table_storage->Find(state.current_table_oid.GetIndex());
+			}
+		}
+		return;
+	}
+	if (!alter_info.IsAddUniqueConstraint() || catalog.UsesCatalogLog()) {
+		if (!DeserializeOnly() && alter_info.IsAddUniqueConstraint()) {
+			alter_info.Cast<AddConstraintInfo>().constraint->SetBackingIndexOid(
+			    DatabaseManager::Get(context).NextOid());
+		}
 		return ReplayWithoutIndex(context, catalog, alter_info, DeserializeOnly());
 	}
 
@@ -1126,8 +1188,20 @@ void WriteAheadLogDeserializer::ReplayCreateSchema() {
 	if (DeserializeOnly()) {
 		return;
 	}
-
-	catalog.CreateSchema(context, entry.info->Cast<CreateSchemaInfo>());
+	auto &schema_info = entry.info->Cast<CreateSchemaInfo>();
+	if (catalog.UsesCatalogLog()) {
+		auto schema_path = schema_info.ParentSchemas();
+		schema_path.push_back(schema_info.SchemaName());
+		auto existing =
+		    catalog.GetSchema(catalog.GetCatalogTransaction(context), schema_path, OnEntryNotFound::RETURN_NULL);
+		if (existing) {
+			existing->permissions = schema_info.permissions;
+			existing->comment = schema_info.comment;
+			existing->tags = schema_info.tags;
+			return;
+		}
+	}
+	catalog.CreateSchema(context, schema_info);
 }
 
 void WriteAheadLogDeserializer::ReplayDropSchema() {
@@ -1339,8 +1413,12 @@ void WriteAheadLogDeserializer::ReplaySequenceValue() {
 	}
 
 	// fetch the sequence from the catalog
-	auto &seq = catalog.GetEntry<SequenceCatalogEntry>(context, ReplayEntryName(catalog, entry.qualified_name));
-	seq.ReplayValue(entry.usage_count, entry.counter, entry.last_value);
+	auto seq = catalog.GetEntry<SequenceCatalogEntry>(context, ReplayEntryName(catalog, entry.qualified_name),
+	                                                  catalog.UsesCatalogLog() ? OnEntryNotFound::RETURN_NULL
+	                                                                           : OnEntryNotFound::THROW_EXCEPTION);
+	if (seq) {
+		seq->ReplayValue(entry.usage_count, entry.counter, entry.last_value);
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -1413,6 +1491,10 @@ void WriteAheadLogDeserializer::ReplayCreateIndex() {
 	if (info.index_type.empty()) {
 		info.index_type = ART::TYPE_NAME;
 	}
+	if (state.table_storage) {
+		state.table_storage->CreateIndex(state.current_table_oid, std::move(create_info), std::move(index_info));
+		return;
+	}
 
 	// the table lives in the same (possibly nested) schema as the index
 	auto table_name = ReplayQualifiedName(catalog, create_info->GetQualifiedName(), info.table);
@@ -1428,6 +1510,9 @@ void WriteAheadLogDeserializer::ReplayCreateIndex() {
 
 	// Create the index in the catalog.
 	auto index_entry = table.ParentSchema(context).CreateIndex(context, info, table);
+	if (catalog.UsesCatalogLog()) {
+		return;
+	}
 
 	// add the index to the storage
 	auto unbound_index = make_uniq<UnboundIndex>(std::move(create_info), std::move(index_info), io_manager, db);
@@ -1445,6 +1530,10 @@ void WriteAheadLogDeserializer::ReplayDropIndex() {
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
 	info.SetQualifiedName(ReplayEntryName(catalog, entry.qualified_name));
 	if (DeserializeOnly()) {
+		return;
+	}
+	if (state.table_storage) {
+		state.table_storage->DropIndex(state.current_table_oid, entry.oid);
 		return;
 	}
 
@@ -1466,9 +1555,42 @@ void WriteAheadLogDeserializer::ReplayDropIndex() {
 //===--------------------------------------------------------------------===//
 // Replay Data
 //===--------------------------------------------------------------------===//
+void WriteAheadLogDeserializer::ReplayUseCatalog() {
+	auto entry = WALUseCatalog::Deserialize(deserializer);
+	if (DeserializeOnly()) {
+		return;
+	}
+	if (entry.catalog_oid == db.oid) {
+		state.catalog = db.GetCatalog();
+		return;
+	}
+	state.catalog = db.GetCatalog().ReplayUseCatalog(context, entry.catalog_oid);
+	MetaTransaction::Get(context).ModifyDatabase(state.catalog.get().GetAttached(), DatabaseModificationType());
+}
+
+void WriteAheadLogDeserializer::ReplayCommitPrepared() {
+	auto entry = WALCommitPrepared::Deserialize(deserializer);
+	if (DeserializeOnly()) {
+		return;
+	}
+	if (entry.participant_oids.size() != entry.participant_generations.size()) {
+		throw SerializationException("Corrupt WAL: prepared commit participants do not match their generations");
+	}
+	vector<pair<idx_t, idx_t>> participants;
+	for (idx_t i = 0; i < entry.participant_oids.size(); i++) {
+		participants.emplace_back(entry.participant_oids[i], entry.participant_generations[i]);
+	}
+	state.committed_prepared.emplace_back(entry.txid, std::move(participants));
+}
+
 void WriteAheadLogDeserializer::ReplayUseTable() {
 	auto entry = WALUseTable::Deserialize(deserializer);
 	if (DeserializeOnly()) {
+		return;
+	}
+	if (state.table_storage) {
+		state.current_table_oid = entry.table_oid;
+		state.current_table = state.table_storage->Find(entry.table_oid);
 		return;
 	}
 	state.current_table = &catalog.GetEntry<DuckTableEntry>(context, ReplayEntryName(catalog, entry.qualified_name));
@@ -1477,7 +1599,7 @@ void WriteAheadLogDeserializer::ReplayUseTable() {
 void WriteAheadLogDeserializer::ReplayInsert() {
 	DataChunk chunk;
 	deserializer.ReadObject(101, "chunk", [&](Deserializer &object) { chunk.Deserialize(object); });
-	if (DeserializeOnly()) {
+	if (DeserializeOnly() || (!state.current_table && state.table_storage)) {
 		return;
 	}
 	if (!state.current_table) {
@@ -1503,6 +1625,9 @@ void WriteAheadLogDeserializer::ReplayRowGroupData() {
 		for (auto &block_id : data.GetBlockIds()) {
 			state.row_group_blocks.push_back(block_id);
 		}
+		return;
+	}
+	if (!state.current_table && state.table_storage) {
 		return;
 	}
 	if (!state.current_table) {
@@ -1542,7 +1667,7 @@ void WriteAheadLogDeserializer::ReplayRowGroupData() {
 void WriteAheadLogDeserializer::ReplayDelete() {
 	DataChunk chunk;
 	deserializer.ReadObject(101, "chunk", [&](Deserializer &object) { chunk.Deserialize(object); });
-	if (DeserializeOnly()) {
+	if (DeserializeOnly() || (!state.current_table && state.table_storage)) {
 		return;
 	}
 	if (!state.current_table) {
@@ -1572,7 +1697,7 @@ void WriteAheadLogDeserializer::ReplayUpdate() {
 	DataChunk chunk;
 	deserializer.ReadObject(102, "chunk", [&](Deserializer &object) { chunk.Deserialize(object); });
 
-	if (DeserializeOnly()) {
+	if (DeserializeOnly() || (!state.current_table && state.table_storage)) {
 		return;
 	}
 	if (!state.current_table) {
