@@ -146,7 +146,7 @@ ClientContext::ClientContext(shared_ptr<DatabaseInstance> database)
 	registered_state->GetOrCreate<DebugClientContextState>("debug_client_context_state");
 #endif
 	LoggingContext context(LogContextScope::CONNECTION);
-	logger = db->GetLogManager().CreateLogger(context, true);
+	logger = db->GetLogManager().CreateLogger(context, log_config);
 	client_data = make_uniq<ClientData>(*this);
 
 #ifdef __APPLE__
@@ -365,6 +365,7 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatement(ClientC
 }
 
 QueryProgress ClientContext::GetQueryProgress() {
+	lock_guard<mutex> guard(query_progress_lock);
 	return query_progress;
 }
 
@@ -401,16 +402,16 @@ bool ClientContext::ErrorInvalidatesTransaction(ExceptionType type) {
 	}
 }
 
-StatementIterator ClientContext::IterateStatements(const string &query) {
+StatementIterator ClientContext::IterateStatements(const string &query, bool wrap_multi) {
 	// The iterator yields ready-to-execute (engine-facing) statements: PRAGMA reparse,
 	// MULTI_STATEMENT unpack and transaction wrapping per peel — matches the eager API users expect.
 	// Callers that want raw parse-facing statements and drive their own preprocessing construct a
 	// ParseIterator directly (e.g. Query / ParseStatementsInternal below, which hold the lock).
-	return StatementIterator(ParseIterator(*this, query));
+	return StatementIterator(ParseIterator(*this, query), wrap_multi);
 }
 
-void ClientContext::PreprocessStatements(vector<unique_ptr<SQLStatement>> &buffer,
-                                         optional_ptr<ClientContextLock> lock) {
+void ClientContext::PreprocessStatements(vector<unique_ptr<SQLStatement>> &buffer, optional_ptr<ClientContextLock> lock,
+                                         bool wrap_multi) {
 	// Acquire our own lock if the caller doesn't hold one (e.g. the shell); own_lock keeps it alive
 	// for the duration of the preprocess pass.
 	unique_ptr<ClientContextLock> own_lock;
@@ -421,7 +422,7 @@ void ClientContext::PreprocessStatements(vector<unique_ptr<SQLStatement>> &buffe
 	StatementPreprocessor preprocessor(*this);
 	const CurrentTransactionState transaction_state =
 	    transaction.HasActiveTransaction() ? IN_ACTIVE_TRANSACTION : NOT_IN_ACTIVE_TRANSACTION;
-	preprocessor.Preprocess(*lock, buffer, transaction_state);
+	preprocessor.Preprocess(*lock, buffer, transaction_state, wrap_multi);
 }
 
 vector<unique_ptr<SQLStatement>> ClientContext::ParseStatementsInternal(ClientContextLock &lock, const string &query) {
@@ -984,10 +985,17 @@ void ClientContext::InterruptCheck() const {
 	}
 	// Only check timeout every N calls to avoid expensive steady_clock::now() syscall
 	if (query_deadline.IsValid() && ++timeout_check_counter % TIMEOUT_CHECK_INTERVAL == 0) {
-		auto now = NumericCast<idx_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-		if (now >= query_deadline.GetIndex()) {
-			throw InterruptException("Query exceeded maximum execution time");
-		}
+		DeadlineCheck();
+	}
+}
+
+void ClientContext::DeadlineCheck() const {
+	if (!query_deadline.IsValid()) {
+		return;
+	}
+	auto now = NumericCast<idx_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+	if (now >= query_deadline.GetIndex()) {
+		throw InterruptException("Query exceeded maximum execution time");
 	}
 }
 

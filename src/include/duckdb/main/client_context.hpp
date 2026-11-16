@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 #include "duckdb/common/query_context.hpp"
+#include "duckdb/logging/logging.hpp"
 #include "duckdb/main/query_parameters.hpp"
 
 namespace duckdb {
@@ -105,6 +106,7 @@ public:
 	unique_ptr<RegisteredStateManager> registered_state;
 	//! The logger to be used by this ClientContext
 	shared_ptr<Logger> logger;
+	CachedLogConfig log_config;
 	//! The client configuration
 	ClientConfig config;
 	//! The set of client-specific data
@@ -144,6 +146,7 @@ public:
 
 	//! Check for interrupt or timeout, throws InterruptException if triggered
 	DUCKDB_API void InterruptCheck() const;
+	DUCKDB_API void DeadlineCheck() const;
 
 	//! Enable query profiling
 	DUCKDB_API void EnableProfiling();
@@ -228,14 +231,14 @@ public:
 
 	//! Iterate a query's statements as a StatementIterator (iterator-style API). The caller drives
 	//! Peek() + GetStatement() to walk through ready-to-execute statements one by one
-	DUCKDB_API StatementIterator IterateStatements(const string &query);
+	DUCKDB_API StatementIterator IterateStatements(const string &query, bool wrap_multi = true);
 
 	//! Preprocess a peel of parse-facing statements into engine-facing ones (PRAGMA reparse,
 	//! MULTI_STATEMENT unpack, transaction wrapping), replacing `buffer` in place. Acquires the
 	//! context lock internally when `lock` is null (callers that do not already hold it, e.g. the
 	//! shell). Drives StatementIterator's preprocessing.
 	DUCKDB_API void PreprocessStatements(vector<unique_ptr<SQLStatement>> &buffer,
-	                                     optional_ptr<ClientContextLock> lock = nullptr);
+	                                     optional_ptr<ClientContextLock> lock = nullptr, bool wrap_multi = true);
 
 	//! Extract the logical plan of a query
 	DUCKDB_API unique_ptr<LogicalOperator> ExtractPlan(const string &query);
@@ -347,7 +350,8 @@ private:
 	//! Wait until a task is available to execute
 	void WaitForTask(ClientContextLock &lock, BaseQueryResult &result);
 	//! Run one partial task slice of the open result on the calling thread
-	QueryResultState ExecuteTaskInternal(ClientContextLock &lock, BaseQueryResult &result);
+	QueryResultState ExecuteTaskInternal(ClientContextLock &lock, BaseQueryResult &result,
+	                                     std::function<void()> on_reschedule_arg = {});
 	//! Report the execution state of the open result without running any task
 	QueryResultState PollInternal(ClientContextLock &lock, BaseQueryResult &result);
 	//! Record the error on the result, end the query and report EXECUTION_ERROR
@@ -373,6 +377,7 @@ private:
 	unique_ptr<ActiveQueryContext> active_query;
 	//! The current query progress
 	QueryProgress query_progress;
+	mutex query_progress_lock;
 	//! The connection corresponding to this client context
 	connection_t connection_id;
 	//! Routing target for SQL execution while CONNECT-ed (CONNECT/DISCONNECT). When is_connected is
