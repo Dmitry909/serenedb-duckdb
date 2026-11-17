@@ -31,6 +31,7 @@ add_library_unity(
   list_extract_list_value_folding.cpp
   timestamp_comparison.cpp
   constant_order_normalization.cpp
+  concat_flattening.cpp
   contains_to_in_clause.cpp)
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_optimizer_rules>
