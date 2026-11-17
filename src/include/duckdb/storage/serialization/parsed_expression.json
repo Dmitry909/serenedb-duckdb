@@ -48,6 +48,13 @@
         "version": "v2.0.0",
         "equals_skip": true,
         "hash_skip": true
+      },
+      {
+        "name": "is_named_parameter",
+        "type": "bool",
+        "serialize_skip": true,
+        "equals_skip": true,
+        "hash_skip": true
       }
     ]
   },
@@ -296,6 +303,14 @@
         "equals_skip": true,
         "accessor_mut": "IsOperatorMutable()",
         "accessor": "IsOperator()"
+      },
+      {
+        "id": 210,
+        "name": "from_operator",
+        "type": "bool",
+        "equals_skip": true,
+        "accessor_mut": "FromOperatorMutable()",
+        "accessor": "IsFromOperator()"
       },
       {
         "id": 207,
@@ -648,6 +663,14 @@
         "serialize_condition": "qualified_name.Path().size() > 3",
         "deserialize_default": "QualifiedName()",
         "deserialize_skip_assign": true
+      },
+      {
+        "id": 205,
+        "name": "bound_type",
+        "type": "LogicalType",
+        "version": "v2.0.0",
+        "default": "LogicalType::INVALID",
+        "hash_skip": true
       }
     ],
     "finalize_deserialization": [

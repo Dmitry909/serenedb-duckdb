@@ -147,6 +147,8 @@ public:
 	static void QualifyColumnNames(ExpressionBinder &binder, unique_ptr<ParsedExpression> &expr);
 	static void QualifyColumnNames(HavingBinder &having_binder, unique_ptr<ParsedExpression> &expr);
 
+	static void VerifyLambdaSyntax(ClientContext &context, LambdaSyntaxType syntax_type);
+
 	//! Create the qualifier that resolves names against this binder's scope, with this binder's hooks
 	virtual unique_ptr<ColumnQualifier> CreateColumnQualifier();
 
@@ -163,6 +165,7 @@ public:
 
 	static bool PushCollation(ClientContext &context, unique_ptr<Expression> &source, const LogicalType &sql_type,
 	                          CollationType type = CollationType::ALL_COLLATIONS);
+	static CollationType ComparisonCollationType(ExpressionType comparison_type);
 	static void TestCollation(ClientContext &context, const string &collation);
 
 	//! The query scopes an expression can be resolved against, innermost first: this binder followed by
@@ -232,6 +235,11 @@ public:
 
 	//! Returns true if the function name is an alias for the UNNEST function
 	static bool IsUnnestFunction(const Identifier &function_name);
+	//! Returns true if the catalog function returns a set (expands to rows) at
+	//! the top level of a SELECT list, i.e. the select binder prefers its table
+	//! variant and rewrites it through UNNEST. UNNEST itself is not a catalog
+	//! function - check IsUnnestFunction first where it can occur.
+	static bool IsSelectListSetReturningFunction(const Identifier &function_name);
 
 private:
 	//! Current stack depth
