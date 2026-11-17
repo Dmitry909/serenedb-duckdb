@@ -15,6 +15,8 @@
 #include "duckdb/execution/ht_entry.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/common/atomic.hpp"
+
+#include <absl/cleanup/cleanup.h>
 namespace duckdb {
 
 using ValidityBytes = TupleDataLayout::ValidityBytes;
@@ -145,7 +147,11 @@ GroupedAggregateHashTable::AcquirePartitionedData(unique_ptr<PartitionedTupleDat
 	// Return and re-initialize
 	auto result = std::move(partitioned_data);
 	partitioned_data = std::move(replacement);
+	absl::Cleanup destroy = [&] {
+		DestroyStates(*result);
+	};
 	InitializePartitionedData();
+	std::move(destroy).Cancel();
 	return result;
 }
 
@@ -172,7 +178,11 @@ void GroupedAggregateHashTable::Abandon() {
 void GroupedAggregateHashTable::Repartition() {
 	auto old = AcquirePartitionedData();
 	D_ASSERT(old->GetPartitions().size() != partitioned_data->GetPartitions().size());
+	absl::Cleanup destroy = [&] {
+		DestroyStates(*old);
+	};
 	old->Repartition(context, *partitioned_data);
+	std::move(destroy).Cancel();
 }
 
 shared_ptr<ArenaAllocator> GroupedAggregateHashTable::GetAggregateAllocator() {
@@ -202,15 +212,62 @@ void GroupedAggregateHashTable::DestroyAggregateData(PartitionedTupleData &data,
 	// Call the destructor for each of the aggregates
 	data.FlushAppendState(append_state);
 	for (auto &data_collection : data.GetPartitions()) {
-		if (data_collection->Count() == 0) {
-			continue;
+		DestroyStates(state.row_state, *data_collection, 0, 0, nullptr);
+	}
+}
+
+void GroupedAggregateHashTable::DestroyStates(RowOperationsState &row_state, TupleDataCollection &data,
+                                              idx_t chunk_from, idx_t row_offset,
+                                              optional_ptr<const ValidityMask> alive) {
+	const auto chunk_count = data.ChunkCount();
+	if (chunk_count == 0) {
+		return;
+	}
+	if (chunk_from < chunk_count) {
+		try {
+			const auto layout_ptr = data.GetLayoutPtr();
+			auto &layout = *layout_ptr;
+			TupleDataChunkIterator iterator(data, TupleDataPinProperties::DESTROY_AFTER_DONE, chunk_from, chunk_count,
+			                                false);
+			auto &row_locations = iterator.GetChunkState().row_locations;
+			if (!alive || alive->CannotHaveNull()) {
+				do {
+					RowOperations::DestroyStates(row_state, layout, row_locations);
+				} while (iterator.Next());
+			} else {
+				Vector alive_row_locations(LogicalType::POINTER);
+				do {
+					const auto count = iterator.GetCurrentChunkCount();
+					const auto locations = FlatVector::GetData<data_ptr_t>(row_locations);
+					const auto alive_locations = FlatVector::GetDataMutable<data_ptr_t>(alive_row_locations);
+					idx_t alive_count = 0;
+					for (idx_t i = 0; i < count; i++) {
+						if (alive->RowIsValid(row_offset + i)) {
+							alive_locations[alive_count++] = locations[i];
+						}
+					}
+					row_offset += count;
+					FlatVector::SetSize(alive_row_locations, alive_count);
+					RowOperations::DestroyStates(row_state, layout, alive_row_locations);
+				} while (iterator.Next());
+			}
+		} catch (const OutOfMemoryException &) {
+		} catch (const IOException &) {
 		}
-		TupleDataChunkIterator iterator(*data_collection, TupleDataPinProperties::DESTROY_AFTER_DONE, false);
-		auto &row_locations = iterator.GetChunkState().row_locations;
-		do {
-			RowOperations::DestroyStates(state.row_state, *layout_ptr, row_locations);
-		} while (iterator.Next());
-		data_collection->Reset();
+	}
+	data.Reset();
+}
+
+void GroupedAggregateHashTable::DestroyStates(PartitionedTupleData &data) {
+	if (data.Count() == 0 || !data.GetLayout().HasDestructor()) {
+		return;
+	}
+	ArenaAllocator allocator(Allocator::DefaultAllocator());
+	RowOperationsState row_state(allocator);
+	for (auto &partition : data.GetPartitions()) {
+		if (partition) {
+			DestroyStates(row_state, *partition, 0, 0, nullptr);
+		}
 	}
 }
 
@@ -1336,20 +1393,37 @@ void GroupedAggregateHashTable::Combine(TupleDataCollection &other_data, optiona
 
 	FlushMoveState fm_state(other_data);
 
+	absl::Cleanup destroy_rest = [&] {
+		if (layout_ptr->HasDestructor()) {
+			try {
+				while (fm_state.Scan()) {
+					RowOperations::DestroyStates(state.row_state, *layout_ptr,
+					                             fm_state.scan_state.chunk_state.row_locations);
+				}
+			} catch (const OutOfMemoryException &) {
+			} catch (const IOException &) {
+			}
+		}
+		other_data.Reset();
+	};
 	while (fm_state.Scan()) {
+		absl::Cleanup destroy = [&] {
+			if (layout_ptr->HasDestructor()) {
+				RowOperations::DestroyStates(state.row_state, *layout_ptr,
+				                             fm_state.scan_state.chunk_state.row_locations);
+			}
+		};
 		// Check for interrupts with each chunk
 		context.InterruptCheck();
 		FindOrCreateGroups(fm_state.groups, fm_state.hashes, fm_state.group_addresses, fm_state.new_groups_sel);
 		RowOperations::CombineStates(state.row_state, *layout_ptr, fm_state.scan_state.chunk_state.row_locations,
 		                             fm_state.group_addresses);
-		if (layout_ptr->HasDestructor()) {
-			RowOperations::DestroyStates(state.row_state, *layout_ptr, fm_state.scan_state.chunk_state.row_locations);
-		}
 
 		if (combined_chunks) {
 			combined_chunks->fetch_add(1, std::memory_order_relaxed);
 		}
 	}
+	std::move(destroy_rest).Cancel();
 
 	Verify();
 }
@@ -1407,7 +1481,15 @@ idx_t GroupedAggregateHashTable::CombineInPlace(TupleDataCollection &data, Valid
 		if (duplicate_count != 0) {
 			FlatVector::SetSize(sources, duplicate_count);
 			FlatVector::SetSize(targets, duplicate_count);
+			absl::Cleanup revive = [&] {
+				for (idx_t i = 0; i < chunk_count; i++) {
+					if (group_rows[i] != row_locations[i]) {
+						alive.SetValidUnsafe(row_offset + i);
+					}
+				}
+			};
 			RowOperations::CombineStates(state.row_state, *layout_ptr, sources, targets);
+			std::move(revive).Cancel();
 			if (layout_ptr->HasDestructor()) {
 				RowOperations::DestroyStates(state.row_state, *layout_ptr, sources);
 			}
@@ -1431,6 +1513,21 @@ idx_t GroupedAggregateHashTable::CombineSliced(unique_ptr<TupleDataCollection> &
 	source.GetPartitions()[0] = std::move(data);
 	RadixPartitionedTupleData slices(buffer_manager, layout_ptr, MemoryTag::HASH_TABLE, slice_bits, hash_col_idx,
 	                                 context, radix_bits);
+	absl::Cleanup destroy = [&] {
+		auto &unmoved = source.GetPartitions()[0];
+		if (unmoved) {
+			DestroyStates(state.row_state, *unmoved, 0, 0, nullptr);
+		}
+		auto slice_offset = data ? data->Count() : 0;
+		for (auto &slice : slices.GetPartitions()) {
+			if (!slice) {
+				continue;
+			}
+			const auto slice_count = slice->Count();
+			DestroyStates(state.row_state, *slice, 0, slice_offset, &alive);
+			slice_offset += slice_count;
+		}
+	};
 	source.Repartition(context, slices);
 
 	idx_t max_slice_count = 0;
@@ -1458,18 +1555,22 @@ idx_t GroupedAggregateHashTable::CombineSliced(unique_ptr<TupleDataCollection> &
 		}
 	}
 	D_ASSERT(alive_offset == row_count);
+	std::move(destroy).Cancel();
 	return group_count;
+}
+
+static vector<column_t> GroupColumns(const TupleDataLayout &layout) {
+	vector<column_t> group_indexes(layout.ColumnCount() - 1);
+	for (idx_t i = 0; i < group_indexes.size(); i++) {
+		group_indexes[i] = i;
+	}
+	return group_indexes;
 }
 
 void GroupedAggregateHashTable::InitializeScan(AggregateHTScanState &scan_state) {
 	scan_state.partition_idx = 0;
-	vector<idx_t> group_indexes(layout_ptr->ColumnCount() - 1);
-	for (idx_t i = 0; i < group_indexes.size(); i++) {
-		group_indexes[i] = i;
-	}
-
 	auto &partition = partitioned_data->GetPartitions()[scan_state.partition_idx];
-	partition->InitializeScan(scan_state.scan_states, group_indexes);
+	partition->InitializeScan(scan_state.scan_states, GroupColumns(*layout_ptr));
 }
 
 bool GroupedAggregateHashTable::ScanGroups(AggregateHTScanState &scan_state, DataChunk &distinct_rows) {
@@ -1487,7 +1588,7 @@ bool GroupedAggregateHashTable::ScanGroups(AggregateHTScanState &scan_state, Dat
 			return false;
 		} else {
 			auto &new_partition = partitioned_data->GetPartitions()[scan_state.partition_idx];
-			new_partition->InitializeScan(scan_state.scan_states);
+			new_partition->InitializeScan(scan_state.scan_states, GroupColumns(*layout_ptr));
 			return true;
 		}
 	}
