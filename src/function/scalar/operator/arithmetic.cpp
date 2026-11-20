@@ -1223,7 +1223,11 @@ struct BinaryNumericDivideWrapper {
 	template <class FUNC, class OP, class LEFT_TYPE, class RIGHT_TYPE, class RESULT_TYPE>
 	static inline RESULT_TYPE Operation(FUNC fun, LEFT_TYPE left, RIGHT_TYPE right, ValidityMask &mask, idx_t idx) {
 		if (left == NumericLimits<LEFT_TYPE>::Minimum() && right == -1) {
-			throw OutOfRangeException("Overflow in division of %d / %d", left, right);
+			if constexpr (std::is_same_v<OP, ModuloOperator>) {
+				return 0;
+			} else {
+				throw OutOfRangeException("Overflow in division of %d / %d", left, right);
+			}
 		} else if (right == 0) {
 			if (!NULL_ON_ZERO) {
 				ThrowDivisionByZero(fun.get());
@@ -1246,6 +1250,11 @@ struct BinaryZeroCheckWrapper {
 	static inline RESULT_TYPE Operation(FUNC fun, LEFT_TYPE left, RIGHT_TYPE right, ValidityMask &mask, idx_t idx) {
 		if (right == 0) {
 			if (!NULL_ON_ZERO) {
+				if constexpr (std::is_floating_point_v<LEFT_TYPE>) {
+					if (Value::IsNan(left)) {
+						return OP::template Operation<LEFT_TYPE, RIGHT_TYPE, RESULT_TYPE>(left, right);
+					}
+				}
 				ThrowDivisionByZero(fun.get());
 			}
 			mask.SetInvalid(idx);
@@ -1265,7 +1274,11 @@ struct BinaryNumericDivideHugeintWrapper {
 	template <class FUNC, class OP, class LEFT_TYPE, class RIGHT_TYPE, class RESULT_TYPE>
 	static inline RESULT_TYPE Operation(FUNC fun, LEFT_TYPE left, RIGHT_TYPE right, ValidityMask &mask, idx_t idx) {
 		if (left == NumericLimits<LEFT_TYPE>::Minimum() && right == -1) {
-			throw OutOfRangeException("Overflow in division of %s / %s", left.ToString(), right.ToString());
+			if constexpr (std::is_same_v<OP, ModuloOperator>) {
+				return RESULT_TYPE(0);
+			} else {
+				throw OutOfRangeException("Overflow in division of %s / %s", left.ToString(), right.ToString());
+			}
 		} else if (right == 0) {
 			if (!NULL_ON_ZERO) {
 				ThrowDivisionByZero(fun.get());
@@ -1286,6 +1299,18 @@ template <class TA, class TB, class TC, class OP, class ZWRAPPER>
 void BinaryScalarFunctionZeroCheck(DataChunk &input, ExpressionState &state, Vector &result) {
 	BinaryExecutor::ExecuteWithWrapper<TA, TB, TC, OP, ZWRAPPER>(input.data[0], input.data[1], result, input.size(),
 	                                                             reference<const Expression>(state.expr));
+}
+
+template <class T, class OP, bool NULL_ON_ZERO>
+void BinaryFloatingPointZeroCheck(DataChunk &input, ExpressionState &state, Vector &result) {
+	bool zero = false;
+	BinaryExecutor::Execute<T, T, T>(input.data[0], input.data[1], result, input.size(), [&](T left, T right) {
+		zero |= right == 0;
+		return OP::template Operation<T, T, T>(left, right);
+	});
+	if (zero) {
+		BinaryScalarFunctionZeroCheck<T, T, T, OP, BinaryZeroCheckWrapper<NULL_ON_ZERO>>(input, state, result);
+	}
 }
 
 template <class OP, bool NULL_ON_ZERO>
@@ -1314,9 +1339,9 @@ scalar_function_t GetBinaryFunctionZeroCheck(PhysicalType type) {
 		return BinaryScalarFunctionZeroCheck<uhugeint_t, uhugeint_t, uhugeint_t, OP,
 		                                     BinaryZeroCheckWrapper<NULL_ON_ZERO>>;
 	case PhysicalType::FLOAT:
-		return BinaryScalarFunctionZeroCheck<float, float, float, OP, BinaryZeroCheckWrapper<NULL_ON_ZERO>>;
+		return BinaryFloatingPointZeroCheck<float, OP, NULL_ON_ZERO>;
 	case PhysicalType::DOUBLE:
-		return BinaryScalarFunctionZeroCheck<double, double, double, OP, BinaryZeroCheckWrapper<NULL_ON_ZERO>>;
+		return BinaryFloatingPointZeroCheck<double, OP, NULL_ON_ZERO>;
 	default:
 		throw NotImplementedException("Unimplemented type for GetBinaryFunctionZeroCheck");
 	}
@@ -1439,10 +1464,17 @@ ScalarFunctionSet OperatorIntegerDivideFun::GetFunctions() {
 		} else if (TypeIsIntegral(type.InternalType())) {
 			full_divide.AddFunction(ScalarFunction({type, type}, type, nullptr, BindDivisionByZero<DivideOperator>,
 			                                       PropagateIntegerDivideStats));
+		} else if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
+			full_divide.AddFunction(
+			    ScalarFunction({type, type}, type, nullptr, BindBinaryFloatingPoint<DivideOperator>));
 		} else {
 			full_divide.AddFunction(ScalarFunction({type, type}, type, nullptr, BindDivisionByZero<DivideOperator>));
 		}
 	}
+	// integer_division rewrites every `/` to `//`, including the ones whose operands are not numeric at
+	// all, so `//` has to resolve everything `/` resolves.
+	full_divide.AddFunction(ScalarFunction({LogicalType::INTERVAL, LogicalType::DOUBLE}, LogicalType::INTERVAL, nullptr,
+	                                       BindIntervalDivide));
 	full_divide.SetFallible();
 	full_divide.ApplyToFunctions(NameOperatorParameters);
 	return full_divide;

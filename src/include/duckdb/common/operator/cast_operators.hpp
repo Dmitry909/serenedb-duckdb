@@ -101,10 +101,17 @@ struct Cast {
 };
 
 struct HandleCastError {
-	static void AssignError(const string &error_message, CastParameters &parameters);
+	static constexpr std::string_view NUMERIC_VALUE_OUT_OF_RANGE = "NUMERIC_VALUE_OUT_OF_RANGE";
+	static constexpr std::string_view FEATURE_NOT_SUPPORTED = "FEATURE_NOT_SUPPORTED";
+
+	static void AssignError(const string &error_message, CastParameters &parameters,
+	                        std::string_view error_subtype = std::string_view());
 	static void AssignError(const string &error_message, string *error_message_ptr,
 	                        optional_ptr<const Expression> cast_source = nullptr,
-	                        QueryLocation error_location = QueryLocation());
+	                        QueryLocation error_location = QueryLocation(),
+	                        std::string_view error_subtype = std::string_view());
+	static void AssignStringToDecimalError(string_t input, uint8_t width, uint8_t scale, char decimal_separator,
+	                                       CastParameters &parameters);
 };
 
 //===--------------------------------------------------------------------===//
@@ -948,8 +955,6 @@ duckdb::string_t CastFromBitToString::Operation(duckdb::string_t input, StringHe
 struct CastFromBitToNumeric {
 	template <class SRC = string_t, class DST>
 	static inline bool Operation(SRC input, DST &result, CastParameters &parameters) {
-		D_ASSERT(input.GetSize() > 1);
-
 		// TODO: Allow conversion if the significant bytes of the bitstring can be cast to the target type
 		// Currently only allows bitstring -> numeric if the full bitstring fits inside the numeric type
 		if (input.GetSize() - 1 > sizeof(DST)) {
@@ -971,7 +976,6 @@ bool CastFromBitToNumeric::Operation(string_t input, uhugeint_t &result, CastPar
 struct CastFromBitToBlob {
 	template <class SRC>
 	static inline string_t Operation(SRC input, StringHeap &heap) {
-		D_ASSERT(input.GetSize() > 1);
 		return heap.AddBlob(Bit::BitToBlob(input));
 	}
 };

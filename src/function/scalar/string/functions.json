@@ -147,6 +147,12 @@
                 "description": "Returns the length of the `list`.",
                 "example": "length([1,2,3])",
                 "categories": ["list"]
+            },
+            {
+                "parameters": [{"name": "blob", "type": "BLOB"}],
+                "description": "Number of bytes in `blob`.",
+                "example": "length('\\xAA\\xBB'::BLOB)",
+                "categories": ["blob"]
             }
         ],
         "type": "scalar_function_set",
@@ -266,6 +272,14 @@
         "type": "scalar_function_set"
     },
     {
+        "name": "split_part",
+        "parameters": "string,delimiter,position",
+        "description": "Splits the `string` along the `delimiter` and returns the part at `position`, counted from 1, or from the end when `position` is negative. Returns an empty string when there is no such part.",
+        "example": "split_part('a;b;c', ';', 2)",
+        "categories": ["string"],
+        "type": "scalar_function"
+    },
+    {
         "name": "string_split",
         "parameters": "string,separator",
         "description": "Splits the `string` along the `separator`.",
@@ -298,7 +312,8 @@
         "description": "Returns `true` if `string` contains the `regex`, `false` otherwise. A set of optional regex `options` can be set.",
         "example": "regexp_matches('anabanana', '(an)*')",
         "categories": ["regex"],
-        "type": "scalar_function_set"
+        "type": "scalar_function_set",
+        "aliases": ["regexp_like"]
     },
     {
         "name": "regexp_replace",

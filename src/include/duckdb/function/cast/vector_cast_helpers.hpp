@@ -34,8 +34,9 @@ struct VectorTryCastOperator {
 		if (DUCKDB_LIKELY(OP::template Operation<INPUT_TYPE, RESULT_TYPE>(input, output))) {
 			return output;
 		}
-		return HandleVectorCastError::Operation<RESULT_TYPE>(CastExceptionText<INPUT_TYPE, RESULT_TYPE>(input), mask,
-		                                                     idx, data);
+		return HandleVectorCastError::Operation<RESULT_TYPE>(
+		    HandleVectorCastError::NeedsMessage(data) ? CastExceptionText<INPUT_TYPE, RESULT_TYPE>(input) : string(),
+		    mask, idx, data);
 	}
 };
 
@@ -47,8 +48,9 @@ struct VectorTryCastStrictOperator {
 		if (DUCKDB_LIKELY(OP::template Operation<INPUT_TYPE, RESULT_TYPE>(input, output, data.parameters.strict))) {
 			return output;
 		}
-		return HandleVectorCastError::Operation<RESULT_TYPE>(CastExceptionText<INPUT_TYPE, RESULT_TYPE>(input), mask,
-		                                                     idx, data);
+		return HandleVectorCastError::Operation<RESULT_TYPE>(
+		    HandleVectorCastError::NeedsMessage(data) ? CastExceptionText<INPUT_TYPE, RESULT_TYPE>(input) : string(),
+		    mask, idx, data);
 	}
 };
 
@@ -60,10 +62,9 @@ struct VectorTryCastErrorOperator {
 		if (DUCKDB_LIKELY(OP::template Operation<INPUT_TYPE, RESULT_TYPE>(input, output, data.parameters))) {
 			return output;
 		}
-		bool has_error = data.parameters.error_message && !data.parameters.error_message->empty();
 		return HandleVectorCastError::Operation<RESULT_TYPE>(
-		    has_error ? *data.parameters.error_message : CastExceptionText<INPUT_TYPE, RESULT_TYPE>(input), mask, idx,
-		    data);
+		    HandleVectorCastError::NeedsMessage(data) ? CastExceptionText<INPUT_TYPE, RESULT_TYPE>(input) : string(),
+		    mask, idx, data);
 	}
 };
 
@@ -77,7 +78,9 @@ struct VectorTryCastStringOperator {
 			return output;
 		}
 		return HandleVectorCastError::Operation<RESULT_TYPE>(
-		    CastExceptionText<INPUT_TYPE>(input, data.result.GetType()), mask, idx, data);
+		    HandleVectorCastError::NeedsMessage(data) ? CastExceptionText<INPUT_TYPE>(input, data.result.GetType())
+		                                              : string(),
+		    mask, idx, data);
 	}
 };
 
@@ -219,6 +222,58 @@ struct VectorCastHelpers {
 		needs_quotes = false;
 		return string.GetSize();
 	}
+
+	static idx_t CalculateOwnTextLength(const string_t &string, bool &needs_quotes) {
+		const auto base_length = string.GetSize();
+		const auto string_data = string.GetData();
+		needs_quotes = base_length == 0 || StringUtil::CharacterIsSpace(string_data[0]) ||
+		               StringUtil::CharacterIsSpace(string_data[base_length - 1]) ||
+		               StringUtil::CIEquals(string_data, base_length, "null", 4);
+		for (idx_t i = 0; i < base_length && !needs_quotes; i++) {
+			switch (string_data[i]) {
+			case ',':
+			case '\'':
+			case '"':
+			case '\\':
+			case '(':
+			case ')':
+			case '[':
+			case ']':
+			case '{':
+			case '}':
+			case '=':
+				needs_quotes = true;
+				break;
+			default:
+				break;
+			}
+		}
+		if (!needs_quotes) {
+			return base_length;
+		}
+		idx_t length = 2;
+		for (idx_t i = 0; i < base_length; i++) {
+			length += 1 + (string_data[i] == '\'' || string_data[i] == '\\');
+		}
+		return length;
+	}
+
+	struct NestedChildText {
+		idx_t (*length)(const string_t &string, bool &needs_quotes);
+		idx_t (*write)(void *dest, const string_t &string, bool needs_quotes);
+	};
+
+	static NestedChildText ChildText(const LogicalType &type, bool own_text) {
+		if (!type.IsNested()) {
+			return {CalculateEscapedStringLength<false>, WriteEscapedString<false>};
+		}
+		if (own_text) {
+			return {CalculateOwnTextLength, WriteEscapedString<false>};
+		}
+		return {CalculateStringLength, WriteString};
+	}
+
+	static bool WritesOwnText(BindCastInput &input, const LogicalType &type);
 
 	template <bool STRUCT_KEY>
 	static idx_t WriteEscapedString(void *dest, const string_t &string, bool needs_quotes) {
