@@ -14,6 +14,7 @@ add_library_unity(
   test_csv_splitter.cpp
   test_row_ranges.cpp
   test_column_data_allocator.cpp
+  test_compression_type.cpp
   test_file_buffer_handle_group.cpp
   test_file_system.cpp
   test_fsst.cpp
