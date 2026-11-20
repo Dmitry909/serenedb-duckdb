@@ -3,6 +3,7 @@
 #include "duckdb/parser/statement/copy_database_statement.hpp"
 #include "duckdb/catalog/catalog_entry/list.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "duckdb/parser/parsed_data/create_sequence_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/planner/operator/logical_copy_database.hpp"
 #include "duckdb/execution/operator/persistent/physical_export.hpp"
@@ -24,12 +25,11 @@ namespace duckdb {
 
 unique_ptr<LogicalOperator> Binder::BindCopyDatabaseSchema(Catalog &from_database,
                                                            const Identifier &target_database_name) {
-	catalog_entry_vector_t catalog_entries;
-	catalog_entries = PhysicalExport::GetNaiveExportOrder(context, from_database);
-
 	auto info = make_uniq<CopyDatabaseInfo>(target_database_name);
 	auto dependency_manager = from_database.GetDependencyManager();
 	auto transaction = from_database.GetCatalogTransaction(context);
+	auto catalog_entries = PhysicalExport::GetNaiveExportOrder(context, from_database);
+	PhysicalExport::OrderEntries(from_database, transaction, catalog_entries);
 	unordered_map<idx_t, QualifiedName> user_types;
 	for (auto &entry : catalog_entries) {
 		if (entry.get().type == CatalogType::TYPE_ENTRY && !entry.get().internal) {
@@ -43,6 +43,7 @@ unique_ptr<LogicalOperator> Binder::BindCopyDatabaseSchema(Catalog &from_databas
 			continue;
 		}
 		auto create_info = entry.get().GetInfo();
+		create_info->permissions = entry.get().permissions;
 		if (create_info->type == CatalogType::TABLE_ENTRY) {
 			auto &columns = create_info->Cast<CreateTableInfo>().columns;
 			for (idx_t i = 0; i < columns.LogicalColumnCount(); i++) {
@@ -52,6 +53,8 @@ unique_ptr<LogicalOperator> Binder::BindCopyDatabaseSchema(Catalog &from_databas
 					column.SetType(type);
 				}
 			}
+			RerootTableExpressions(context, create_info->Cast<CreateTableInfo>(), from_database.GetName(),
+			                       target_database_name);
 		}
 		// re-root the entry (keeping its possibly nested schema path) in the target database
 		create_info->SetQualifiedName(create_info->GetQualifiedName().WithCatalog(target_database_name));
@@ -60,6 +63,9 @@ unique_ptr<LogicalOperator> Binder::BindCopyDatabaseSchema(Catalog &from_databas
 		// Update all the dependencies of the entry to point to the newly created entries on the target database
 		LogicalDependencyList altered_dependencies;
 		for (auto &dep : create_info->dependencies.Set()) {
+			if (dep.owned_by) {
+				continue;
+			}
 			auto altered_dep = dep;
 			if (dep.catalog == from_database.GetName()) {
 				if (dependency_manager) {
@@ -72,6 +78,9 @@ unique_ptr<LogicalOperator> Binder::BindCopyDatabaseSchema(Catalog &from_databas
 		}
 		create_info->dependencies = altered_dependencies;
 		create_info->on_conflict = on_conflict;
+		if (create_info->type == CatalogType::SEQUENCE_ENTRY) {
+			create_info->Cast<CreateSequenceInfo>().owner_column.SetInvalid();
+		}
 		info->entries.push_back(std::move(create_info));
 	}
 

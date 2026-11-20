@@ -185,8 +185,9 @@ static void WriteJobState(stringstream &ss, const CatalogEntry &owner, const Cat
 	}
 }
 
-static optional_ptr<const ColumnDefinition> OwningColumn(CatalogTransaction transaction, const TableCatalogEntry &table,
-                                                         const CatalogEntry &owned) {
+optional_ptr<const ColumnDefinition> PhysicalExport::OwningColumn(CatalogTransaction transaction,
+                                                                  const TableCatalogEntry &table,
+                                                                  const CatalogEntry &owned) {
 	if (owned.type != CatalogType::SEQUENCE_ENTRY) {
 		return nullptr;
 	}
@@ -207,7 +208,7 @@ static void WriteOwnedBy(stringstream &ss, CatalogTransaction transaction, const
 	if (table.ParentCatalog().Compatibility() != SqlCompatibility::POSTGRES || owned.internal) {
 		return;
 	}
-	auto column = OwningColumn(transaction, table, owned);
+	auto column = PhysicalExport::OwningColumn(transaction, table, owned);
 	if (!column) {
 		return;
 	}
@@ -308,7 +309,7 @@ static void OrderEntry(Catalog &catalog, CatalogTransaction transaction, const c
 	order.push_back(entry);
 }
 
-static void OrderEntries(Catalog &catalog, CatalogTransaction transaction, catalog_entry_vector_t &entries) {
+void PhysicalExport::OrderEntries(Catalog &catalog, CatalogTransaction transaction, catalog_entry_vector_t &entries) {
 	catalog_entry_set_t exported(entries.begin(), entries.end());
 	catalog_entry_set_t visited;
 	catalog_entry_vector_t order;
