@@ -86,8 +86,9 @@ unique_ptr<GlobalTableFunctionState> DuckDBTypesInit(ClientContext &context, Tab
 	auto &bind_data = input.bind_data->Cast<DuckDBSystemIncludeHiddenBindData>();
 	auto schemas = Catalog::GetAllSchemas(context, bind_data.include_hidden, bind_data.DatabaseFilter(context));
 	for (auto &schema : schemas) {
-		schema.get().Scan(context, CatalogType::TYPE_ENTRY,
-		                  [&](CatalogEntry &entry) { result->entries.push_back(entry.Cast<TypeCatalogEntry>()); });
+		Catalog::ScanListedEntries(context, schema.get(), CatalogType::TYPE_ENTRY, [&](CatalogEntry &entry) {
+			result->entries.push_back(entry.Cast<TypeCatalogEntry>());
+		});
 	};
 	return std::move(result);
 }
@@ -148,7 +149,7 @@ void DuckDBTypesFunction(ClientContext &context, TableFunctionInput &data_p, Dat
 
 		database_name.Append(Value(type_entry.catalog.GetName()));
 		database_oid.Append(Value::BIGINT(NumericCast<int64_t>(type_entry.catalog.GetOid())));
-		schema_name.Append(Value(type_entry.ParentSchemaName()));
+		schema_name.Append(Value(type_entry.ParentSchemaName(CatalogTransaction(type_entry.ParentCatalog(), context))));
 		schema_oid.Append(Value::BIGINT(NumericCast<int64_t>(type_entry.ParentSchemaOid())));
 		int64_t oid;
 		if (type_entry.internal) {

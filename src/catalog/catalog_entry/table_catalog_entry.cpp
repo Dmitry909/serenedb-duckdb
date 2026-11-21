@@ -53,6 +53,7 @@ static void AssignConstraintOids(Catalog &catalog, vector<unique_ptr<Constraint>
 TableCatalogEntry::TableCatalogEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
                                      shared_ptr<CatalogSet> inherited_triggers)
     : StandardEntry(CatalogType::TABLE_ENTRY, schema, catalog, info.GetTableName(), info.oid),
+      row_type_oid(AssignPostgresOid(catalog, info.internal, info.row_type_oid, 2)),
       constraints(std::move(info.constraints)), triggers(std::move(inherited_triggers)) {
 	if (catalog.IsDuckCatalog()) {
 		if (!triggers) {
@@ -140,6 +141,7 @@ unique_ptr<CreateInfo> TableCatalogEntry::GetInfo() const {
 	result->internal = internal;
 	result->comment = comment;
 	result->tags = tags;
+	result->row_type_oid = row_type_oid;
 	return std::move(result);
 }
 
@@ -522,6 +524,41 @@ virtual_column_map_t TableCatalogEntry::GetVirtualColumns() const {
 	virtual_column_map_t virtual_columns;
 	virtual_columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
 	return virtual_columns;
+}
+
+void TableCatalogEntry::AddPostgresSystemColumns(virtual_column_map_t &virtual_columns) {
+	static const auto tid = LogicalType(LogicalTypeId::BIGINT).WithAlias("tid");
+	static const auto xid = LogicalType(LogicalTypeId::BIGINT).WithAlias("xid");
+	static const auto cid = LogicalType(LogicalTypeId::BIGINT).WithAlias("cid");
+	virtual_columns.emplace(COLUMN_IDENTIFIER_CTID, TableColumn("ctid", tid));
+	virtual_columns.emplace(COLUMN_IDENTIFIER_XMIN, TableColumn("xmin", xid));
+	virtual_columns.emplace(COLUMN_IDENTIFIER_XMAX, TableColumn("xmax", xid));
+	virtual_columns.emplace(COLUMN_IDENTIFIER_CMIN, TableColumn("cmin", cid));
+	virtual_columns.emplace(COLUMN_IDENTIFIER_CMAX, TableColumn("cmax", cid));
+}
+
+vector<idx_t> TableCatalogEntry::GetSubObjectOids() const {
+	vector<idx_t> oids;
+	if (row_type_oid) {
+		oids.push_back(row_type_oid);
+	}
+	for (auto &column : GetColumns().Logical()) {
+		if (column.CatalogOid()) {
+			oids.push_back(column.CatalogOid());
+		}
+	}
+	for (auto &constraint : constraints) {
+		if (constraint->oid) {
+			oids.push_back(constraint->oid);
+		}
+		if (constraint->type == ConstraintType::UNIQUE) {
+			auto index_oid = constraint->Cast<UniqueConstraint>().index_oid;
+			if (index_oid) {
+				oids.push_back(index_oid);
+			}
+		}
+	}
+	return oids;
 }
 
 vector<column_t> TableCatalogEntry::GetRowIdColumns() const {

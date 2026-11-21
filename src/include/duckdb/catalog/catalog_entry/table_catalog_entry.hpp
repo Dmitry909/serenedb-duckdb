@@ -93,6 +93,11 @@ public:
 	DUCKDB_API virtual vector<LogicalType> GetTypes() const;
 	//! Returns a list of the columns of the table
 	DUCKDB_API virtual const ColumnList &GetColumns() const = 0;
+
+	vector<idx_t> GetSubObjectOids() const;
+
+	idx_t row_type_oid = 0;
+
 	//! Returns the underlying storage of the table
 	virtual DataTable &GetStorage();
 	//! Returns the DuckTableEntry whose storage backs this table. A catalog that
@@ -174,6 +179,7 @@ public:
 
 	//! Returns the virtual columns for this table
 	virtual virtual_column_map_t GetVirtualColumns() const;
+	DUCKDB_API static void AddPostgresSystemColumns(virtual_column_map_t &virtual_columns);
 
 	virtual vector<column_t> GetRowIdColumns() const;
 

@@ -235,12 +235,12 @@ vector<unique_ptr<BoundConstraint>> Binder::BindNewConstraints(BoundCreateTableI
 
 unique_ptr<BoundConstraint> BindCheckConstraint(Binder &binder, const Constraint &constraint, const Identifier &table,
                                                 const ColumnList &columns) {
-	auto bound_constraint = make_uniq<BoundCheckConstraint>();
+	auto &check = constraint.Cast<CheckConstraint>();
+	auto bound_constraint = make_uniq<BoundCheckConstraint>(check);
 	auto &bound_check = bound_constraint->Cast<BoundCheckConstraint>();
 
 	// Bind the CHECK expression.
 	CheckBinder check_binder(binder, binder.context, table, columns, bound_check.bound_columns);
-	auto &check = constraint.Cast<CheckConstraint>();
 
 	// Create a copy of the unbound expression because binding can invalidate it.
 	auto check_copy = check.expression->Copy();
@@ -702,7 +702,7 @@ static void BindCreateTableConstraints(BoundCreateTableInfo &info, CatalogEntryR
 		}
 
 		auto &pk_table_entry_ptr = table_entry->Cast<TableCatalogEntry>();
-		fk.info.schema = pk_table_entry_ptr.ParentSchemaName();
+		fk.info.schema = pk_table_entry_ptr.ParentSchema(entry_retriever.GetContext()).name;
 		if (pk_table_entry_ptr.schema_info != schema.GetSchemaInfo()) {
 			throw BinderException("Creating foreign keys across different schemas or catalogs is not supported");
 		}

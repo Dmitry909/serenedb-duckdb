@@ -12,7 +12,7 @@ namespace duckdb {
 
 CatalogEntry::CatalogEntry(CatalogType type, Identifier name_p, idx_t oid)
     : oid(oid), type(type), set(nullptr), name(std::move(name_p)), deleted(false), temporary(false), internal(false),
-      parent(nullptr) {
+      previous_version(nullptr), parent(nullptr) {
 }
 
 static idx_t AssignOid(Catalog &catalog, idx_t oid) {
@@ -23,6 +23,17 @@ static idx_t AssignOid(Catalog &catalog, idx_t oid) {
 	return catalog.IsSystemCatalog() ? manager.NextSystemOid() : manager.NextOid();
 }
 
+idx_t CatalogEntry::AssignPostgresOid(Catalog &catalog, bool internal, idx_t oid, idx_t count) {
+	auto &manager = catalog.GetDatabase().GetDatabaseManager();
+	if (oid) {
+		return manager.ClaimOid(oid);
+	}
+	if (internal || catalog.Compatibility() != SqlCompatibility::POSTGRES) {
+		return 0;
+	}
+	return manager.NextOid(count) + count - 1;
+}
+
 CatalogEntry::CatalogEntry(CatalogType type, Catalog &catalog, Identifier name_p, idx_t oid)
     : CatalogEntry(type, std::move(name_p), AssignOid(catalog, oid)) {
 }
@@ -30,7 +41,7 @@ CatalogEntry::CatalogEntry(CatalogType type, Catalog &catalog, Identifier name_p
 CatalogEntry::~CatalogEntry() {
 }
 
-void CatalogEntry::SetAsRoot(optional_ptr<CatalogTransaction> transaction) {
+void CatalogEntry::SetAsRoot(optional_ptr<CatalogTransaction> transaction, optional_ptr<CatalogEntry> previous) {
 }
 
 // LCOV_EXCL_START
@@ -125,8 +136,16 @@ Identifier CatalogEntry::ParentSchemaName() const {
 	throw InternalException("CatalogEntry::ParentSchemaName called on catalog entry without schema");
 }
 
+Identifier CatalogEntry::ParentSchemaName(CatalogTransaction transaction) const {
+	return ParentSchemaName();
+}
+
 vector<Identifier> CatalogEntry::ParentSchemaPath() const {
 	throw InternalException("CatalogEntry::ParentSchemaPath called on catalog entry without schema");
+}
+
+vector<Identifier> CatalogEntry::ParentSchemaPath(CatalogTransaction transaction) const {
+	return ParentSchemaPath();
 }
 
 SchemaCatalogEntry &CatalogEntry::ParentSchema(CatalogTransaction transaction) const {
@@ -139,10 +158,15 @@ SchemaCatalogEntry &CatalogEntry::ParentSchema(ClientContext &context) const {
 	return ParentSchema(catalog.GetCatalogTransaction(context));
 }
 
+idx_t CatalogEntry::ParentSchemaOid() const {
+	return 0;
+}
+
 unique_ptr<CreateInfo> CatalogEntry::GetSerializedInfo() const {
 	auto info = GetInfo();
 	info->permissions = permissions;
 	info->oid = oid;
+	info->schema_oid = ParentSchemaOid();
 	return info;
 }
 
@@ -162,6 +186,9 @@ void CatalogEntry::Rollback(CatalogEntry &prev_entry) {
 
 bool CatalogEntry::CreatedObject(const CatalogEntry &prev_entry) {
 	return prev_entry.type == CatalogType::INVALID || prev_entry.type == CatalogType::DELETED_ENTRY;
+}
+
+void CatalogEntry::BeforeDrop(CatalogTransaction transaction) {
 }
 
 void CatalogEntry::OnDrop() {

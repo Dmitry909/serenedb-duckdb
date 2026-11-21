@@ -29,7 +29,7 @@ vector<QualifiedName> Binder::TruncateIdentitySequences(ClientContext &context, 
 	}
 	for (auto &owned : dependencies->OwnedEntries(catalog.GetCatalogTransaction(context), table)) {
 		auto &entry = owned.get();
-		result.emplace_back(catalog.GetName(), entry.ParentSchemaName(), entry.name);
+		result.emplace_back(catalog.GetName(), entry.ParentSchema(context).name, entry.name);
 	}
 	return result;
 }
