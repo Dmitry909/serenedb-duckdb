@@ -103,7 +103,7 @@ vector<unique_ptr<BoundConstraint>> Binder::BindConstraints(ClientContext &conte
 
 vector<unique_ptr<BoundConstraint>> Binder::BindConstraints(const TableCatalogEntry &table) {
 	auto binder = CreateTableBinder(context, table.ParentSchema(context), this);
-	binder->entry_retriever.SetPrincipal(nullptr);
+	binder->BindStoredDefinition();
 	return binder->BindConstraints(table.GetConstraints(), table.name, table.GetColumns());
 }
 
@@ -325,7 +325,7 @@ unique_ptr<ParsedExpression> Binder::QualifyTableExpression(ClientContext &conte
 	    table.ParentCatalog().IsTemporaryCatalog()) {
 		return expression;
 	}
-	CatalogEntryRetriever table_scope(context);
+	auto table_scope = CatalogEntryRetriever::Internal(context);
 	table_scope.SetTableSearchPath(table.ParentSchema(context));
 	ForEachName(
 	    table_scope, *expression,
@@ -772,18 +772,21 @@ void Binder::BindDefaultValue(const ColumnDefinition &column, vector<unique_ptr<
 	BindDefaultValues(col_list, bound_defaults, schema);
 }
 
-void Binder::BindDefaultValues(const TableCatalogEntry &table, vector<unique_ptr<Expression>> &bound_defaults) {
-	const auto lookup_principal = entry_retriever.GetPrincipal();
-	entry_retriever.SetPrincipal(nullptr);
-	absl::Cleanup restore_principal = [&] {
-		entry_retriever.SetPrincipal(lookup_principal);
+void Binder::BindDefaultValues(const TableCatalogEntry &table, vector<unique_ptr<Expression>> &bound_defaults,
+                               const std::function<bool(const ColumnDefinition &)> &evaluated) {
+	const auto lookup_role = entry_retriever.GetCheckAs();
+	BindStoredDefinition();
+	absl::Cleanup restore_role = [&] {
+		entry_retriever.SetCheckAs(lookup_role);
 	};
-	BindDefaultValues(table.GetColumns(), bound_defaults, table.ParentSchema(context));
+	BindDefaultValues(table.GetColumns(), bound_defaults, table.ParentSchema(context), evaluated);
 }
 
 void Binder::BindDefaultValues(const ColumnList &columns, vector<unique_ptr<Expression>> &bound_defaults,
-                               const SchemaCatalogEntry &schema) {
+                               const SchemaCatalogEntry &schema,
+                               const std::function<bool(const ColumnDefinition &)> &evaluated) {
 	auto default_binder = CreateTableBinder(context, schema, this);
+	shared_ptr<Binder> unused_binder;
 
 	for (auto &column : columns.Physical()) {
 		unique_ptr<Expression> bound_default;
@@ -794,7 +797,15 @@ void Binder::BindDefaultValues(const ColumnList &columns, vector<unique_ptr<Expr
 			if (default_copy->HasParameter()) {
 				throw BinderException("DEFAULT values cannot contain parameters");
 			}
-			ConstantBinder default_value_binder(*default_binder, context, "DEFAULT value");
+			auto binder = default_binder;
+			if (evaluated && !evaluated(column)) {
+				if (!unused_binder) {
+					unused_binder = CreateTableBinder(context, schema, this);
+					unused_binder->BindUnchecked();
+				}
+				binder = unused_binder;
+			}
+			ConstantBinder default_value_binder(*binder, context, "DEFAULT value");
 			default_value_binder.target_type = column.Type();
 			bound_default = default_value_binder.Bind(default_copy);
 		} else {
@@ -1017,8 +1028,8 @@ static EntryLookupInfo ReferencedTableLookup(SchemaCatalogEntry &schema, const F
 
 static void RequireReferences(CatalogEntryRetriever &entry_retriever, CatalogEntry &entry,
                               const ForeignKeyConstraint &fk) {
-	auto principal = entry_retriever.GetPrincipal();
-	if (!principal || entry.type != CatalogType::TABLE_ENTRY) {
+	auto &role = entry_retriever.CheckAs();
+	if (role.is_superuser || entry.type != CatalogType::TABLE_ENTRY) {
 		return;
 	}
 	auto &table = entry.Cast<TableCatalogEntry>();
@@ -1027,7 +1038,7 @@ static void RequireReferences(CatalogEntryRetriever &entry_retriever, CatalogEnt
 		Identifier name(column);
 		acls.push_back(table.GetColumn(table.GetColumnIndex(name)).Acl());
 	}
-	if (!principal->CanColumns(table.permissions, AclMode::References, acls)) {
+	if (!role.CanColumns(table.permissions, AclMode::References, acls)) {
 		ThrowPermissionDenied(table);
 	}
 }

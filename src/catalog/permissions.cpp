@@ -2,11 +2,20 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/function_entry.hpp"
+#include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/role_entry.hpp"
+#include "duckdb/catalog/catalog_set.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/hash.hpp"
@@ -46,9 +55,12 @@ AclMode Permissions::AllPrivileges(CatalogType acl_class) {
 	case CatalogType::TYPE_ENTRY:
 	case CatalogType::FOREIGN_SERVER_ENTRY:
 	case CatalogType::FOREIGN_DATA_WRAPPER_ENTRY:
+	case CatalogType::LANGUAGE_ENTRY:
 		return AclMode::Usage;
 	case CatalogType::TABLESPACE_ENTRY:
 		return AclMode::Create;
+	case CatalogType::PARAMETER_ENTRY:
+		return AclMode::Set | AclMode::AlterSystem;
 	default:
 		return AclMode::NoRights;
 	}
@@ -62,6 +74,7 @@ AclMode Permissions::PublicPrivileges(CatalogType acl_class) {
 	case CatalogType::TABLE_MACRO_ENTRY:
 		return AclMode::Execute;
 	case CatalogType::TYPE_ENTRY:
+	case CatalogType::LANGUAGE_ENTRY:
 		return AclMode::Usage;
 	default:
 		return AclMode::NoRights;
@@ -70,11 +83,14 @@ AclMode Permissions::PublicPrivileges(CatalogType acl_class) {
 
 bool Permissions::TryParsePrivilege(std::string_view keyword, CatalogType acl_class, AclMode &result) {
 	static const case_insensitive_map_view_t<AclMode> names {
-	    {"select", AclMode::Select},   {"insert", AclMode::Insert},     {"update", AclMode::Update},
-	    {"delete", AclMode::Delete},   {"truncate", AclMode::Truncate}, {"references", AclMode::References},
-	    {"trigger", AclMode::Trigger}, {"maintain", AclMode::Maintain}, {"execute", AclMode::Execute},
-	    {"usage", AclMode::Usage},     {"create", AclMode::Create},     {"temporary", AclMode::CreateTemp},
-	    {"temp", AclMode::CreateTemp}, {"connect", AclMode::Connect},
+	    {"select", AclMode::Select},     {"insert", AclMode::Insert},
+	    {"update", AclMode::Update},     {"delete", AclMode::Delete},
+	    {"truncate", AclMode::Truncate}, {"references", AclMode::References},
+	    {"trigger", AclMode::Trigger},   {"maintain", AclMode::Maintain},
+	    {"execute", AclMode::Execute},   {"usage", AclMode::Usage},
+	    {"create", AclMode::Create},     {"temporary", AclMode::CreateTemp},
+	    {"temp", AclMode::CreateTemp},   {"connect", AclMode::Connect},
+	    {"set", AclMode::Set},           {"alter system", AclMode::AlterSystem},
 	};
 	const auto allowed = AllPrivileges(acl_class);
 	if (StringUtil::CIEquals(keyword, "ALL")) {
@@ -106,6 +122,24 @@ vector<AclItem> Permissions::AclDefault(CatalogType acl_class, idx_t owner) {
 std::span<const AclItem> Permissions::ForeignDataWrapperAcl(idx_t wrapper) const {
 	for (auto &row : foreign_data_wrappers) {
 		if (row.oid == wrapper) {
+			return row.acl;
+		}
+	}
+	return {};
+}
+
+std::span<const AclItem> Permissions::LanguageAcl(idx_t language) const {
+	for (auto &row : languages) {
+		if (row.oid == language) {
+			return row.acl;
+		}
+	}
+	return {};
+}
+
+std::span<const AclItem> Permissions::ParameterAcl(std::string_view parameter) const {
+	for (auto &row : parameters) {
+		if (StringUtil::CIEquals(row.name, parameter)) {
 			return row.acl;
 		}
 	}
@@ -169,6 +203,20 @@ static void Revoke(vector<AclItem> &acl, idx_t grantee, idx_t grantor, AclMode p
 	          acl.end());
 }
 
+static void ReplaceOwner(vector<AclItem> &acl, idx_t old_owner, idx_t new_owner) {
+	vector<AclItem> replaced;
+	for (auto item : acl) {
+		if (item.grantee == old_owner) {
+			item.grantee = new_owner;
+		}
+		if (item.grantor == old_owner) {
+			item.grantor = new_owner;
+		}
+		Grant(replaced, item.grantee, item.grantor, item.privs, item.grant_option);
+	}
+	acl = std::move(replaced);
+}
+
 static void Apply(vector<AclItem> &acl, idx_t grantor, AclMode grantable, AclMode privileges,
                   const AlterPermissionsInfo &info) {
 	if (info.revoke) {
@@ -213,6 +261,9 @@ static void ApplyGrant(const AlterPermissionsInfo &info, idx_t owner, vector<Acl
 	if (info.privileges != AclMode::NoRights) {
 		Apply(stored, grantor, grantable, info.privileges, info);
 		acl = std::move(stored);
+		if (acl.empty() && !Permissions::AclDefault(acl_class, owner).empty()) {
+			acl.push_back(AclItem {owner, owner, AclMode::NoRights, AclMode::NoRights});
+		}
 		if (info.revoke && columns && (info.privileges & ACL_COLUMN_PRIVILEGES) != AclMode::NoRights) {
 			for (auto &column : columns->Logical()) {
 				if (column.Acl().empty()) {
@@ -268,17 +319,15 @@ void AlterPermissionsInfo::ApplyTo(Permissions &permissions, CatalogType entry_t
 		return;
 	}
 	if (!info.new_owner.empty()) {
-		const auto old_owner = owner;
-		if (info.new_owner_id == old_owner) {
+		if (info.new_owner_id == owner) {
 			return;
 		}
-		acl.erase(
-		    std::remove_if(acl.begin(), acl.end(),
-		                   [&](const AclItem &item) { return item.grantee == old_owner && item.grantor == old_owner; }),
-		    acl.end());
-		for (auto &item : acl) {
-			if (item.grantor == old_owner) {
-				item.grantor = info.new_owner_id;
+		ReplaceOwner(acl, owner, info.new_owner_id);
+		if (columns) {
+			for (auto &column : columns->Logical()) {
+				auto column_acl = column.Acl();
+				ReplaceOwner(column_acl, owner, info.new_owner_id);
+				columns->GetColumnMutable(column.Logical()).SetAcl(std::move(column_acl));
 			}
 		}
 		owner = info.new_owner_id;
@@ -312,13 +361,80 @@ void AlterPermissionsInfo::ApplyTo(Permissions &permissions, CatalogType entry_t
 		auto row = std::find_if(wrappers.begin(), wrappers.end(),
 		                        [&](const ObjectAcl &entry) { return entry.oid == info.foreign_data_wrapper_id; });
 		auto row_acl = row == wrappers.end() ? vector<AclItem> {} : row->acl;
-		ApplyGrant(info, info.foreign_data_wrapper_owner_id, row_acl, CatalogType::FOREIGN_DATA_WRAPPER_ENTRY, nullptr);
-		if (row_acl.empty()) {
-			if (row != wrappers.end()) {
-				wrappers.erase(row);
-			}
-		} else if (row == wrappers.end()) {
+		ApplyGrant(info, info.object_owner_id, row_acl, CatalogType::FOREIGN_DATA_WRAPPER_ENTRY, nullptr);
+		if (row == wrappers.end()) {
 			wrappers.push_back(ObjectAcl {info.foreign_data_wrapper_id, std::move(row_acl)});
+		} else {
+			row->acl = std::move(row_acl);
+		}
+		return;
+	}
+
+	if (info.language_id) {
+		auto &languages = permissions.languages;
+		auto row = std::find_if(languages.begin(), languages.end(),
+		                        [&](const ObjectAcl &entry) { return entry.oid == info.language_id; });
+		auto row_acl = row == languages.end() ? vector<AclItem> {} : row->acl;
+		ApplyGrant(info, info.object_owner_id, row_acl, CatalogType::LANGUAGE_ENTRY, nullptr);
+		if (row == languages.end()) {
+			languages.push_back(ObjectAcl {info.language_id, std::move(row_acl)});
+		} else {
+			row->acl = std::move(row_acl);
+		}
+		return;
+	}
+
+	if (info.relation_id) {
+		auto &relations = permissions.relations;
+		auto row = std::find_if(relations.begin(), relations.end(),
+		                        [&](const RelationAcl &entry) { return entry.oid == info.relation_id; });
+		auto row_acl = row == relations.end() ? info.relation_acl : row->acl;
+		ColumnList column_list;
+		if (row != relations.end()) {
+			for (auto &column : row->columns) {
+				ColumnDefinition definition(column.column, LogicalType::VARCHAR);
+				definition.SetAcl(column.acl);
+				column_list.AddColumn(std::move(definition));
+			}
+		}
+		for (auto &privilege : info.column_privileges) {
+			if (!column_list.ColumnExists(privilege.column)) {
+				column_list.AddColumn(ColumnDefinition(privilege.column, LogicalType::VARCHAR));
+			}
+		}
+		ApplyGrant(info, info.object_owner_id, row_acl, CatalogType::TABLE_ENTRY, &column_list);
+		vector<ColumnAcl> columns;
+		for (auto &column : column_list.Logical()) {
+			if (!column.Acl().empty()) {
+				columns.push_back(ColumnAcl {column.Name(), column.Acl()});
+			}
+		}
+		if (row_acl == info.relation_acl && columns.empty()) {
+			if (row != relations.end()) {
+				relations.erase(row);
+			}
+		} else if (row == relations.end()) {
+			relations.push_back(RelationAcl {info.relation_id, std::move(row_acl), std::move(columns)});
+		} else {
+			row->acl = std::move(row_acl);
+			row->columns = std::move(columns);
+		}
+		return;
+	}
+
+	if (!info.parameter.empty()) {
+		auto &rows = permissions.parameters;
+		auto row = std::find_if(rows.begin(), rows.end(), [&](const NamedAcl &entry) {
+			return StringUtil::CIEquals(entry.name, info.parameter);
+		});
+		auto row_acl = row == rows.end() ? vector<AclItem> {} : row->acl;
+		ApplyGrant(info, info.object_owner_id, row_acl, CatalogType::PARAMETER_ENTRY, nullptr);
+		if (row_acl.empty() || row_acl == Permissions::AclDefault(CatalogType::PARAMETER_ENTRY, info.object_owner_id)) {
+			if (row != rows.end()) {
+				rows.erase(row);
+			}
+		} else if (row == rows.end()) {
+			rows.push_back(NamedAcl {info.parameter, std::move(row_acl)});
 		} else {
 			row->acl = std::move(row_acl);
 		}
@@ -372,6 +488,16 @@ static idx_t FilterWords(idx_t members) {
 	return std::bit_ceil(std::max<idx_t>(1, (members + 3) / 4));
 }
 
+const RoleAccess &RoleAccess::System() {
+	static const RoleAccess system = [] {
+		RoleAccess access;
+		access.options = ~RoleOption::None;
+		access.is_superuser = true;
+		return access;
+	}();
+	return system;
+}
+
 bool RoleAccess::Uses(idx_t other) const {
 	return other == role || (!closure_filter.empty() && FilterMayContain(closure_filter, other) &&
 	                         std::binary_search(closure.begin(), closure.end(), other));
@@ -395,6 +521,39 @@ static AclMode Held(const RoleAccess &access, std::span<const AclItem> acl, AclM
 	return held;
 }
 
+static AclMode CapabilityModes(const RoleAccess &access, CatalogType type) {
+	AclMode modes = AclMode::NoRights;
+	if (access.capabilities == RoleCapability::None) {
+		return modes;
+	}
+	const auto has = [&](RoleCapability capability) {
+		return (access.capabilities & capability) == capability;
+	};
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY:
+	case CatalogType::SEQUENCE_ENTRY:
+		if (has(RoleCapability::ReadAllData)) {
+			modes |= AclMode::Select;
+		}
+		if (has(RoleCapability::WriteAllData)) {
+			modes |= AclMode::Insert | AclMode::Update | AclMode::Delete;
+		}
+		if (has(RoleCapability::Maintain) && type != CatalogType::SEQUENCE_ENTRY) {
+			modes |= AclMode::Maintain;
+		}
+		break;
+	case CatalogType::SCHEMA_ENTRY:
+		if (has(RoleCapability::ReadAllData) || has(RoleCapability::WriteAllData)) {
+			modes |= AclMode::Usage;
+		}
+		break;
+	default:
+		break;
+	}
+	return modes;
+}
+
 static bool Allows(const RoleAccess &access, std::span<const AclItem> stored, CatalogType type, AclMode need,
                    bool any) {
 	if (need == AclMode::NoRights) {
@@ -403,10 +562,13 @@ static bool Allows(const RoleAccess &access, std::span<const AclItem> stored, Ca
 	const auto done = [&](AclMode have) {
 		return any ? (have & need) != AclMode::NoRights : (have & need) == need;
 	};
+	AclMode have = CapabilityModes(access, type);
 	if (stored.empty()) {
-		return done(Permissions::PublicPrivileges(type));
+		return done(have | Permissions::PublicPrivileges(type));
 	}
-	AclMode have = AclMode::NoRights;
+	if (done(have)) {
+		return true;
+	}
 	for (auto &item : stored) {
 		if (Reaches(access, item)) {
 			have |= item.privs;
@@ -464,7 +626,44 @@ AclMode RoleAccess::GrantableModes(std::span<const AclItem> acl) const {
 	return Held(*this, acl, &AclItem::grant_option);
 }
 
-SecuritySnapshot::SecuritySnapshot(vector<Role> roles_p) {
+static vector<idx_t> Reachable(const unordered_map<idx_t, SecuritySnapshot::Node> &nodes, idx_t role,
+                               bool Membership::*option) {
+	unordered_set<idx_t> seen {role};
+	vector<idx_t> work {role};
+	while (!work.empty()) {
+		auto it = nodes.find(work.back());
+		work.pop_back();
+		if (it == nodes.end()) {
+			continue;
+		}
+		for (auto &edge : it->second.member_of) {
+			if ((!option || edge.*option) && nodes.count(edge.role) && seen.insert(edge.role).second) {
+				work.push_back(edge.role);
+			}
+		}
+	}
+	vector<idx_t> result(seen.begin(), seen.end());
+	std::sort(result.begin(), result.end());
+	return result;
+}
+
+SecuritySnapshot::SecuritySnapshot(unordered_map<idx_t, Node> nodes_p, unordered_map<string, idx_t> database_owners_p,
+                                   idx_t database_owner_role_p,
+                                   unordered_map<string, unordered_map<idx_t, Relation>> relations_p)
+    : nodes(std::move(nodes_p)), database_owners(std::move(database_owners_p)),
+      database_owner_role(database_owner_role_p), relations(std::move(relations_p)) {
+	vector<Role> roles_p;
+	roles_p.reserve(nodes.size());
+	for (auto &[oid, node] : nodes) {
+		by_name.emplace(node.name, oid);
+		auto closure = Reachable(nodes, oid, &Membership::inherit_option);
+		auto capabilities = RoleCapability::None;
+		for (auto member : closure) {
+			capabilities |= nodes.find(member)->second.capabilities;
+		}
+		roles_p.push_back(
+		    Role {oid, node.options, capabilities, std::move(closure), Reachable(nodes, oid, &Membership::set_option)});
+	}
 	std::sort(roles_p.begin(), roles_p.end(), [](const Role &lhs, const Role &rhs) { return lhs.role < rhs.role; });
 	idx_t total = 0;
 	for (auto &role : roles_p) {
@@ -484,6 +683,7 @@ SecuritySnapshot::SecuritySnapshot(vector<Role> roles_p) {
 		RoleAccess access;
 		access.role = role.role;
 		access.options = role.options;
+		access.capabilities = role.capabilities;
 		access.is_superuser = HasOption(role.options, RoleOption::Superuser);
 		if (!role.closure.empty()) {
 			const auto words = FilterWords(role.closure.size());
@@ -512,6 +712,46 @@ SecuritySnapshot::SecuritySnapshot(vector<Role> roles_p) {
 SecuritySnapshot::~SecuritySnapshot() {
 }
 
+shared_ptr<const SecuritySnapshot> SecuritySnapshot::Build(Catalog &cluster, CatalogTransaction transaction) {
+	unordered_map<idx_t, Node> nodes;
+	cluster.ScanTopLevelEntries(transaction, CatalogType::ROLE_ENTRY, [&](CatalogEntry &entry) {
+		auto &role = entry.Cast<RoleEntry>();
+		nodes[role.oid] = Node {role.name.GetIdentifierName(), role.Options(), role.Capabilities(), role.MemberOf()};
+	});
+	unordered_map<string, idx_t> database_owners;
+	unordered_map<string, unordered_map<idx_t, Relation>> relations;
+	auto &config = DBConfig::GetConfig(cluster.GetDatabase());
+	cluster.ScanTopLevelEntries(transaction, CatalogType::DATABASE_ENTRY, [&](CatalogEntry &entry) {
+		database_owners.emplace(entry.name.GetIdentifierName(), entry.permissions.owner);
+		for (auto &row : entry.permissions.relations) {
+			relations[entry.name.GetIdentifierName()][row.oid] =
+			    Relation {Permissions {config.bootstrap_role, row.acl}, row.columns};
+		}
+	});
+	return make_shared_ptr<const SecuritySnapshot>(std::move(nodes), std::move(database_owners),
+	                                               config.database_owner_role, std::move(relations));
+}
+
+shared_ptr<const SecuritySnapshot> SecuritySnapshot::ForDatabase(const Identifier &database) const {
+	if (!nodes.count(database_owner_role)) {
+		return nullptr;
+	}
+	auto owner = database_owners.find(database.GetIdentifierName());
+	if (owner == database_owners.end() || !nodes.count(owner->second)) {
+		return nullptr;
+	}
+	lock_guard<mutex> guard(derived_lock);
+	auto &result = derived[owner->second];
+	if (!result) {
+		auto implied = nodes;
+		implied[owner->second].member_of.push_back(
+		    Membership {database_owner_role, database_owner_role, false, true, true});
+		result =
+		    make_shared_ptr<const SecuritySnapshot>(std::move(implied), unordered_map<string, idx_t>(), 0, relations);
+	}
+	return result;
+}
+
 optional_ptr<const RoleAccess> SecuritySnapshot::Access(idx_t role) const {
 	auto it = std::lower_bound(roles.begin(), roles.end(), role,
 	                           [](const RoleAccess &access, idx_t value) { return access.role < value; });
@@ -519,6 +759,135 @@ optional_ptr<const RoleAccess> SecuritySnapshot::Access(idx_t role) const {
 		return nullptr;
 	}
 	return &*it;
+}
+
+optional_ptr<const SecuritySnapshot::Node> SecuritySnapshot::Find(idx_t role) const {
+	auto it = nodes.find(role);
+	return it == nodes.end() ? nullptr : &it->second;
+}
+
+optional_idx SecuritySnapshot::FindByName(std::string_view name) const {
+	auto it = by_name.find(name);
+	return it == by_name.end() ? optional_idx() : optional_idx(it->second);
+}
+
+std::string_view SecuritySnapshot::NameOf(idx_t role) const {
+	auto node = Find(role);
+	return node ? std::string_view(node->name) : std::string_view();
+}
+
+RoleMemberships SecuritySnapshot::MembershipsOf(idx_t role) const {
+	RoleMemberships result;
+	if (role == 0) {
+		return result;
+	}
+	result.members = Reachable(nodes, role, nullptr);
+	for (auto member : result.members) {
+		auto node = Find(member);
+		if (!node) {
+			continue;
+		}
+		for (auto &edge : node->member_of) {
+			if (edge.admin_option) {
+				result.admin.push_back(edge.role);
+			}
+		}
+	}
+	std::sort(result.admin.begin(), result.admin.end());
+	return result;
+}
+
+optional_ptr<const SecuritySnapshot::Relation> SecuritySnapshot::FindRelation(std::string_view database,
+                                                                              idx_t relation) const {
+	if (relations.empty()) {
+		return nullptr;
+	}
+	auto rows = relations.find(database);
+	if (rows == relations.end()) {
+		return nullptr;
+	}
+	auto row = rows->second.find(relation);
+	return row == rows->second.end() ? nullptr : &row->second;
+}
+
+optional_ptr<const Permissions> SecuritySnapshot::RelationPermissions(std::string_view database, idx_t relation) const {
+	auto row = FindRelation(database, relation);
+	return row ? &row->permissions : nullptr;
+}
+
+optional_ptr<const vector<ColumnAcl>> SecuritySnapshot::RelationColumns(std::string_view database,
+                                                                        idx_t relation) const {
+	auto row = FindRelation(database, relation);
+	return row && !row->columns.empty() ? &row->columns : nullptr;
+}
+
+const Permissions &EffectivePermissions(ClientContext &context, const CatalogEntry &entry) {
+	if (!entry.internal || !context.security) {
+		return entry.permissions;
+	}
+	auto permissions =
+	    context.security->RelationPermissions(entry.ParentCatalog().GetName().GetIdentifierName(), entry.oid);
+	return permissions ? *permissions : entry.permissions;
+}
+
+optional_ptr<const vector<ColumnAcl>> EffectiveColumnAcls(ClientContext &context, const CatalogEntry &entry) {
+	if (!entry.internal || !context.security) {
+		return nullptr;
+	}
+	return context.security->RelationColumns(entry.ParentCatalog().GetName().GetIdentifierName(), entry.oid);
+}
+
+std::span<const AclItem> FindColumnAcl(const vector<ColumnAcl> &columns, const Identifier &column) {
+	for (auto &row : columns) {
+		if (row.column == column) {
+			return row.acl;
+		}
+	}
+	return {};
+}
+
+std::span<const AclItem> ColumnAclAt(const CatalogEntry &entry, optional_ptr<const vector<ColumnAcl>> column_acls,
+                                     idx_t column_index) {
+	if (entry.type == CatalogType::VIEW_ENTRY) {
+		auto &view = entry.Cast<ViewCatalogEntry>();
+		if (!column_acls) {
+			return view.ColumnAcl(column_index);
+		}
+		return FindColumnAcl(*column_acls, column_index < view.aliases.size()
+		                                       ? view.aliases[column_index]
+		                                       : view.GetColumnInfo()->names[column_index]);
+	}
+	auto &column = entry.Cast<TableCatalogEntry>().GetColumn(LogicalIndex(column_index));
+	return column_acls ? FindColumnAcl(*column_acls, column.Name()) : std::span<const AclItem>(column.Acl());
+}
+
+optional_idx SecuritySnapshot::BestAdmin(idx_t member, idx_t role) const {
+	if (member == role) {
+		return optional_idx();
+	}
+	unordered_set<idx_t> seen {member};
+	vector<idx_t> level {member};
+	while (!level.empty()) {
+		vector<idx_t> next;
+		for (auto current : level) {
+			auto node = Find(current);
+			if (!node) {
+				continue;
+			}
+			for (auto &edge : node->member_of) {
+				if (edge.role == role && edge.admin_option) {
+					return current;
+				}
+			}
+			for (auto &edge : node->member_of) {
+				if (edge.inherit_option && seen.insert(edge.role).second) {
+					next.push_back(edge.role);
+				}
+			}
+		}
+		level = std::move(next);
+	}
+	return optional_idx();
 }
 
 bool IsUnowned(const CatalogEntry &entry) {
@@ -530,10 +899,197 @@ bool IsUnowned(const CatalogEntry &entry) {
 	return entry.permissions.owner == 0 && (entry.internal || !stores_owners);
 }
 
-bool CanUseSchema(optional_ptr<const RoleAccess> principal, const CatalogEntry &schema) {
-	return !principal || schema.internal || IsUnowned(schema) ||
+bool CanUseSchema(const RoleAccess &role, const CatalogEntry &schema) {
+	return role.is_superuser || schema.internal || IsUnowned(schema) ||
 	       schema.ParentCatalog().Compatibility() != SqlCompatibility::POSTGRES ||
-	       principal->Can(CatalogType::SCHEMA_ENTRY, schema.permissions, AclMode::Usage);
+	       role.Can(CatalogType::SCHEMA_ENTRY, schema.permissions, AclMode::Usage);
+}
+
+static bool IsClusterDatabase(AttachedDatabase &database) {
+	return database.GetCatalog().UsesCatalogLog() && !database.IsReadOnly();
+}
+
+static optional_ptr<CatalogEntry> FindForeignServer(ClientContext &context, const Identifier &name) {
+	for (auto &db : DatabaseManager::Get(*context.db).GetDatabases()) {
+		if (!IsClusterDatabase(*db)) {
+			continue;
+		}
+		auto &duck_catalog = db->GetCatalog().Cast<DuckCatalog>();
+		auto server = duck_catalog.GetCatalogSet(CatalogType::FOREIGN_SERVER_ENTRY)
+		                  .GetEntry(duck_catalog.GetCatalogTransaction(context), name);
+		if (server) {
+			return server;
+		}
+	}
+	return nullptr;
+}
+
+static bool CanUseDatabase(ClientContext &context, const RoleAccess &role, const Identifier &name) {
+	auto &cluster_catalog = DBConfig::GetConfig(context).cluster_catalog;
+	if (cluster_catalog.empty() ||
+	    name.GetIdentifierName() == ClientData::Get(context).default_database.GetIdentifierName()) {
+		return true;
+	}
+	auto &cluster = Catalog::GetCatalog(context, cluster_catalog).Cast<DuckCatalog>();
+	auto database =
+	    cluster.GetCatalogSet(CatalogType::DATABASE_ENTRY).GetEntry(cluster.GetCatalogTransaction(context), name);
+	return !database || role.Can(CatalogType::DATABASE_ENTRY, database->permissions, AclMode::Connect);
+}
+
+bool DatabaseVisible(ClientContext &context, const RoleAccess &role, AttachedDatabase &database) {
+	if (database.IsSystem() || database.IsTemporary() ||
+	    database.GetName() == DBConfig::GetConfig(context).cluster_catalog) {
+		return true;
+	}
+	if (IsClusterDatabase(database)) {
+		return CanUseDatabase(context, role, database.GetName());
+	}
+	auto server = FindForeignServer(context, database.GetName());
+	return server && role.Can(CatalogType::FOREIGN_SERVER_ENTRY, server->permissions, AclMode::Usage);
+}
+
+bool EntryVisible(ClientContext &context, const RoleAccess &role, CatalogEntry &entry) {
+	if (entry.type == CatalogType::DATABASE_ENTRY) {
+		return CanUseDatabase(context, role, entry.name);
+	}
+	if ((entry.type == CatalogType::TABLE_FUNCTION_ENTRY || entry.type == CatalogType::SCALAR_FUNCTION_ENTRY) &&
+	    !entry.Cast<FunctionEntry>().MayCall(role)) {
+		return false;
+	}
+	if (entry.internal || IsUnowned(entry)) {
+		return true;
+	}
+	auto &permissions = entry.permissions;
+	switch (entry.type) {
+	case CatalogType::SCHEMA_ENTRY:
+		return role.CanAny(entry.type, permissions, AclMode::Usage | AclMode::Create);
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY: {
+		if (role.CanAny(CatalogType::TABLE_ENTRY, permissions, Permissions::AllPrivileges(CatalogType::TABLE_ENTRY))) {
+			return true;
+		}
+		const auto grants = [&](std::span<const AclItem> acl) {
+			return (role.HeldModes(acl) & ACL_COLUMN_PRIVILEGES) != AclMode::NoRights;
+		};
+		if (entry.type == CatalogType::VIEW_ENTRY) {
+			auto &column_acls = entry.Cast<ViewCatalogEntry>().column_acls;
+			return std::any_of(column_acls.begin(), column_acls.end(), grants);
+		}
+		auto columns = entry.Cast<TableCatalogEntry>().GetColumns().Logical();
+		return std::any_of(columns.begin(), columns.end(),
+		                   [&](const ColumnDefinition &column) { return grants(column.Acl()); });
+	}
+	case CatalogType::SEQUENCE_ENTRY:
+		return role.CanAny(entry.type, permissions, AclMode::Usage | AclMode::Select | AclMode::Update);
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY:
+		return role.Can(entry.type, permissions, AclMode::Execute);
+	case CatalogType::TYPE_ENTRY:
+		return role.Can(entry.type, permissions, AclMode::Usage);
+	case CatalogType::JOB_ENTRY:
+		return role.Owns(permissions.owner);
+	case CatalogType::INDEX_ENTRY: {
+		auto &index = entry.Cast<IndexCatalogEntry>();
+		auto relation = index.GetRelation(index.ParentCatalog().GetCatalogTransaction(context));
+		return !relation || EntryVisible(context, role, *relation);
+	}
+	default:
+		return true;
+	}
+}
+
+static constexpr uint64_t PUBLIC_BIT = uint64_t(1) << 63;
+
+static uint64_t RoleBit(idx_t role) {
+	return role == ACL_ID_PUBLIC ? PUBLIC_BIT : uint64_t(1) << (Hash(uint64_t(role)) % 63);
+}
+
+static uint64_t GranteeBits(std::span<const AclItem> acl, AclMode privileges) {
+	uint64_t bits = 0;
+	for (auto &item : acl) {
+		if ((item.privs & privileges) != AclMode::NoRights) {
+			bits |= RoleBit(item.grantee);
+		}
+	}
+	return bits;
+}
+
+static uint64_t HolderBits(const ObjectKind &kind, const Permissions &permissions) {
+	if (permissions.owner == 0) {
+		return VISIBLE_TO_ALL;
+	}
+	auto bits = RoleBit(permissions.owner);
+	if (!permissions.UsesDefaultAcl()) {
+		return bits | GranteeBits(permissions.acl, kind.privileges);
+	}
+	return (kind.public_privileges & kind.privileges) != AclMode::NoRights ? bits | PUBLIC_BIT : bits;
+}
+
+uint64_t VisibilityBits(const CatalogEntry &entry) {
+	if (entry.internal) {
+		return VISIBLE_TO_ALL;
+	}
+	const auto kind = ObjectKindOf(entry.type);
+	switch (entry.type) {
+	case CatalogType::SCHEMA_ENTRY:
+	case CatalogType::SEQUENCE_ENTRY:
+	case CatalogType::TYPE_ENTRY:
+	case CatalogType::JOB_ENTRY:
+		return HolderBits(kind, entry.permissions);
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY: {
+		auto bits = HolderBits(kind, entry.permissions);
+		AnyColumnAcl(entry.Cast<StandardEntry>(), [&](std::span<const AclItem> acl) {
+			bits |= GranteeBits(acl, ACL_COLUMN_PRIVILEGES);
+			return false;
+		});
+		return bits;
+	}
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY: {
+		auto &macro = entry.Cast<MacroCatalogEntry>();
+		uint64_t bits = 0;
+		for (auto &overload : macro.macros) {
+			bits |= HolderBits(kind, macro.OverloadPermissions(*overload));
+		}
+		return bits;
+	}
+	default:
+		return VISIBLE_TO_ALL;
+	}
+}
+
+uint64_t ViewerBits(const RoleAccess &role) {
+	if (role.is_superuser || role.capabilities != RoleCapability::None) {
+		return VISIBLE_TO_ALL;
+	}
+	auto bits = PUBLIC_BIT | RoleBit(role.role);
+	for (auto member : role.closure) {
+		bits |= RoleBit(member);
+	}
+	return bits;
+}
+
+void CheckReference(ClientContext &context, const RoleAccess &role, CatalogEntry &entry) {
+	auto &database = entry.type == CatalogType::DATABASE_ENTRY ? entry.Cast<AttachedDatabase>()
+	                                                           : entry.ParentCatalog().GetAttached();
+	if (!DatabaseVisible(context, role, database)) {
+		auto &name = database.GetName().GetIdentifierName();
+		if (IsClusterDatabase(database)) {
+			throw PermissionException({{"detail", "User does not have CONNECT privilege."}},
+			                          StringUtil::Format("permission denied for database \"%s\"", name));
+		}
+		if (auto server = FindForeignServer(context, database.GetName())) {
+			ThrowPermissionDenied(*server);
+		}
+		throw PermissionException(
+		    {{"detail",
+		      "Only roles with the SUPERUSER attribute may use a database attached without a foreign server."}},
+		    StringUtil::Format("permission denied for database \"%s\"", name));
+	}
+	if (entry.type != CatalogType::DATABASE_ENTRY && !EntryVisible(context, role, entry)) {
+		ThrowPermissionDenied(entry);
+	}
 }
 
 template <class F>
@@ -555,6 +1111,27 @@ static bool AnyRoleReference(const CatalogEntry &entry, F &&named) {
 		if (any_acl(row.acl)) {
 			return true;
 		}
+	}
+	for (auto &row : permissions.parameters) {
+		if (any_acl(row.acl)) {
+			return true;
+		}
+	}
+	for (auto &row : permissions.languages) {
+		if (any_acl(row.acl)) {
+			return true;
+		}
+	}
+	for (auto &row : permissions.relations) {
+		if (any_acl(row.acl) || std::any_of(row.columns.begin(), row.columns.end(),
+		                                    [&](const ColumnAcl &column) { return any_acl(column.acl); })) {
+			return true;
+		}
+	}
+	if (entry.type == CatalogType::ROLE_ENTRY) {
+		auto &member_of = entry.Cast<RoleEntry>().MemberOf();
+		return std::any_of(member_of.begin(), member_of.end(),
+		                   [&](const Membership &edge) { return named(edge.grantor); });
 	}
 	if (entry.type == CatalogType::VIEW_ENTRY) {
 		auto &column_acls = entry.Cast<ViewCatalogEntry>().column_acls;
@@ -605,6 +1182,7 @@ string PermissionKindName(CatalogType type) {
 	case CatalogType::TABLE_MACRO_ENTRY:
 	case CatalogType::TABLE_FUNCTION_ENTRY:
 	case CatalogType::SCALAR_FUNCTION_ENTRY:
+	case CatalogType::PRAGMA_FUNCTION_ENTRY:
 		return "function";
 	case CatalogType::TYPE_ENTRY:
 		return "type";
@@ -620,6 +1198,10 @@ string PermissionKindName(CatalogType type) {
 		return "foreign server";
 	case CatalogType::FOREIGN_DATA_WRAPPER_ENTRY:
 		return "foreign-data wrapper";
+	case CatalogType::PARAMETER_ENTRY:
+		return "parameter";
+	case CatalogType::LANGUAGE_ENTRY:
+		return "language";
 	case CatalogType::SUBSCRIPTION_ENTRY:
 		return "subscription";
 	case CatalogType::JOB_ENTRY:

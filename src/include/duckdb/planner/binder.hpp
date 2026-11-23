@@ -18,7 +18,10 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/parser/column_definition.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_role_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/tableref/match_recognize_ref.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/qualified_name_set.hpp"
@@ -253,6 +256,14 @@ struct MacroFunctionLookup {
 	optional_ptr<ScalarMacroCatalogEntry> macro;
 };
 
+struct RequiredPrivilege {
+	reference<TableCatalogEntry> table;
+	RoleAccess role;
+	AclMode mode;
+	vector<LogicalIndex> columns;
+	bool any_column;
+};
+
 struct GlobalBinderState {
 	//! The count of bound_tables
 	idx_t bound_tables = 0;
@@ -264,6 +275,7 @@ struct GlobalBinderState {
 	vector<MacroParameterReference> macro_parameters;
 	idx_t macro_type_probing = 0;
 	unordered_map<idx_t, RoleAccess> role_access;
+	vector<RequiredPrivilege> required_privileges;
 	//! Statement properties
 	StatementProperties prop;
 	vector<shared_ptr<ColumnReadCheck>> column_reads;
@@ -393,8 +405,9 @@ public:
 
 	void SetCatalogLookupCallback(catalog_entry_callback_t callback);
 	void BindCreateViewInfo(CreateViewInfo &base);
-	static void BindView(ClientContext &context, const SelectStatement &stmt, const Identifier &catalog_name,
-	                     const Identifier &schema_name, optional_ptr<LogicalDependencyList> dependencies,
+	static void BindView(ClientContext &context, const RoleAccess &lookups, const SelectStatement &stmt,
+	                     const Identifier &catalog_name, const Identifier &schema_name,
+	                     optional_ptr<LogicalDependencyList> dependencies,
 	                     optional_ptr<vector<NameBinding>> name_bindings, const vector<Identifier> &aliases,
 	                     vector<LogicalType> &result_types, vector<Identifier> &result_names);
 
@@ -443,19 +456,27 @@ public:
 	void AddBoundView(ViewCatalogEntry &view);
 	bool InViewBody() const;
 
-	optional_ptr<const RoleAccess> principal;
-	optional_ptr<const RoleAccess> caller;
-	void SetPrincipal(optional_ptr<const RoleAccess> principal_p);
-	optional_ptr<const RoleAccess> Caller() const;
+	optional_ptr<const RoleAccess> check_as;
+	optional_ptr<const RoleAccess> current_role;
+	bool security_definer_body = false;
+	const RoleAccess &CheckAs() const;
+	const RoleAccess &CurrentRole() const;
 	const RoleAccess &AccessOf(idx_t role);
-	optional_ptr<const RoleAccess> FunctionBodyRole(optional_idx owner);
-	void BindAsFunctionBody(optional_ptr<const RoleAccess> role);
+	const RoleAccess &FunctionBodyRole(optional_idx owner);
+	void BindAsFunctionBody(const RoleAccess &role);
+	void InheritRoles(Binder &other);
+	void BindUnchecked();
+	void BindStoredDefinition();
+	void BindSharedDefinition();
 	void BindAsFunctionBody(const SelectStatement &statement);
+	void UseFunctionSearchPath(const vector<string> &config);
 	TableRefUse table_ref_use = TableRefUse::READ;
 	optional_ptr<const MergeQueryNode> on_conflict_merge;
 	BoundStatement BindTarget(TableRef &ref, TableRefUse use);
 	void CheckTableRead(TableBinding &binding, TableCatalogEntry &table);
-	void CheckTableReads();
+	void RequirePrivilege(TableCatalogEntry &table, AclMode mode, vector<LogicalIndex> columns, bool any_column);
+	void AdoptPrivilegeChecks(Binder &other);
+	void CheckPrivileges();
 	void CheckCall(FunctionEntry &function);
 	void CheckStatementKind(SQLStatement &statement);
 	void RequireSuperuser();
@@ -470,10 +491,16 @@ public:
 	string RoleName(idx_t role);
 	void RequireDatabasePrivilege(const Identifier &database, AclMode need);
 	void RequireForeignDataWrapperUsage(const RoleAccess &role, const Identifier &database, const string &wrapper);
+	void RequireLanguageUsage(const RoleAccess &role, const Identifier &database, const string &language);
 	void RequireSchemaCreate(SchemaCatalogEntry &schema);
 	void RequireTypeUsage(optional_ptr<const LogicalDependencyList> dependencies);
 	void AssignOwner(Permissions &permissions, Catalog &catalog, CatalogType objtype,
 	                 optional_ptr<SchemaCatalogEntry> schema, idx_t owner);
+	void CheckCreateRole(const CreateRoleInfo &info);
+	void CheckAlterRole(AlterRoleInfo &info);
+	void CheckDropRole(const DropInfo &info);
+	void CheckAlterDatabaseSettings(AlterDatabaseSettingsInfo &info);
+	void CheckSharedObjectComment(AlterInfo &info);
 
 	void BeginSubqueryBind(Binder &parent, ExpressionBinder &binder);
 	//! The innermost enclosing scope
@@ -604,8 +631,10 @@ private:
 	void BindGeneratedColumns(BoundCreateTableInfo &info);
 	//! Bind the default values of the columns of a table
 	void BindDefaultValues(const ColumnList &columns, vector<unique_ptr<Expression>> &bound_defaults,
-	                       const SchemaCatalogEntry &schema);
-	void BindDefaultValues(const TableCatalogEntry &table, vector<unique_ptr<Expression>> &bound_defaults);
+	                       const SchemaCatalogEntry &schema,
+	                       const std::function<bool(const ColumnDefinition &)> &evaluated = nullptr);
+	void BindDefaultValues(const TableCatalogEntry &table, vector<unique_ptr<Expression>> &bound_defaults,
+	                       const std::function<bool(const ColumnDefinition &)> &evaluated = nullptr);
 	//! Bind a limit value (LIMIT or OFFSET)
 	BoundLimitNode BindLimitValue(OrderBinder &order_binder, unique_ptr<ParsedExpression> limit_val,
 	                              LimitValueType value_type, bool is_offset);
@@ -656,7 +685,8 @@ private:
 
 	//! Resolves the base table for DROP TRIGGER, stamps catalog/schema onto stmt.info,
 	//! and registers the catalog modification. IF EXISTS only guards the trigger, not the table.
-	void BindDropTrigger(DropStatement &stmt, StatementProperties &properties);
+	void BindDropTrigger(DropInfo &info, StatementProperties &properties);
+	void BindDrop(DropInfo &info, StatementProperties &properties);
 	void BindRowIdColumns(TableCatalogEntry &table, LogicalGet &get, vector<unique_ptr<Expression>> &expressions);
 	//! Append references to the scanned pre-update (OLD) value of every physical column, in table order, to the
 	//! UPDATE child projection (before rowid). Records the input-chunk offset of the OLD block on the update.

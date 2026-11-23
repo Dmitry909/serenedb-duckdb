@@ -9,6 +9,7 @@
 #include "duckdb/common/chrono.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/progress_bar/progress_bar.hpp"
 #include "duckdb/common/serializer/buffered_file_writer.hpp"
 #include "duckdb/common/time_point.hpp"
@@ -16,6 +17,7 @@
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context_file_opener.hpp"
@@ -290,7 +292,6 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatementInternal
 	auto &profiler = QueryProfiler::Get(*this);
 	profiler.StartQuery(statement->query, IsExplainAnalyze(*this, statement.get()));
 	Planner logical_planner(*this);
-	logical_planner.binder->SetPrincipal(principal);
 	if (parameters.statement_args) {
 		auto &parameter_values = *parameters.statement_args;
 		for (auto &value : parameter_values) {
@@ -1061,59 +1062,152 @@ static absl::Duration TimeLeft(const optional_idx &deadline) {
 	return absl::Nanoseconds(TimePoint::ToNanos(left));
 }
 
-void ClientContext::CheckDatabaseReference(optional_ptr<const RoleAccess> role, Catalog &catalog) {
-	if (entry_reference_handler && role && !catalog.IsSystemCatalog() && !catalog.IsTemporaryCatalog() &&
-	    catalog.GetName() != client_data->default_database) {
-		entry_reference_handler(*this, *role, catalog.GetAttached());
+bool ClientContext::CanSee(CatalogEntry &entry) {
+	auto &role = CurrentRole();
+	return role.is_superuser || EntryVisible(*this, role, entry);
+}
+
+bool ClientContext::CanSeeDatabase(AttachedDatabase &database) {
+	auto &role = CurrentRole();
+	return role.is_superuser || DatabaseVisible(*this, role, database);
+}
+
+void ClientContext::CheckEntryReference(const RoleAccess &role, CatalogEntry &entry) {
+	if (!role.is_superuser) {
+		CheckReference(*this, role, entry);
 	}
 }
 
-void ClientContext::ResolvePrincipal() {
-	if (principal_role == DConstants::INVALID_INDEX) {
-		principal = nullptr;
+void ClientContext::CheckDatabaseReference(const RoleAccess &role, Catalog &catalog) {
+	if (!role.is_superuser && !catalog.IsSystemCatalog() && !catalog.IsTemporaryCatalog() &&
+	    catalog.GetName() != client_data->default_database) {
+		CheckReference(*this, role, catalog.GetAttached());
+	}
+}
+
+void ClientContext::ResolveCurrentRole() {
+	if (current_role_id == DConstants::INVALID_INDEX) {
+		current_role = &RoleAccess::System();
 		return;
 	}
-	principal = security ? security->Access(principal_role) : nullptr;
-	if (!principal) {
-		unknown_principal = RoleAccess();
-		unknown_principal.role = principal_role;
-		principal = &unknown_principal;
+	current_role = security ? security->Access(current_role_id) : nullptr;
+	if (!current_role) {
+		unknown_role = RoleAccess();
+		unknown_role.role = current_role_id;
+		current_role = &unknown_role;
 	}
 }
 
-void ClientContext::SetPrincipalRole(idx_t role) {
-	principal_role = role;
+RoleAccess ClientContext::AccessOf(idx_t role) const {
+	if (auto access = security ? security->Access(role) : nullptr) {
+		return *access;
+	}
+	RoleAccess missing;
+	missing.role = role;
+	return missing;
+}
+
+void ClientContext::SetCurrentRole(idx_t role) {
+	current_role_id = role;
 	InstallSecurity(db->GetSecurity());
 }
 
 void ClientContext::InstallSecurity(shared_ptr<const SecuritySnapshot> snapshot) {
-	security = std::move(snapshot);
-	ResolvePrincipal();
+	security_database = client_data->default_database;
+	auto database = snapshot ? snapshot->ForDatabase(security_database) : nullptr;
+	security_base = std::move(snapshot);
+	security = database ? std::move(database) : security_base;
+	ResolveCurrentRole();
 }
 
 void ClientContext::RefreshSecurity() {
-	if (db->CurrentSecurity() != security.get()) {
+	if (transaction.HasActiveTransaction()) {
+		auto &meta = MetaTransaction::Get(*this);
+		auto &cluster = Catalog::GetSystemCatalog(*this);
+		auto cluster_transaction = meta.TryGetTransaction(cluster.GetAttached());
+		if (cluster_transaction && !cluster_transaction->IsReadOnly()) {
+			const auto version = cluster.GetCatalogVersion(*this).GetIndex();
+			if (!local_security || local_security_version != version) {
+				local_security_version = version;
+				local_security = SecuritySnapshot::Build(cluster, cluster.GetCatalogTransaction(*this));
+			}
+			if (security_base != local_security || security_database != client_data->default_database) {
+				InstallSecurity(local_security);
+			}
+			return;
+		}
+	}
+	if (db->CurrentSecurity() != security_base.get() || security_database != client_data->default_database) {
 		InstallSecurity(db->GetSecurity());
 	}
 }
 
-void ClientContext::CheckFileAccess(const string &path) {
-	if (path == "/dev/stdin" || path == "/dev/stdout") {
+bool ClientContext::FileSecretsVisible() const {
+	if (access_scope) {
+		return SecretsVisible();
+	}
+	auto properties = ActiveStatementProperties();
+	return !properties || !properties->hide_secrets;
+}
+
+void ClientContext::CheckFileAccess(const string &requested, RoleCapability sufficient) {
+	if (requested == "/dev/stdin" || requested == "/dev/stdout") {
 		return;
 	}
+	const auto holds = [&](const RoleAccess &role) {
+		return role.is_superuser || (role.capabilities & sufficient) != RoleCapability::None;
+	};
+	if (!access_scope && holds(CurrentRole())) {
+		return;
+	}
+	const auto path = DBConfig::GetConfig(*this).SanitizeAllowedPath(requested);
+	const auto covers = [&](const string &granted) {
+		if (granted == path) {
+			return true;
+		}
+		if (!granted.empty() && StringUtil::StartsWith(path, granted) &&
+		    (StringUtil::EndsWith(granted, "/") || path[granted.size()] == '/')) {
+			return true;
+		}
+		return FileSystem::HasGlob(granted) && Glob(path.c_str(), path.size(), granted.c_str(), granted.size());
+	};
+	const auto granted = [&](const FileGrant &grant) {
+		return (grant.capability & sufficient) != RoleCapability::None && covers(grant.path);
+	};
+	const auto stored = [&](const StatementProperties &properties) {
+		return std::any_of(properties.storage_locations.begin(), properties.storage_locations.end(), covers);
+	};
 	bool allowed;
-	if (file_access_scope) {
-		auto binding = file_access_scope->principal ? file_access_scope->principal : principal;
-		allowed = file_access_scope->catalog || !binding || binding->is_superuser;
-	} else if (auto properties = ActiveStatementProperties(); properties && properties->file_access_authorized) {
-		allowed = *properties->file_access_authorized;
+	if (access_scope) {
+		auto properties = access_scope->properties.get_mutable();
+		auto &role = access_scope->role ? *access_scope->role : CurrentRole();
+		allowed = access_scope->catalog ||
+		          std::any_of(access_scope->storage_locations.begin(), access_scope->storage_locations.end(), covers);
+		if (!allowed && holds(role)) {
+			allowed = true;
+			if (properties) {
+				lock_guard<mutex> guard(access_scope->recording);
+				if (!role.is_superuser && !properties->hide_secrets) {
+					properties->hide_secrets = true;
+				}
+				if (std::none_of(properties->file_grants.begin(), properties->file_grants.end(), granted)) {
+					properties->file_grants.push_back(FileGrant {path, sufficient});
+				}
+			}
+		}
 	} else {
-		allowed = !principal || principal->is_superuser;
+		auto properties = ActiveStatementProperties();
+		allowed = properties && (stored(*properties) ||
+		                         std::any_of(properties->file_grants.begin(), properties->file_grants.end(), granted));
 	}
 	if (!allowed) {
 		throw PermissionException(
-		    {{"detail", "Only roles with the SUPERUSER attribute may access server files and URLs."}},
-		    StringUtil::Format("permission denied to access \"%s\"", path));
+		    {{"detail", sufficient == RoleCapability::WriteServerFiles
+		                    ? "Only roles with privileges of the \"pg_write_server_files\" role may write to server "
+		                      "files and URLs."
+		                    : "Only roles with privileges of the \"pg_read_server_files\" role may read server files "
+		                      "and URLs."}},
+		    StringUtil::Format("permission denied to access \"%s\"", requested));
 	}
 }
 

@@ -96,12 +96,12 @@ std::string_view StatementReturnTypeToString(StatementReturnType type) {
 }
 // LCOV_EXCL_STOP
 
-void StatementProperties::RegisterDBRead(Catalog &catalog, ClientContext &context) {
+void StatementProperties::RegisterDBRead(Catalog &catalog, ClientContext &context, const RoleAccess &role) {
 	auto catalog_identity = CatalogIdentity {catalog.GetOid(), catalog.GetCatalogVersion(context)};
 	auto entry = read_databases.emplace(catalog.GetName(), catalog_identity);
 	D_ASSERT(entry.first->second == catalog_identity);
-	if (entry.second && check_database_references) {
-		context.CheckDatabaseReference(context.principal, catalog);
+	if (entry.second) {
+		context.CheckDatabaseReference(role, catalog);
 	}
 }
 
@@ -118,9 +118,7 @@ void StatementProperties::RegisterDBModify(Catalog &catalog, ClientContext &cont
 	if (entry.second) {
 		// new entry - set the identity
 		entry.first->second.identity = catalog_identity;
-		if (check_database_references) {
-			context.CheckDatabaseReference(context.principal, catalog);
-		}
+		context.CheckDatabaseReference(context.CurrentRole(), catalog);
 	} else {
 		// existing entry - verify this has the same identity
 		D_ASSERT(entry.first->second.identity == catalog_identity);

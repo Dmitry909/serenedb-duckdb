@@ -268,9 +268,8 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		GetStatementProperties().RegisterDataRead(table, context, table_index);
 
 		unique_ptr<FunctionData> bind_data;
-		ClientContext::FileAccessScope file_access_scope;
-		file_access_scope.catalog = true;
-		ClientContext::FileAccessScopeGuard file_access_guard(context, file_access_scope);
+		const ClientContext::AccessScope access_scope {.catalog = true};
+		ClientContext::AccessScopeGuard access_guard(context, access_scope);
 		auto scan_function = table.GetScanFunction(context, bind_data, table_lookup);
 		if (bind_data && !bind_data->SupportStatementCache()) {
 			SetAlwaysRequireRebind();
@@ -320,24 +319,28 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 	case CatalogType::VIEW_ENTRY: {
 		// the node is a view: get the query that the view represents
 		auto &view_catalog_entry = table_or_view->Cast<ViewCatalogEntry>();
-		unique_ptr<ColumnReadCheck> column_read;
-		if (principal && table_ref_use != TableRefUse::UTILITY_TARGET &&
+		shared_ptr<ColumnReadCheck> column_read;
+		auto &role = CheckAs();
+		auto &view_permissions = EffectivePermissions(context, view_catalog_entry);
+		if (table_ref_use != TableRefUse::UTILITY_TARGET &&
 		    (!IsUnowned(view_catalog_entry) || view_catalog_entry.ParentCatalog().IsSystemCatalog()) &&
-		    !principal->Can(CatalogType::TABLE_ENTRY, view_catalog_entry.permissions, AclMode::Select)) {
-			column_read = make_uniq<ColumnReadCheck>(view_catalog_entry, *principal);
+		    !role.Can(CatalogType::TABLE_ENTRY, view_permissions, AclMode::Select)) {
+			column_read = make_shared_ptr<ColumnReadCheck>(view_catalog_entry, view_permissions, role, true,
+			                                               EffectiveColumnAcls(context, view_catalog_entry));
 			if (!column_read->CanReadAny()) {
 				ThrowPermissionDenied(view_catalog_entry);
 			}
+			global_binder_state->column_reads.push_back(column_read);
 		}
 		// We need to use a new binder for the view that doesn't reference any CTEs
 		// defined for this binder so there are no collisions between the CTEs defined
 		// for the view and for the current query
 		auto view_binder = Binder::CreateBinder(context, this, BinderType::VIEW_BINDER);
 		view_binder->SetCanContainNulls(true);
-		if (principal && view_catalog_entry.security_invoker) {
-			view_binder->principal = Caller();
-		} else if (principal && !IsUnowned(view_catalog_entry)) {
-			view_binder->principal = &AccessOf(view_catalog_entry.permissions.owner);
+		if (!role.IsSystem() && view_catalog_entry.security_invoker) {
+			view_binder->check_as = &CurrentRole();
+		} else if (!role.IsSystem() && !IsUnowned(view_catalog_entry)) {
+			view_binder->check_as = &AccessOf(view_catalog_entry.permissions.owner);
 		}
 
 		// The view may contain CTEs, but maybe only in the cte_map, so we need create CTE nodes for them

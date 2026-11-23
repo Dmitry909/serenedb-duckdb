@@ -6,12 +6,17 @@ CreateRoleStatement <- 'CREATE' RoleOrUser ColId 'WITH'? CreateRoleClause*
 CreateRoleClause <- RoleOption / RoleMembershipClause
 RoleMembershipClause <- InRoleClause / RoleMembersClause / AdminClause
 InRoleClause      <- 'IN' ('ROLE' / 'GROUP') List(ColId)
-RoleMembersClause <- 'ROLE' List(ColId)
+RoleMembersClause <- ('ROLE' / 'USER') List(ColId)
 AdminClause       <- 'ADMIN' List(ColId)
 DropRoleStatement   <- 'DROP' RoleOrUser IfExists? List(ColId)
 # RENAME TO is tried before the per-role GUC and attribute-option lists so
 # 'RENAME'/'SET'/'RESET' are not eaten by the wrong alternative.
-AlterRoleStatement  <- 'ALTER' RoleOrUser OwnerRoleSpec (AlterRoleRename / AlterRoleConfig / AlterRoleOptionList)
+AlterRoleStatement  <- 'ALTER' RoleOrUser AlterRoleTarget (AlterRoleRename / AlterRoleInDatabase / AlterRoleConfig / AlterRoleOptionList)
+AlterGroupStatement <- 'ALTER' 'GROUP' ColId AlterGroupAction 'USER' List(ColId)
+AlterGroupAction    <- 'ADD' / 'DROP'
+AlterRoleTarget     <- AlterRoleAll / OwnerRoleSpec
+AlterRoleAll        <- 'ALL'
+AlterRoleInDatabase <- 'IN' 'DATABASE' ColId AlterRoleConfig
 AlterRoleRename     <- 'RENAME' 'TO' ColId
 # ALTER ROLE name SET guc (= | TO) value ... | SET guc FROM CURRENT | RESET guc
 # | RESET ALL  -> per-role GUC settings (pg_db_role_setting / rolconfig).
@@ -84,7 +89,7 @@ GrantFunctionTarget <- GrantRoutineKind List(RoutineSignature)
 RoutineSignature <- QualifiedName FuncArgSignature?
 GrantRoutineKind <- 'FUNCTION' / 'ROUTINE' / 'PROCEDURE'
 FuncArgSignature <- Parens(List(FuncArg)?)
-FuncArg <- (FuncArgMode? ColId Type) / (FuncArgMode? Type)
+FuncArg <- (FuncArgMode? FunctionName Type) / (FuncArgMode? Type)
 FuncArgMode <- InArgMode / OutArgMode / InoutArgMode / VariadicArgMode
 InArgMode <- 'IN'
 OutArgMode <- 'OUT'
@@ -107,9 +112,9 @@ InheritMemberOption <- 'INHERIT' OptionBool?
 SetMemberOption     <- 'SET'     OptionBool?
 OptionBool <- 'TRUE' / 'FALSE'
 
-RoleOrUser <- 'ROLE' / 'USER'
+RoleOrUser <- 'ROLE' / 'USER' / 'GROUP'
 # Object class for GRANT/REVOKE ... ON <type> name. Absent defaults to TABLE.
-GrantObjType <- ForeignServerObjType / ForeignDataWrapperObjType / 'TABLE' / 'SEQUENCE' / 'FUNCTION' / 'DATABASE' / 'SCHEMA' / 'TYPE' / 'DOMAIN' / 'TABLESPACE'
+GrantObjType <- ForeignServerObjType / ForeignDataWrapperObjType / 'TABLE' / 'SEQUENCE' / 'FUNCTION' / 'DATABASE' / 'SCHEMA' / 'TYPE' / 'DOMAIN' / 'PARAMETER' / 'LANGUAGE' / 'TABLESPACE'
 ForeignServerObjType <- 'FOREIGN' 'SERVER'
 ForeignDataWrapperObjType <- 'FOREIGN' 'DATA' 'WRAPPER'
 # PUBLIC is the pseudo-role; otherwise a normal role identifier.
@@ -154,5 +159,6 @@ AllPrivileges <- 'ALL' 'PRIVILEGES'? PrivilegeColumns?
 # privilege (GRANT SELECT (a, b) ON t). The keyword's validity for the target
 # object class (e.g. EXECUTE on a table) is still checked in the command layer.
 Privilege <- PrivilegeKeyword PrivilegeColumns?
-PrivilegeKeyword <- 'SELECT' / 'INSERT' / 'UPDATE' / 'DELETE' / 'TRUNCATE' / 'REFERENCES' / 'TRIGGER' / 'MAINTAIN' / 'USAGE' / 'EXECUTE' / 'CONNECT' / 'TEMPORARY' / 'TEMP' / 'CREATE'
+PrivilegeKeyword <- 'SELECT' / 'INSERT' / 'UPDATE' / 'DELETE' / 'TRUNCATE' / 'REFERENCES' / 'TRIGGER' / 'MAINTAIN' / 'USAGE' / 'EXECUTE' / 'CONNECT' / 'TEMPORARY' / 'TEMP' / 'CREATE' / 'SET' / AlterSystemPrivilege
+AlterSystemPrivilege <- 'ALTER' 'SYSTEM'
 PrivilegeColumns <- Parens(List(ColId))

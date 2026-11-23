@@ -167,8 +167,12 @@ unique_ptr<AlterInfo> AlterPermissionsInfo::Copy() const {
 	result->include_functions = include_functions;
 	result->include_procedures = include_procedures;
 	result->foreign_data_wrapper_id = foreign_data_wrapper_id;
-	result->foreign_data_wrapper_owner_id = foreign_data_wrapper_owner_id;
+	result->object_owner_id = object_owner_id;
+	result->parameter = parameter;
 	result->drop_owned_role_id = drop_owned_role_id;
+	result->language_id = language_id;
+	result->relation_id = relation_id;
+	result->relation_acl = relation_acl;
 	return std::move(result);
 }
 
@@ -263,6 +267,7 @@ unique_ptr<AlterInfo> AlterRoleInfo::Copy() const {
 	result->set_option = set_option;
 	result->grant_role_id = grant_role_id;
 	result->grantor_id = grantor_id;
+	result->alter_group = alter_group;
 	return std::move(result);
 }
 
@@ -314,6 +319,53 @@ string AlterRoleInfo::ToString() const {
 		options.push_back(null_password ? "PASSWORD NULL" : "PASSWORD " + SQLString::ToString(password));
 	}
 	return result + " WITH " + StringUtil::Join(options, " ") + ";";
+}
+
+AlterDatabaseSettingsInfo::AlterDatabaseSettingsInfo(Identifier database)
+    : AlterInfo(AlterType::ALTER_DATABASE_SETTINGS, QualifiedName(Identifier(), Identifier(), std::move(database)),
+                OnEntryNotFound::THROW_EXCEPTION) {
+}
+
+AlterDatabaseSettingsInfo::AlterDatabaseSettingsInfo() : AlterInfo(AlterType::ALTER_DATABASE_SETTINGS) {
+}
+
+CatalogType AlterDatabaseSettingsInfo::GetCatalogType() const {
+	return CatalogType::DATABASE_ENTRY;
+}
+
+unique_ptr<AlterInfo> AlterDatabaseSettingsInfo::Copy() const {
+	auto result = make_uniq<AlterDatabaseSettingsInfo>();
+	result->SetQualifiedName(GetQualifiedName());
+	result->if_not_found = if_not_found;
+	result->role = role;
+	result->role_id = role_id;
+	result->all_roles = all_roles;
+	result->reset_all_config = reset_all_config;
+	result->reset_config = reset_config;
+	result->set_config = set_config;
+	result->set_connection_limit = set_connection_limit;
+	result->connection_limit = connection_limit;
+	result->set_allow_connections = set_allow_connections;
+	result->allow_connections = allow_connections;
+	return std::move(result);
+}
+
+string AlterDatabaseSettingsInfo::ToString() const {
+	auto &database = GetQualifiedName().Name().GetIdentifierName();
+	if (all_roles) {
+		return "ALTER ROLE ALL IN DATABASE " + database + ";";
+	}
+	if (role.empty()) {
+		string options;
+		if (set_allow_connections) {
+			options += allow_connections ? " ALLOW_CONNECTIONS TRUE" : " ALLOW_CONNECTIONS FALSE";
+		}
+		if (set_connection_limit) {
+			options += " CONNECTION LIMIT " + std::to_string(connection_limit);
+		}
+		return "ALTER DATABASE " + database + options + ";";
+	}
+	return "ALTER ROLE " + role + " IN DATABASE " + database + ";";
 }
 
 ReassignOwnedInfo::ReassignOwnedInfo() : AlterInfo(AlterType::REASSIGN_OWNED) {

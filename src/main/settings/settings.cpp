@@ -1,4 +1,5 @@
 #include "duckdb/main/settings.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 
@@ -57,6 +58,85 @@ void Settings::ResolveCurrentValues(ClientContext &context, vector<string> &conf
 		}
 		entry += "=" + FormatDisplayValue(context, value).ToString();
 	}
+}
+
+optional<SettingAccess> Settings::GetAccess(ClientContext &context, const Identifier &name) {
+	if (auto option = DBConfig::GetOptionByName(name)) {
+		return option->access;
+	}
+	ExtensionOption extension_option;
+	if (DBConfig::GetConfig(context).TryGetExtensionOption(name, extension_option)) {
+		return extension_option.access;
+	}
+	return optional<SettingAccess>();
+}
+
+static AclMode HeldParameterPrivileges(ClientContext &context, const Identifier &name) {
+	auto &config = DBConfig::GetConfig(context);
+	if (config.cluster_catalog.empty()) {
+		return AclMode::NoRights;
+	}
+	auto &cluster = Catalog::GetCatalog(context, config.cluster_catalog).Cast<DuckCatalog>();
+	auto holder = cluster.GetOidIndex().GetVisible(config.bootstrap_role, cluster.GetCatalogTransaction(context).view);
+	if (!holder) {
+		return AclMode::NoRights;
+	}
+	return context.CurrentRole().HeldModes(holder->permissions.ParameterAcl(name.GetIdentifierName()));
+}
+
+bool Settings::MayChange(ClientContext &context, const Identifier &name, const SettingAccess &access, SetScope scope) {
+	if (access.context == SettingContext::INTERNAL) {
+		return false;
+	}
+	if (context.CurrentRole().is_superuser) {
+		return true;
+	}
+	if (scope == SetScope::GLOBAL) {
+		return (HeldParameterPrivileges(context, name) & AclMode::AlterSystem) != AclMode::NoRights;
+	}
+	return access.context != SettingContext::SUPERUSER ||
+	       (HeldParameterPrivileges(context, name) & AclMode::Set) != AclMode::NoRights;
+}
+
+void Settings::CheckChange(ClientContext &context, const Identifier &name, const SettingAccess &access,
+                           SetScope scope) {
+	if (MayChange(context, name, access, scope)) {
+		return;
+	}
+	if (access.context == SettingContext::INTERNAL) {
+		throw Exception(unordered_map<string, string> {{"error_subtype", "CANT_CHANGE_RUNTIME_PARAM"}},
+		                ExceptionType::SETTINGS,
+		                StringUtil::Format("parameter \"%s\" cannot be changed", name.GetIdentifierName()));
+	}
+	if (scope == SetScope::GLOBAL) {
+		throw PermissionException(
+		    {{"detail", "Only roles with the SUPERUSER attribute may change the server-wide value of a parameter."}},
+		    StringUtil::Format("permission denied to set parameter \"%s\"", name.GetIdentifierName()));
+	}
+	throw PermissionException(
+	    {{"detail", "Only roles with the SUPERUSER attribute may change this parameter."}},
+	    StringUtil::Format("permission denied to set parameter \"%s\"", name.GetIdentifierName()));
+}
+
+bool Settings::CanRead(const RoleAccess &role, const SettingAccess &access) {
+	return !access.superuser_read || role.Has(RoleCapability::ReadAllSettings);
+}
+
+void Settings::CheckRead(ClientContext &context, const Identifier &name, const RoleAccess &role) {
+	auto access = GetAccess(context, name);
+	if (access && !CanRead(role, *access)) {
+		throw PermissionException(
+		    {{"detail", "Only roles with privileges of the \"pg_read_all_settings\" role may examine this parameter."}},
+		    StringUtil::Format("permission denied to examine \"%s\"", name.GetIdentifierName()));
+	}
+}
+
+bool Settings::IsVisible(ClientContext &context, const Identifier &name) {
+	if (DBConfig::GetConfig(context).hidden_settings.count(name)) {
+		return false;
+	}
+	auto access = GetAccess(context, name);
+	return !access || (!access->no_show_all && CanRead(context.CurrentRole(), *access));
 }
 
 } // namespace duckdb

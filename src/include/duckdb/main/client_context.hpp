@@ -131,10 +131,7 @@ public:
 	virtual bool EmitWarning(const char *message) {
 		return false;
 	}
-	virtual bool IsSettingVisible(const string &name) {
-		return true;
-	}
-	virtual void OnSettingChange(const string &name, SetScope scope, const Value &previous, bool reset_all) {
+	virtual void OnSettingChange(const string &name, SetScope scope, const Value &previous) {
 	}
 	virtual void OnQueryBegin() {
 	}
@@ -162,51 +159,48 @@ public:
 		binding_generation.fetch_add(1, std::memory_order_relaxed);
 	}
 
-	typedef bool (*entry_visibility_t)(ClientContext &context, CatalogEntry &entry);
-	entry_visibility_t entry_visibility = nullptr;
-
-	typedef bool (*database_visibility_t)(ClientContext &context, AttachedDatabase &database);
-	database_visibility_t database_visibility = nullptr;
-
-	setting_visibility_t setting_readable = nullptr;
-
-	typedef void (*entry_reference_handler_t)(ClientContext &context, const RoleAccess &role, CatalogEntry &entry);
-	entry_reference_handler_t entry_reference_handler = nullptr;
-
-	struct FileAccessScope {
-		optional_ptr<const RoleAccess> principal;
+	struct AccessScope {
+		optional_ptr<const RoleAccess> role;
 		bool catalog = false;
+		bool during_execution = false;
+		optional_ptr<StatementProperties> properties;
+		mutable vector<string> storage_locations;
+		mutable mutex recording;
 	};
-	optional_ptr<const FileAccessScope> file_access_scope;
+	optional_ptr<const AccessScope> access_scope;
 	optional_ptr<const StatementProperties> planned_properties;
 
 	shared_ptr<const SecuritySnapshot> security;
-	optional_ptr<const RoleAccess> principal;
-	idx_t principal_role = DConstants::INVALID_INDEX;
+	idx_t current_role_id = DConstants::INVALID_INDEX;
 	idx_t session_role = DConstants::INVALID_INDEX;
-	bool hide_secrets = false;
 
-	class FileAccessScopeGuard {
+	class AccessScopeGuard {
 	public:
-		FileAccessScopeGuard(optional_ptr<ClientContext> context_p, const FileAccessScope &scope)
-		    : context(context_p && !context_p->ActiveStatementProperties() ? context_p : nullptr),
-		      previous(context ? context->file_access_scope : nullptr) {
+		AccessScopeGuard(optional_ptr<ClientContext> context_p, const AccessScope &scope)
+		    : context(context_p && (scope.during_execution || !context_p->ActiveStatementProperties()) ? context_p
+		                                                                                               : nullptr),
+		      previous(context ? context->access_scope : nullptr) {
 			if (context) {
-				context->file_access_scope = &scope;
+				context->access_scope = &scope;
 			}
 		}
-		~FileAccessScopeGuard() {
+		~AccessScopeGuard() {
 			if (context) {
-				context->file_access_scope = previous;
+				context->access_scope = previous;
 			}
 		}
-		FileAccessScopeGuard(const FileAccessScopeGuard &) = delete;
-		FileAccessScopeGuard &operator=(const FileAccessScopeGuard &) = delete;
+		AccessScopeGuard(const AccessScopeGuard &) = delete;
+		AccessScopeGuard &operator=(const AccessScopeGuard &) = delete;
 
 	private:
 		optional_ptr<ClientContext> context;
-		optional_ptr<const FileAccessScope> previous;
+		optional_ptr<const AccessScope> previous;
 	};
+
+	bool SecretsVisible() const {
+		return !access_scope || !access_scope->role || access_scope->role->is_superuser;
+	}
+	DUCKDB_API bool FileSecretsVisible() const;
 
 public:
 	//! Connect this client to a remote-style AttachedDatabase. Subsequent non-control SQL routes via
@@ -230,25 +224,21 @@ public:
 		return transaction.ActiveTransaction();
 	}
 
-	bool CanSee(CatalogEntry &entry) {
-		return !entry_visibility || entry_visibility(*this, entry);
-	}
-	bool CanSeeDatabase(AttachedDatabase &database) {
-		return !database_visibility || database_visibility(*this, database);
-	}
-	void CheckEntryReference(optional_ptr<const RoleAccess> role, CatalogEntry &entry) {
-		if (entry_reference_handler && role) {
-			entry_reference_handler(*this, *role, entry);
-		}
-	}
-	DUCKDB_API void CheckDatabaseReference(optional_ptr<const RoleAccess> role, Catalog &catalog);
+	DUCKDB_API bool CanSee(CatalogEntry &entry);
+	DUCKDB_API bool CanSeeDatabase(AttachedDatabase &database);
+	DUCKDB_API void CheckEntryReference(const RoleAccess &role, CatalogEntry &entry);
+	DUCKDB_API void CheckDatabaseReference(const RoleAccess &role, Catalog &catalog);
 	DUCKDB_API optional_ptr<const StatementProperties> ActiveStatementProperties() const;
 	DUCKDB_API void WarnUser(const string &message);
 
-	DUCKDB_API void SetPrincipalRole(idx_t role);
+	const RoleAccess &CurrentRole() const {
+		return *current_role;
+	}
+	DUCKDB_API RoleAccess AccessOf(idx_t role) const;
+	DUCKDB_API void SetCurrentRole(idx_t role);
 	DUCKDB_API void InstallSecurity(shared_ptr<const SecuritySnapshot> snapshot);
 	DUCKDB_API void RefreshSecurity();
-	DUCKDB_API void CheckFileAccess(const string &path);
+	DUCKDB_API void CheckFileAccess(const string &path, RoleCapability sufficient);
 
 	//! Interrupts the running query. Async-signal-safe: sets a flag and nothing else
 	DUCKDB_API void InterruptFromSignal();
@@ -530,7 +520,7 @@ private:
 
 	bool ErrorInvalidatesTransaction(ExceptionType type);
 
-	void ResolvePrincipal();
+	void ResolveCurrentRole();
 
 private:
 	//! Lock on using the ClientContext in parallel
@@ -549,7 +539,12 @@ private:
 	weak_ptr<AttachedDatabase> connected_to_database;
 	bool is_connected = false;
 	shared_ptr<SchedulerAccount> scheduler_account;
-	RoleAccess unknown_principal;
+	optional_ptr<const RoleAccess> current_role = &RoleAccess::System();
+	RoleAccess unknown_role;
+	shared_ptr<const SecuritySnapshot> local_security;
+	idx_t local_security_version = 0;
+	shared_ptr<const SecuritySnapshot> security_base;
+	Identifier security_database;
 };
 
 class ClientContextLock {

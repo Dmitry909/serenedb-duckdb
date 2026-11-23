@@ -8,11 +8,14 @@
 
 #pragma once
 
+#include "duckdb/catalog/role_graph.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/result_eagerness.hpp"
+#include "duckdb/common/enums/role_capability.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/table_index.hpp"
+#include "duckdb/common/string.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/enums/database_modification_type.hpp"
@@ -77,6 +80,11 @@ class Catalog;
 class CatalogEntry;
 class ClientContext;
 
+struct FileGrant {
+	string path;
+	RoleCapability capability = RoleCapability::None;
+};
+
 //! A struct containing various properties of a SQL statement
 struct StatementProperties {
 	StatementProperties()
@@ -134,14 +142,15 @@ struct StatementProperties {
 	bool executes_prepared_statement = false;
 	idx_t binding_generation = 0;
 	optional<ReplicationRole> replication_role;
-	optional<bool> file_access_authorized;
-	bool check_database_references = false;
+	vector<FileGrant> file_grants;
+	vector<string> storage_locations;
+	bool hide_secrets = false;
 
 	bool IsReadOnly() {
 		return modified_databases.empty();
 	}
 
-	void RegisterDBRead(Catalog &catalog, ClientContext &context);
+	void RegisterDBRead(Catalog &catalog, ClientContext &context, const RoleAccess &role);
 	void RegisterDBModify(Catalog &catalog, ClientContext &context, DatabaseModificationType modification);
 	void RegisterDataRead(const CatalogEntry &entry, ClientContext &context, TableIndex table_index = TableIndex());
 };

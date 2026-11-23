@@ -594,7 +594,7 @@
       },
       {
         "id": 322,
-        "name": "foreign_data_wrapper_owner_id",
+        "name": "object_owner_id",
         "type": "idx_t"
       },
       {
@@ -613,6 +613,85 @@
         "name": "include_procedures",
         "type": "bool",
         "default": "true"
+      },
+      {
+        "id": 326,
+        "name": "parameter",
+        "type": "string"
+      },
+      {
+        "id": 327,
+        "name": "language_id",
+        "type": "idx_t"
+      },
+      {
+        "id": 328,
+        "name": "relation_id",
+        "type": "idx_t"
+      },
+      {
+        "id": 329,
+        "name": "relation_acl",
+        "type": "vector<AclItem>"
+      }
+    ]
+  },
+  {
+    "class": "AlterDatabaseSettingsInfo",
+    "base": "AlterInfo",
+    "enum": "ALTER_DATABASE_SETTINGS",
+    "members": [
+      {
+        "id": 300,
+        "name": "role",
+        "type": "string"
+      },
+      {
+        "id": 301,
+        "name": "role_id",
+        "type": "idx_t"
+      },
+      {
+        "id": 302,
+        "name": "reset_all_config",
+        "type": "bool"
+      },
+      {
+        "id": 303,
+        "name": "reset_config",
+        "type": "vector<string>"
+      },
+      {
+        "id": 304,
+        "name": "set_config",
+        "type": "vector<string>"
+      },
+      {
+        "id": 305,
+        "name": "set_connection_limit",
+        "type": "bool"
+      },
+      {
+        "id": 306,
+        "name": "connection_limit",
+        "type": "int32_t",
+        "default": "-1"
+      },
+      {
+        "id": 307,
+        "name": "set_allow_connections",
+        "type": "bool"
+      },
+      {
+        "id": 308,
+        "name": "allow_connections",
+        "type": "bool",
+        "default": "true"
+      },
+      {
+        "id": 309,
+        "name": "all_roles",
+        "type": "bool"
       }
     ]
   },
@@ -873,6 +952,20 @@
         "id": 300,
         "name": "alter_scalar_function_type",
         "type": "AlterScalarFunctionType"
+      },
+      {
+        "id": 16685,
+        "name": "include_functions",
+        "type": "bool",
+        "default": "true",
+        "version": "serenedb_v1"
+      },
+      {
+        "id": 16686,
+        "name": "include_procedures",
+        "type": "bool",
+        "default": "true",
+        "version": "serenedb_v1"
       }
     ]
   },
@@ -885,6 +978,63 @@
         "id": 400,
         "name": "new_name",
         "type": "Identifier"
+      }
+    ]
+  },
+  {
+    "class": "AlterFunctionAttributesInfo",
+    "base": "AlterScalarFunctionInfo",
+    "enum": "SET_FUNCTION_ATTRIBUTES",
+    "members": [
+      {
+        "id": 400,
+        "name": "parameter_types",
+        "type": "vector<LogicalType>"
+      },
+      {
+        "id": 401,
+        "name": "has_parameter_types",
+        "type": "bool"
+      },
+      {
+        "id": 402,
+        "name": "set_security",
+        "type": "bool"
+      },
+      {
+        "id": 403,
+        "name": "security_definer",
+        "type": "bool"
+      },
+      {
+        "id": 404,
+        "name": "set_stability",
+        "type": "bool"
+      },
+      {
+        "id": 405,
+        "name": "stability",
+        "type": "FunctionStability"
+      },
+      {
+        "id": 406,
+        "name": "set_strict",
+        "type": "bool"
+      },
+      {
+        "id": 407,
+        "name": "strict",
+        "type": "bool"
+      },
+      {
+        "id": 408,
+        "name": "replace_config",
+        "type": "bool"
+      },
+      {
+        "id": 409,
+        "name": "config",
+        "type": "vector<string>"
       }
     ]
   },

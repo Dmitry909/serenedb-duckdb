@@ -77,6 +77,7 @@ SQLStatement:
     - ReassignOwnedStatement
     - DropOwnedStatement
     - AlterRoleStatement
+    - AlterGroupStatement
     - AlterOwnerStatement
     - AlterDefaultPrivilegesStatement
     - GrantStatement
@@ -257,9 +258,12 @@ AlterInfo:
     - AlterSetSchemaStmt
     - AlterTableStmt
     - AlterDatabaseStmt
+    - AlterDatabaseConfigStmt
+    - AlterDatabaseOptionsStmt
     - AlterViewStmt
     - AlterIndexStmt
     - AlterFunctionStmt
+    - AlterFunctionAttributesStmt
     - AlterSchemaStmt
     - AlterSequenceStmt
     - AlterSequenceOptions
@@ -1179,7 +1183,6 @@ String:
   rules:
     - StringLiteral
     - DropOrSet
-    - CreateDatabaseOwner
     - DatabaseOwnerName
     - TriggerFireMode
     - ReplicaFireMode
@@ -1479,6 +1482,7 @@ CatalogType:
     - CommentSchema
     - CommentType
     - CommentColumn
+    - CommentRole
     - TableOrView
     - SetSchemaEntryType
     - SetSchemaProcedure
@@ -1818,6 +1822,15 @@ overrides:
   # common.gram
   ColIdType: "pair<Identifier, LogicalType>"
   ColIdTypeList: "child_list_t<LogicalType>"
+  # create_database.gram
+  CreateDatabaseOptions:
+    type: "case_insensitive_map_t<Value>"
+    by_value: true
+  CreateDatabaseOption: "pair<string, Value>"
+  CreateDatabaseOwner: "pair<string, Value>"
+  DatabaseOption: "pair<string, Value>"
+  DatabaseConnectionLimit: "pair<string, Value>"
+  DatabaseAllowConnections: "pair<string, Value>"
   # create_index.gram
   RelOption:
     type: "pair<Identifier, unique_ptr<ParsedExpression>>"
@@ -2148,6 +2161,7 @@ excluded_rules:
   - AlterRoleReset
   - AlterRoleOptionList
   - AlterRoleOption
+  - AlterGroupAction
   - ConnLimitOption
   - ValidUntilOption
   - OwnerTarget
@@ -2157,6 +2171,9 @@ excluded_rules:
   - OwnerRoleSpec
   - GroupGrantee
   - MemberOptionName
+  - AlterRoleTarget
+  - AlterRoleAll
+  - AlterRoleInDatabase
   - DefaultPrivForRole
   - DefaultPrivInSchema
   - DefaultPrivAction
@@ -2202,7 +2219,6 @@ excluded_rules:
   - List
   - Parens
   - DropFunctionItem
-  - DropFunctionArgs
   - FunctionDecorator
   - ReturnsClause
   - ReturnsTable

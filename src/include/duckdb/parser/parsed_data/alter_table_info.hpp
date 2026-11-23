@@ -119,8 +119,12 @@ struct AlterPermissionsInfo : public AlterInfo {
 	bool include_functions = true;
 	bool include_procedures = true;
 	idx_t foreign_data_wrapper_id = 0;
-	idx_t foreign_data_wrapper_owner_id = 0;
+	idx_t object_owner_id = 0;
+	string parameter;
 	idx_t drop_owned_role_id = 0;
+	idx_t language_id = 0;
+	idx_t relation_id = 0;
+	vector<AclItem> relation_acl;
 
 public:
 	CatalogType GetCatalogType() const override;
@@ -173,6 +177,7 @@ struct AlterRoleInfo : public AlterInfo {
 	int8_t set_option = -1;
 	idx_t grant_role_id = 0;
 	idx_t grantor_id = 0;
+	bool alter_group = false;
 
 public:
 	CatalogType GetCatalogType() const override;
@@ -183,6 +188,31 @@ public:
 	static unique_ptr<AlterInfo> Deserialize(Deserializer &deserializer);
 
 	explicit AlterRoleInfo();
+};
+
+struct AlterDatabaseSettingsInfo : public AlterInfo {
+	explicit AlterDatabaseSettingsInfo(Identifier database);
+
+	string role;
+	idx_t role_id = 0;
+	bool all_roles = false;
+	bool reset_all_config = false;
+	vector<string> reset_config;
+	vector<string> set_config;
+	bool set_connection_limit = false;
+	int32_t connection_limit = -1;
+	bool set_allow_connections = false;
+	bool allow_connections = true;
+
+public:
+	CatalogType GetCatalogType() const override;
+	unique_ptr<AlterInfo> Copy() const override;
+	string ToString() const override;
+
+	void Serialize(Serializer &serializer) const override;
+	static unique_ptr<AlterInfo> Deserialize(Deserializer &deserializer);
+
+	explicit AlterDatabaseSettingsInfo();
 };
 
 struct ReassignOwnedInfo : public AlterInfo {

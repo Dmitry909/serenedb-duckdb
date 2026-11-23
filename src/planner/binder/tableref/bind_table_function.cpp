@@ -259,9 +259,8 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	// the function binder has placed them already, but not for a table in-out call or a direct bind
 	table_function.GetSignature().FillNamedDefaults(context, named_parameters);
 	table_function.SetCallArguments(parameters, named_parameters);
-	ClientContext::FileAccessScope file_access_scope;
-	file_access_scope.principal = principal;
-	ClientContext::FileAccessScopeGuard file_access_guard(context, file_access_scope);
+	const ClientContext::AccessScope access_scope {.role = &CheckAs(), .properties = &GetStatementProperties()};
+	ClientContext::AccessScopeGuard access_guard(context, access_scope);
 	if (table_function.bind || table_function.bind_replace || table_function.bind_operator) {
 		TableFunctionBindInput bind_input(parameters, named_parameters, input_table_types, input_table_names,
 		                                  table_function.function_info.get(), this, table_function, ref, input_plan);
@@ -387,15 +386,12 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	                                              get->GetMutableColumnIds(), table.get(), std::move(virtual_columns),
 	                                              std::move(row_id_columns));
 	if (table) {
-		GetStatementProperties().RegisterDBRead(table->ParentCatalog(), context);
+		GetStatementProperties().RegisterDBRead(table->ParentCatalog(), context, CheckAs());
 		auto &schema = table->ParentSchema(context);
-		if (!CanUseSchema(principal, schema)) {
+		if (!CanUseSchema(CheckAs(), schema)) {
 			ThrowPermissionDenied(schema);
 		}
 		CheckTableRead(binding, *table);
-	} else if (principal && !principal->is_superuser &&
-	           !DBConfig::GetConfig(context).file_free_functions.count(get->function.GetName())) {
-		GetStatementProperties().file_access_authorized = false;
 	}
 	AddPostgresSetofColumnAlias(bind_context, bind_index, setof_column_name);
 
@@ -580,7 +576,7 @@ BoundStatement Binder::Bind(TableFunctionRef &ref) {
 	auto &function = func_catalog.Cast<TableFunctionCatalogEntry>();
 	CheckCall(function);
 	if (!InViewBody()) {
-		context.CheckEntryReference(principal, function);
+		context.CheckEntryReference(CheckAs(), function);
 	}
 
 	// bind the input parameters to the function - they are folded to constants after the overload is chosen
