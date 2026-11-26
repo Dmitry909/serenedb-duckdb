@@ -41,6 +41,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 #include "duckdb/catalog/similar_catalog_entry.hpp"
 #include "duckdb/storage/database_size.hpp"
@@ -662,8 +663,17 @@ vector<SimilarCatalogEntry> Catalog::SimilarEntriesInSchemas(ClientContext &cont
 	vector<SimilarCatalogEntry> results;
 	for (auto schema_ref : schemas) {
 		auto &schema = schema_ref.get();
-		auto transaction = schema.catalog.GetCatalogTransaction(context);
-		auto entry = schema.GetSimilarEntry(transaction, lookup_info);
+		SimilarCatalogEntry entry;
+		try {
+			auto transaction = schema.catalog.GetCatalogTransaction(context);
+			entry = schema.GetSimilarEntry(transaction, lookup_info);
+		} catch (const std::exception &) {
+			// Suggestions are best effort. Enumerating an attached remote catalog can
+			// fail on its own terms (loading table metadata, starting a transaction),
+			// and that must not replace the caller's "does not exist" with an
+			// unrelated error from a catalog the user never named.
+			continue;
+		}
 		if (!entry.Found()) {
 			// no similar entry found
 			continue;
@@ -901,11 +911,17 @@ CatalogException Catalog::CreateMissingEntryException(CatalogEntryRetriever &ret
 	auto &db_manager = DatabaseManager::Get(context);
 	auto databases = db_manager.GetDatabases(context, max_schema_count);
 
+	auto default_database = DatabaseManager::TryGetDefaultDatabase(context);
+	identifier_set_t search_path_catalogs;
+	for (auto &entry : retriever.GetSearchPath().Get()) {
+		search_path_catalogs.insert(IsInvalidCatalog(entry.GetCatalog()) ? default_database : entry.GetCatalog());
+	}
 	for (const auto &database : databases) {
 		if (unseen_schemas.size() >= max_schema_count) {
 			break;
 		}
-		if (database->GetVisibility() == AttachVisibility::HIDDEN) {
+		if (database->GetVisibility() == AttachVisibility::HIDDEN ||
+		    (!database->GetCatalog().IsDuckCatalog() && !search_path_catalogs.count(database->GetName()))) {
 			continue;
 		}
 		auto &catalog = database->GetCatalog();
@@ -1542,16 +1558,20 @@ vector<reference<SchemaCatalogEntry>> Catalog::GetSchemas(ClientContext &context
 	return GetSchemas(retriever, catalog_name);
 }
 
-vector<reference<SchemaCatalogEntry>> Catalog::GetAllSchemas(ClientContext &context) {
+vector<reference<SchemaCatalogEntry>> Catalog::GetAllSchemas(ClientContext &context, bool include_hidden) {
 	vector<reference<SchemaCatalogEntry>> result;
 
-	auto &db_manager = DatabaseManager::Get(context);
-	auto databases = db_manager.GetDatabases(context);
+	auto &meta_transaction = MetaTransaction::Get(context);
+	auto &databases = meta_transaction.GetStatementDatabases(context);
 	for (auto &database : databases) {
-		if (database->GetVisibility() == AttachVisibility::HIDDEN) {
+		if (!include_hidden && database->GetVisibility() == AttachVisibility::HIDDEN) {
 			continue;
 		}
-		auto &catalog = database->GetCatalog();
+		// Pin the database for the meta transaction: the returned schema (and downstream entry) references
+		// outlive this scope, and a catalog whose scan path starts no transaction (e.g. snapshot-backed
+		// catalogs) would otherwise be destroyed by a concurrent DETACH/DROP DATABASE mid-statement.
+		auto &db = meta_transaction.UseDatabase(database);
+		auto &catalog = db.GetCatalog();
 		auto new_schemas = catalog.GetSchemas(context);
 		result.insert(result.end(), new_schemas.begin(), new_schemas.end());
 	}

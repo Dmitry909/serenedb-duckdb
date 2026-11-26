@@ -89,14 +89,17 @@ static unique_ptr<FunctionData> DuckDBColumnsBind(ClientContext &context, TableF
 	names.emplace_back("generation_expression");
 	return_types.emplace_back(LogicalType::VARCHAR);
 
-	return nullptr;
+	auto result = make_uniq<DuckDBSystemIncludeHiddenBindData>();
+	result->include_hidden = DuckDBSystemIncludeHiddenBindData::ReadParameter(input);
+	return std::move(result);
 }
 
 static unique_ptr<GlobalTableFunctionState> DuckDBColumnsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto result = make_uniq<DuckDBColumnsData>();
 
 	// scan all the schemas for tables and views and collect them
-	auto schemas = Catalog::GetAllSchemas(context);
+	auto &bind_data = input.bind_data->Cast<DuckDBSystemIncludeHiddenBindData>();
+	auto schemas = Catalog::GetAllSchemas(context, bind_data.include_hidden);
 	for (auto &schema : schemas) {
 		schema.get().Scan(context, CatalogType::TABLE_ENTRY,
 		                  [&](CatalogEntry &entry) { result->entries.push_back(entry); });
@@ -194,6 +197,10 @@ public:
 		if (view_columns) {
 			column_names = view_columns->names;
 			types = view_columns->types;
+			// an explicit alias list names the view's columns, and it is not required to be unique
+			for (idx_t i = 0; i < column_names.size() && i < entry.aliases.size(); i++) {
+				column_names[i] = entry.aliases[i];
+			}
 			QueryResult::DeduplicateColumns(column_names);
 			bound_view = true;
 		} else {
@@ -212,7 +219,7 @@ public:
 		if (types[0].id() == LogicalTypeId::INVALID) {
 			return Value();
 		}
-		return Value(col < entry.aliases.size() ? entry.aliases[col] : column_names[col]);
+		return Value(column_names[col]);
 	}
 	const LogicalType &ColumnType(idx_t col) override {
 		return types[col];
@@ -431,6 +438,7 @@ static double DuckDBColumnsProgress(ClientContext &context, const FunctionData *
 void DuckDBColumnsFun::RegisterFunction(BuiltinFunctions &set) {
 	TableFunction columns("duckdb_columns", {}, DuckDBColumnsFunction, DuckDBColumnsBind, DuckDBColumnsInit);
 	columns.table_scan_progress = DuckDBColumnsProgress;
+	columns.GetSignature().AddKeywordOnly("include_hidden", LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	set.AddFunction(columns);
 }
 

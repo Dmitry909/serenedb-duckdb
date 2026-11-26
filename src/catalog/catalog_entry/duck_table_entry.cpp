@@ -18,6 +18,7 @@
 #include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/planner/constraints/bound_check_constraint.hpp"
 #include "duckdb/planner/constraints/bound_foreign_key_constraint.hpp"
 #include "duckdb/planner/constraints/bound_not_null_constraint.hpp"
@@ -28,6 +29,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
 #include "duckdb/storage/storage_manager.hpp"
@@ -425,6 +427,14 @@ unique_ptr<CatalogEntry> DuckTableEntry::AlterEntry(ClientContext &context, Alte
 	case AlterTableType::SET_NOT_NULL: {
 		auto &set_not_null_info = table_info.Cast<SetNotNullInfo>();
 		return SetNotNull(context, set_not_null_info);
+	}
+	case AlterTableType::DROP_CONSTRAINT: {
+		auto &drop_constraint_info = table_info.Cast<DropConstraintInfo>();
+		return DropConstraint(context, drop_constraint_info);
+	}
+	case AlterTableType::RENAME_CONSTRAINT: {
+		auto &rename_constraint_info = table_info.Cast<RenameConstraintInfo>();
+		return RenameConstraint(context, rename_constraint_info);
 	}
 	case AlterTableType::DROP_NOT_NULL: {
 		auto &drop_not_null_info = table_info.Cast<DropNotNullInfo>();
@@ -1124,6 +1134,60 @@ DroppedFieldMapping RenameFieldFromStruct(const LogicalType &type, const vector<
 	return result;
 }
 
+StructFieldRemap BuildAddFieldRemap(const LogicalType &column_type, const Identifier &column_name,
+                                    const vector<Identifier> &column_path, const ColumnDefinition &new_field) {
+	auto res = AddFieldToStruct(column_type, column_path, new_field);
+	StructFieldRemap result;
+	if (res.error.HasError()) {
+		result.error = std::move(res.error);
+		return result;
+	}
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(make_uniq<ColumnRefExpression>(column_path[0]));
+	children.push_back(ConstantExpression::FromValue(Value(res.new_type)));
+	children.push_back(ConstantExpression::FromValue(ConstructMapping(column_name, column_type)));
+	D_ASSERT(res.default_value);
+	children.push_back(std::move(res.default_value));
+	result.new_type = std::move(res.new_type);
+	result.remap_expression = make_uniq<FunctionExpression>("remap_struct", std::move(children));
+	return result;
+}
+
+StructFieldRemap BuildRemoveFieldRemap(const LogicalType &column_type, const vector<Identifier> &column_path) {
+	auto res = DropFieldFromStruct(column_type, column_path, 1);
+	StructFieldRemap result;
+	if (res.error.HasError()) {
+		result.error = std::move(res.error);
+		return result;
+	}
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(make_uniq<ColumnRefExpression>(column_path[0]));
+	children.push_back(ConstantExpression::FromValue(Value(res.new_type)));
+	children.push_back(ConstantExpression::FromValue(res.mapping));
+	children.push_back(ConstantExpression::Null());
+	result.new_type = std::move(res.new_type);
+	result.remap_expression = make_uniq<FunctionExpression>("remap_struct", std::move(children));
+	return result;
+}
+
+StructFieldRemap BuildRenameFieldRemap(const LogicalType &column_type, const vector<Identifier> &column_path,
+                                       const string &new_name) {
+	auto res = RenameFieldFromStruct(column_type, column_path, new_name, 1);
+	StructFieldRemap result;
+	if (res.error.HasError()) {
+		result.error = std::move(res.error);
+		return result;
+	}
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(make_uniq<ColumnRefExpression>(column_path[0]));
+	children.push_back(ConstantExpression::FromValue(Value(res.new_type)));
+	children.push_back(ConstantExpression::FromValue(res.mapping));
+	children.push_back(ConstantExpression::Null());
+	result.new_type = std::move(res.new_type);
+	result.remap_expression = make_uniq<FunctionExpression>("remap_struct", std::move(children));
+	return result;
+}
+
 unique_ptr<CatalogEntry> DuckTableEntry::RenameField(ClientContext &context, RenameFieldInfo &info) {
 	if (!ColumnExists(info.column_path[0])) {
 		throw CatalogException("Cannot rename field from column %s - it does not exist", info.column_path[0]);
@@ -1229,6 +1293,49 @@ unique_ptr<CatalogEntry> DuckTableEntry::DropNotNull(ClientContext &context, Dro
 	if (not_null_constraint.IsValid()) {
 		table_info.constraints.erase_at(not_null_constraint.GetIndex());
 	}
+
+	auto binder = Binder::CreateBinder(context);
+	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
+	SetAlterDependencies(*bound_create_info, info);
+	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
+}
+
+static optional_idx FindConstraint(const vector<unique_ptr<Constraint>> &constraints, const string &constraint_name) {
+	for (idx_t i = 0; i < constraints.size(); i++) {
+		if (constraints[i]->constraint_name == constraint_name) {
+			return optional_idx(i);
+		}
+	}
+	return optional_idx();
+}
+
+unique_ptr<CatalogEntry> DuckTableEntry::DropConstraint(ClientContext &context, DropConstraintInfo &info) {
+	auto create_info = GetInfo();
+	auto &table_info = create_info->Cast<CreateTableInfo>();
+	auto constraint_idx = FindConstraint(table_info.constraints, info.constraint_name);
+	if (!constraint_idx.IsValid()) {
+		if (info.if_constraint_not_found) {
+			return nullptr;
+		}
+		throw CatalogException("constraint \"%s\" of table %s does not exist", info.constraint_name, name);
+	}
+	table_info.constraints.erase(table_info.constraints.begin() + static_cast<ptrdiff_t>(constraint_idx.GetIndex()));
+
+	auto binder = Binder::CreateBinder(context);
+	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
+	SetAlterDependencies(*bound_create_info, info);
+	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
+}
+
+unique_ptr<CatalogEntry> DuckTableEntry::RenameConstraint(ClientContext &context, RenameConstraintInfo &info) {
+	auto &schema = ParentSchema(context);
+	auto create_info = GetInfo();
+	auto &table_info = create_info->Cast<CreateTableInfo>();
+	auto constraint_idx = FindConstraint(table_info.constraints, info.old_name);
+	if (!constraint_idx.IsValid()) {
+		throw CatalogException("constraint \"%s\" of table %s does not exist", info.old_name, name);
+	}
+	table_info.constraints[constraint_idx.GetIndex()]->constraint_name = info.new_name;
 
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
@@ -1417,7 +1524,8 @@ unique_ptr<CatalogEntry> DuckTableEntry::DropForeignKeyConstraint(ClientContext 
 			// Symmetric removal: drops the PK-side back-reference when applied
 			// to the main-key table, and the FK constraint itself when applied
 			// to the referencing table.
-			if (fk.info.table == info.fk_table) {
+			if (fk.info.table == info.fk_table && fk.fk_columns == info.fk_columns &&
+			    fk.pk_columns == info.pk_columns) {
 				continue;
 			}
 		}
@@ -1482,6 +1590,11 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddConstraint(ClientContext &context, A
 		}
 		table_info.constraints.push_back(info.constraint->Copy());
 
+	} else if (info.constraint->type == ConstraintType::CHECK) {
+		// The recreate below verifies the CHECK against existing rows (see
+		// RowGroupCollection::VerifyNewConstraint), matching SET NOT NULL.
+		table_info.constraints.push_back(info.constraint->Copy());
+
 	} else {
 		throw NotImplementedException("No support for adding %s constraints with ALTER TABLE",
 		                              EnumUtil::ToString(info.constraint->type));
@@ -1513,8 +1626,11 @@ void DuckTableEntry::SetAsRoot() {
 	storage->SetTableName(name);
 }
 
-void DuckTableEntry::CommitAlter(string &column_name, CommitDropState &drop_state) {
-	D_ASSERT(!column_name.empty());
+void DuckTableEntry::CommitAlter(const string &column_name, const AlterInfo &info, CommitDropState &drop_state) {
+	if (column_name.empty()) {
+		CommitDropConstraint(info, drop_state);
+		return;
+	}
 	optional_idx logical_column_idx;
 	idx_t column_position = 0;
 	for (auto &col : columns.Logical()) {
@@ -1535,6 +1651,24 @@ void DuckTableEntry::CommitAlter(string &column_name, CommitDropState &drop_stat
 	auto logical_column_index = LogicalIndex(logical_column_idx.GetIndex());
 	auto column_index = columns.LogicalToPhysical(logical_column_index).index;
 	storage->CommitDropColumn(column_index, drop_state);
+}
+
+void DuckTableEntry::CommitDropConstraint(const AlterInfo &info, CommitDropState &drop_state) {
+	if (info.type != AlterType::ALTER_TABLE ||
+	    info.Cast<AlterTableInfo>().alter_table_type != AlterTableType::DROP_CONSTRAINT) {
+		return;
+	}
+	auto constraint_idx = FindConstraint(constraints, info.Cast<DropConstraintInfo>().constraint_name);
+	if (!constraint_idx.IsValid()) {
+		return;
+	}
+	auto &constraint = *constraints[constraint_idx.GetIndex()];
+	if (constraint.type != ConstraintType::UNIQUE &&
+	    (constraint.type != ConstraintType::FOREIGN_KEY ||
+	     !constraint.Cast<ForeignKeyConstraint>().info.IsAppendConstraint())) {
+		return;
+	}
+	drop_state.RemoveIndex(storage->GetDataTableInfo()->GetIndexes(), constraint.GetBackingIndexOid());
 }
 
 void DuckTableEntry::CommitDrop(CommitDropState &drop_state) {

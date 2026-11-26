@@ -63,6 +63,10 @@ SQLStatement:
     - AlterStatement
     - AnalyzeStatement
     - AttachStatement
+    - CreateDatabaseStatement
+    - DropDatabaseStatement
+    - CreateTSDictionaryStatement
+    - DropTSDictionaryStatement
     - CallStatement
     - CheckpointStatement
     - CommentStatement
@@ -246,6 +250,7 @@ AlterTableInfo:
     - RenameColumn
     - RenameAlter
     - AddConstraint
+    - RenameConstraint
     - SetSortedBy
     - ResetSortedBy
     - SetOptions
@@ -641,6 +646,7 @@ BaseTableRef:
     - QualifiedTableName
     - TargetOptAlias
     - InsertTarget
+    - TruncateTarget
 
 # ---------------------------------------------------------------------------
 # vector<T> categories
@@ -1209,6 +1215,11 @@ Bool:
     - DropBehavior
     - CascadeDropBehavior
     - RestrictDropBehavior
+    - TruncateOnly
+    - TruncateStar
+    - TruncateIdentityClause
+    - TruncateRestart
+    - TruncateContinue
     - AnyOrAll
     - SubqueryAny
     - SubqueryAll
@@ -1251,6 +1262,7 @@ Bool:
     - ForceNotNull
     - WithRule
     - WithoutRule
+    - DropDatabaseForce
 
 
 Int64:
@@ -1309,6 +1321,8 @@ ColumnConstraintEntry:
   by_value: true
   rules:
     - ColumnConstraint
+    - NamedColumnConstraint
+    - ColumnConstraintElement
     - NotNullConstraint
     - UniqueConstraint
     - PrimaryKeyConstraint
@@ -1785,6 +1799,7 @@ IdentifierType:
     - ColLabelIdentifier
     - StringLiteralIdentifier
     - TypeFuncName
+    - NamedParameterName
     - IdentifierColId
     - CopyFileNameSuffix
     - ReservedIdentifierOrStringLiteral
@@ -1807,6 +1822,7 @@ IdentifierType:
     - TriggerName
     - DropSecretStorage
     - ConstraintName
+    - ConstraintNameClause
     - ExplainOptionName
     - DotIdentifier
     - IdentifierDot
@@ -1944,6 +1960,11 @@ excluded_rules:
   - ShowSpecialForm
   - PivotStatement
   - UnpivotStatement
+  - TSDictionaryDefinition
+  - TSDictionaryDefElement
+  - TSDictionaryDefArg
+  - TSDictionaryExpression
+  - TSDictionaryWith
   - Program
   - TopLevelStatement
   - Statement
@@ -1979,7 +2000,6 @@ excluded_rules:
   - CharacterType
   - IntervalNumber
   - AtTimeZoneOperator
-  - ConstraintNameClause
   - UsingSample
   - TableSample
   - NamedParameterAssignment
