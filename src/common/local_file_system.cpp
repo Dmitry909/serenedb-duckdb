@@ -38,6 +38,8 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <linux/mman.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #elif defined(__APPLE__)
 #include <sys/param.h>
@@ -823,11 +825,15 @@ int RemoveDirectoryRecursive(const char *path) {
 						r2 = unlink(buf);
 					}
 				}
+				const int error = errno;
 				delete[] buf;
+				errno = error;
 			}
 			r = r2;
 		}
+		const int error = errno;
 		closedir(d);
+		errno = error;
 	}
 	if (!r) {
 		r = rmdir(path);
@@ -843,7 +849,15 @@ bool LocalFileSystem::RemoveDirectoryExtended(const string &directory, const Rem
                                               optional_ptr<FileOpener> opener) {
 	if (options.mode == RemoveDirectoryMode::RECURSIVE) {
 		auto normalized_dir = ExpandPath(directory, opener);
-		return RemoveDirectoryRecursive(normalized_dir.c_str()) == 0;
+		if (RemoveDirectoryRecursive(normalized_dir.c_str()) == 0) {
+			return true;
+		}
+		const int error = errno;
+		if (options.strict && error != ENOENT) {
+			throw IOException({{"errno", std::to_string(error)}}, "Could not remove directory \"%s\": %s", directory,
+			                  strerror(error));
+		}
+		return false;
 	}
 	if (options.mode != RemoveDirectoryMode::SINGLE) {
 		throw InternalException("Unknown RemoveDirectoryMode");
@@ -889,6 +903,11 @@ bool LocalFileSystem::ListFilesExtended(const string &directory,
 	auto normalized_dir = ExpandPath(directory, opener);
 	auto dir = opendir(normalized_dir.c_str());
 	if (!dir) {
+		const int error = errno;
+		if (options.strict && error != ENOENT && error != ENOTDIR) {
+			throw IOException({{"errno", std::to_string(error)}}, "Could not list directory \"%s\": %s", directory,
+			                  strerror(error));
+		}
 		return false;
 	}
 
@@ -897,7 +916,17 @@ bool LocalFileSystem::ListFilesExtended(const string &directory,
 
 	struct dirent *ent;
 	// loop over all files in the directory
-	while ((ent = readdir(dir)) != nullptr) {
+	while (true) {
+		errno = 0;
+		ent = readdir(dir);
+		if (!ent) {
+			const int error = errno;
+			if (options.strict && error != 0) {
+				throw IOException({{"errno", std::to_string(error)}}, "Could not list directory \"%s\": %s", directory,
+				                  strerror(error));
+			}
+			break;
+		}
 		OpenFileInfo info(ent->d_name);
 		auto &name = info.path;
 		// skip . .. and empty files
@@ -909,6 +938,11 @@ bool LocalFileSystem::ListFilesExtended(const string &directory,
 		struct stat status;
 		auto res = stat(full_path.c_str(), &status);
 		if (res != 0) {
+			const int error = errno;
+			if (options.strict && error != ENOENT) {
+				throw IOException({{"errno", std::to_string(error)}}, "Could not stat \"%s\": %s", full_path,
+				                  strerror(error));
+			}
 			continue;
 		}
 		if (!S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode)) {
@@ -929,6 +963,16 @@ bool LocalFileSystem::ListFilesExtended(const string &directory,
 		callback(info);
 	}
 	return true;
+}
+
+[[noreturn]] static void ThrowSyncFailure(const char *kind, const string &path, int error) {
+	// Use fatal exception to handle fsyncgate issue: `fsync` only reports EIO for once, which makes it unretriable and
+	// data loss unrecoverable.
+	if (error == EIO) {
+		throw FatalException("fsync of %s \"%s\" failed", kind, path);
+	}
+	// For other types of errors, throw normal IO exception.
+	throw IOException({{"errno", std::to_string(error)}}, "Could not fsync %s \"%s\": %s", kind, path, strerror(error));
 }
 
 void LocalFileSystem::FileSync(FileHandle &handle) {
@@ -956,15 +1000,36 @@ void LocalFileSystem::FileSync(FileHandle &handle) {
 	if (sync_success) {
 		return;
 	}
+	const int error = errno;
+	ThrowSyncFailure("file", handle.GetPath(), error);
+}
 
-	// Use fatal exception to handle fsyncgate issue: `fsync` only reports EIO for once, which makes it unretriable and
-	// data loss unrecoverable.
-	if (errno == EIO) {
-		throw FatalException("fsync failed!");
+void LocalFileSystem::HintWriteback(FileHandle &handle, idx_t location, idx_t nr_bytes) {
+#ifdef __linux__
+	::sync_file_range(handle.Cast<UnixFileHandle>().fd, NumericCast<off64_t>(location), NumericCast<off64_t>(nr_bytes),
+	                  SYNC_FILE_RANGE_WRITE);
+#endif
+}
+
+void LocalFileSystem::SyncDirectory(const string &directory, optional_ptr<FileOpener> opener) {
+	auto db = FileOpener::TryGetDatabase(opener);
+	if (db && Settings::Get<FsyncModeSetting>(*db) == FileSyncMode::NONE) {
+		return;
 	}
-
-	// For other types of errors, throw normal IO exception.
-	throw IOException("Could not fsync file \"%s\": %s", handle.GetPath(), strerror(errno));
+	auto path = ExpandPath(directory, opener);
+	TaskScheduler::BlockingScope blocking;
+	int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd == -1) {
+		throw IOException({{"errno", std::to_string(errno)}}, "Could not open directory \"%s\" to sync it: %s", path,
+		                  strerror(errno));
+	}
+	const bool synced = ::fsync(fd) == 0;
+	const int sync_errno = errno;
+	::close(fd);
+	if (synced) {
+		return;
+	}
+	ThrowSyncFailure("directory", path, sync_errno);
 }
 
 FileSyncParallelism LocalFileSystem::SyncParallelism(FileHandle &handle) {
@@ -1063,20 +1128,34 @@ string LocalFileSystem::MakePathAbsolute(const string &path_p, optional_ptr<File
 //===----------------------------------------------------------------------===//
 class UnixMemoryMappedFile : public MemoryMappedFile {
 public:
-	UnixMemoryMappedFile(string path_p, FileOpenFlags flags_p, int fd_p, data_ptr_t data_p, idx_t size_p);
+	UnixMemoryMappedFile(string path_p, FileOpenFlags flags_p, int fd_p, data_ptr_t data_p, idx_t size_p, idx_t tail_p);
 	~UnixMemoryMappedFile() override;
 
 	void Sync() override;
 	bool Trim(idx_t offset, idx_t length) override;
 	void Close() override;
+	void Advise(MappedFileAccess access) override;
+	void Prefetch(idx_t location, idx_t nr_bytes) override;
+	void Evict(idx_t location, idx_t nr_bytes) override;
+	void Release(idx_t location, idx_t nr_bytes) override;
+	bool IsCached(idx_t location, idx_t nr_bytes) override;
 
 private:
+	pair<idx_t, idx_t> DropPages(idx_t location, idx_t nr_bytes);
+
 	int fd;
 };
 
+namespace {
+
+constexpr idx_t WILL_NEED_CHUNK = 128 * 1024;
+
+} // namespace
+
 UnixMemoryMappedFile::UnixMemoryMappedFile(string path_p, FileOpenFlags flags_p, int fd_p, data_ptr_t data_p,
-                                           idx_t size_p)
+                                           idx_t size_p, idx_t tail_p)
     : MemoryMappedFile(std::move(path_p), std::move(flags_p), data_p, size_p), fd(fd_p) {
+	tail = tail_p;
 }
 
 UnixMemoryMappedFile::~UnixMemoryMappedFile() {
@@ -1110,14 +1189,92 @@ bool UnixMemoryMappedFile::Trim(idx_t offset, idx_t length) {
 
 void UnixMemoryMappedFile::Close() {
 	if (data != nullptr) {
-		munmap(data, size);
+		munmap(data, size + tail);
 		data = nullptr;
 		size = 0;
+		tail = 0;
 	}
 	if (fd != -1) {
 		close(fd);
 		fd = -1;
 	}
+}
+
+void UnixMemoryMappedFile::Advise(MappedFileAccess access) {
+	if (data == nullptr || size == 0) {
+		return;
+	}
+	int advice = MADV_NORMAL;
+	if (access == MappedFileAccess::SEQUENTIAL) {
+		advice = MADV_SEQUENTIAL;
+	} else if (access == MappedFileAccess::RANDOM) {
+		advice = MADV_RANDOM;
+	}
+	::madvise(data, size, advice);
+}
+
+void UnixMemoryMappedFile::Prefetch(idx_t location, idx_t nr_bytes) {
+	if (location >= size) {
+		return;
+	}
+	nr_bytes = MinValue(nr_bytes, size - location);
+	for (idx_t at = 0; at < nr_bytes; at += WILL_NEED_CHUNK) {
+		const auto chunk = MinValue(WILL_NEED_CHUNK, nr_bytes - at);
+#ifdef __APPLE__
+		radvisory advice;
+		advice.ra_offset = NumericCast<off_t>(location + at);
+		advice.ra_count = NumericCast<int>(chunk);
+		::fcntl(fd, F_RDADVISE, &advice);
+#else
+		::posix_fadvise(fd, NumericCast<off_t>(location + at), NumericCast<off_t>(chunk), POSIX_FADV_WILLNEED);
+#endif
+	}
+}
+
+pair<idx_t, idx_t> UnixMemoryMappedFile::DropPages(idx_t location, idx_t nr_bytes) {
+	if (location >= size) {
+		return {0, 0};
+	}
+	nr_bytes = MinValue(nr_bytes, size - location);
+	static const auto page = NumericCast<idx_t>(sysconf(_SC_PAGESIZE));
+	const auto begin = AlignValue(location, page);
+	const auto end = (location + nr_bytes) / page * page;
+	if (begin >= end) {
+		return {0, 0};
+	}
+	::madvise(data + begin, end - begin, MADV_DONTNEED);
+	return {begin, end};
+}
+
+void UnixMemoryMappedFile::Evict(idx_t location, idx_t nr_bytes) {
+	[[maybe_unused]] const auto pages = DropPages(location, nr_bytes);
+#ifndef __APPLE__
+	if (pages.first < pages.second) {
+		::posix_fadvise(fd, NumericCast<off_t>(pages.first), NumericCast<off_t>(pages.second - pages.first),
+		                POSIX_FADV_DONTNEED);
+	}
+#endif
+}
+
+void UnixMemoryMappedFile::Release(idx_t location, idx_t nr_bytes) {
+	DropPages(location, nr_bytes);
+}
+
+bool UnixMemoryMappedFile::IsCached(idx_t location, idx_t nr_bytes) {
+#if defined(__linux__) && defined(__NR_cachestat)
+	if (location >= size) {
+		return true;
+	}
+	nr_bytes = MinValue(nr_bytes, size - location);
+	static const auto page = NumericCast<idx_t>(sysconf(_SC_PAGESIZE));
+	const auto begin = location / page * page;
+	const auto end = AlignValue(location + nr_bytes, page);
+	struct cachestat_range range = {begin, end - begin};
+	struct cachestat stats = {};
+	return ::syscall(__NR_cachestat, fd, &range, &stats, 0) == 0 && stats.nr_cache == (end - begin) / page;
+#else
+	return false;
+#endif
 }
 
 unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(const OpenFileInfo &path_info, FileOpenFlags flags,
@@ -1180,19 +1337,35 @@ unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(const OpenFileInfo &
 	}
 
 	data_ptr_t data = nullptr;
-	if (mapping_size > 0) {
-		int prot = PROT_READ | (open_write ? PROT_WRITE : 0);
-		void *mapped = mmap(nullptr, mapping_size, prot, MAP_SHARED, fd, 0);
-		if (mapped == MAP_FAILED) {
-			int saved_errno = errno;
-			close(fd);
-			throw IOException({{"errno", std::to_string(saved_errno)}}, "Could not mmap file \"%s\" (size=%llu): %s",
-			                  path, mapping_size, strerror(saved_errno));
+	idx_t tail = 0;
+	static const auto page = NumericCast<idx_t>(sysconf(_SC_PAGESIZE));
+	const idx_t spare = AlignValue(mapping_size, page) - mapping_size;
+	void *mapped = nullptr;
+	if (!open_write && options.tail > spare) {
+		const idx_t reserved = AlignValue(mapping_size + options.tail, page);
+		mapped = mmap(nullptr, reserved, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mapped != MAP_FAILED && mapping_size > 0 &&
+		    mmap(mapped, mapping_size, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
+			const int saved_errno = errno;
+			munmap(mapped, reserved);
+			errno = saved_errno;
+			mapped = MAP_FAILED;
 		}
-		data = data_ptr_cast(mapped);
+		tail = reserved - mapping_size;
+	} else if (mapping_size > 0) {
+		int prot = PROT_READ | (open_write ? PROT_WRITE : 0);
+		mapped = mmap(nullptr, mapping_size, prot, MAP_SHARED, fd, 0);
+		tail = open_write || options.tail == 0 ? 0 : spare;
 	}
+	if (mapped == MAP_FAILED) {
+		int saved_errno = errno;
+		close(fd);
+		throw IOException({{"errno", std::to_string(saved_errno)}}, "Could not mmap file \"%s\" (size=%llu): %s", path,
+		                  mapping_size, strerror(saved_errno));
+	}
+	data = data_ptr_cast(mapped);
 
-	return make_uniq<UnixMemoryMappedFile>(path, flags, fd, data, mapping_size);
+	return make_uniq<UnixMemoryMappedFile>(path, flags, fd, data, mapping_size, tail);
 }
 
 #else
@@ -1827,6 +2000,12 @@ void LocalFileSystem::FileSync(FileHandle &handle) {
 	if (FlushFileBuffers(hFile) == 0) {
 		throw IOException("Could not flush file handle to disk!");
 	}
+}
+
+void LocalFileSystem::HintWriteback(FileHandle &handle, idx_t location, idx_t nr_bytes) {
+}
+
+void LocalFileSystem::SyncDirectory(const string &directory, optional_ptr<FileOpener> opener) {
 }
 
 FileSyncParallelism LocalFileSystem::SyncParallelism(FileHandle &handle) {

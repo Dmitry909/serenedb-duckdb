@@ -93,6 +93,23 @@ public:
 		GetFileSystem().FileSync(handle);
 	}
 
+	void HintWriteback(FileHandle &handle, idx_t location, idx_t nr_bytes) override {
+		GetFileSystem().HintWriteback(handle, location, nr_bytes);
+	}
+
+	void SyncDirectory(const string &directory, optional_ptr<FileOpener> opener) override {
+		VerifyNoOpener(opener);
+		VerifyCanAccessDirectory(directory);
+		GetFileSystem().SyncDirectory(directory, GetOpener());
+	}
+	void SyncFiles(const vector<string> &paths, optional_ptr<FileOpener> opener) override {
+		VerifyNoOpener(opener);
+		for (auto &path : paths) {
+			VerifyCanAccessFile(path);
+		}
+		GetFileSystem().SyncFiles(paths, GetOpener());
+	}
+
 	FileExistence TryDirectoryExists(const string &directory, optional_ptr<FileOpener> opener,
 	                                 optional_ptr<ErrorData> error) override {
 		VerifyNoOpener(opener);
@@ -141,6 +158,16 @@ public:
 			    source, target);
 		}
 		GetFileSystem().MoveFile(source, target, GetOpener());
+	}
+
+	void CopyFile(const string &source, const string &target, optional_ptr<FileOpener> opener) override {
+		VerifyNoOpener(opener);
+		VerifyCanAccessFile(source);
+		VerifyCanAccessFile(target);
+		if (IsDuckDBExtensionName(target)) {
+			VerifyCanAccessExtension(target, FileFlags::FILE_FLAGS_WRITE);
+		}
+		GetFileSystem().CopyFile(source, target, GetOpener());
 	}
 
 	bool DirectoryExists(const string &directory) {
@@ -292,6 +319,9 @@ public:
 	unique_ptr<MemoryMappedFile> MemoryMapFile(const OpenFileInfo &path, FileOpenFlags flags,
 	                                           const MMapOptions &options,
 	                                           optional_ptr<FileOpener> opener = nullptr) override;
+	shared_ptr<InputFile> OpenBlockFile(const string &path) override;
+	unique_ptr<FileWriter> OpenFileWriter(const string &path, optional_ptr<FileOpener> opener = nullptr) override;
+	void Compact(const vector<string> &paths) override;
 
 protected:
 	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
