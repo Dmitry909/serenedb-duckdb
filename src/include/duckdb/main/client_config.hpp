@@ -59,6 +59,9 @@ struct ClientConfig {
 	//! Called per chunk flowing into a write sink (INSERT, COPY ... TO) so an embedding server can report progress
 	std::function<void(idx_t rows, idx_t bytes)> sink_progress_callback;
 
+	optional_idx threads;
+	optional_idx async_threads;
+
 	//! Force parallelism of small tables, used for testing
 	bool verify_parallelism = false;
 	//! If this context should also try to use the available replacement scans
