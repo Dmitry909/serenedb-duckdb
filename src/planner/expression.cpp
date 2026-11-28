@@ -43,6 +43,16 @@ bool Expression::IsConsistent() const {
 	return ExpressionIterator::AllChild(*this, [](const Expression &child) { return child.IsConsistent(); });
 }
 
+bool Expression::IsScored() const {
+	return rewrite_guard == RewriteGuard::SCORED ||
+	       ExpressionIterator::AnyChild(*this, [](const Expression &child) { return child.IsScored(); });
+}
+
+bool Expression::IsDerivable() const {
+	return rewrite_guard != RewriteGuard::SCORED && rewrite_guard != RewriteGuard::UNDERIVABLE &&
+	       ExpressionIterator::AllChild(*this, [](const Expression &child) { return child.IsDerivable(); });
+}
+
 bool Expression::CanThrow() const {
 	return ExpressionIterator::AnyChild(*this, [](const Expression &child) { return child.CanThrow(); });
 }
