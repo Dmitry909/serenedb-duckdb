@@ -1,6 +1,7 @@
 #include "duckdb/optimizer/expression_rewriter.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/fault_points.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -13,6 +14,8 @@
 #include "duckdb/optimizer/rule/invoke_inlining.hpp"
 
 #include <absl/algorithm/container.h>
+#include <absl/cleanup/cleanup.h>
+#include <absl/time/clock.h>
 
 namespace duckdb {
 
@@ -46,7 +49,7 @@ static bool ApplyRule(LogicalOperator &op, const vector<reference<Rule>> &rules,
 					result->SetAlias(expr->GetAlias());
 				}
 				if ((expr->GetRewriteGuard() == RewriteGuard::SCORED ||
-				     expr->GetRewriteGuard() == RewriteGuard::UNDERIVABLE) &&
+				     expr->GetRewriteGuard() == RewriteGuard::DERIVED) &&
 				    result->GetRewriteGuard() == RewriteGuard::NONE) {
 					result->SetRewriteGuard(expr->GetRewriteGuard());
 				}
@@ -105,6 +108,10 @@ unique_ptr<Expression> ExpressionRewriter::ApplyRules(LogicalOperator &op, uniqu
 	stack.push_back({expr, is_root, false});
 
 	while (!stack.empty()) {
+		SDB_IF_FAILURE("slow_expression_rewrite") {
+			absl::SleepFor(absl::Milliseconds(1));
+		}
+		context.InterruptCheck();
 		auto &frame = stack.back();
 		auto &current_expr = frame.expr.get();
 		D_ASSERT(current_expr);
@@ -208,6 +215,14 @@ void ExpressionRewriter::VisitOperator(LogicalOperator &op) {
 	} else {
 		VisitOperatorExpressions(op);
 	}
+}
+
+void ExpressionRewriter::VisitOperatorWithoutDerivation(LogicalOperator &op) {
+	derives_filters = false;
+	absl::Cleanup restore = [&] {
+		derives_filters = true;
+	};
+	VisitOperator(op);
 }
 
 void ExpressionRewriter::VisitExpression(unique_ptr<Expression> *expression) {

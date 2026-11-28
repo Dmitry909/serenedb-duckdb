@@ -258,7 +258,7 @@ FilterResult FilterPushdown::AddFilter(unique_ptr<Expression> expr) {
 
 FilterResult FilterPushdown::RewriteAndAddFilter(unique_ptr<Expression> expr) {
 	LogicalFilter filter(std::move(expr));
-	optimizer.rewriter.VisitOperator(filter);
+	optimizer.rewriter.VisitOperatorWithoutDerivation(filter);
 	for (auto &rewritten : filter.expressions) {
 		if (AddFilter(std::move(rewritten)) == FilterResult::UNSATISFIABLE) {
 			return FilterResult::UNSATISFIABLE;

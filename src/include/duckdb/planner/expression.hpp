@@ -19,7 +19,7 @@ enum class RewriteGuard : uint8_t {
 	NONE,
 	SCORED,
 	FIXED_CHILDREN,
-	UNDERIVABLE,
+	DERIVED,
 };
 
 //!  The Expression class represents a bound Expression with a return type
@@ -52,7 +52,6 @@ public:
 		rewrite_guard = guard;
 	}
 	bool IsScored() const;
-	bool IsDerivable() const;
 
 	//! Preserve the SQL result type when replacing an expression with an equivalent value.
 	static unique_ptr<Expression> PreserveReturnType(const LogicalType &type, unique_ptr<Expression> replacement);
