@@ -340,10 +340,7 @@ private:
 			const auto rows = MinValue<idx_t>(64, count - first);
 			const auto in_rows = rows == 64 ? ~uint64_t(0) : (uint64_t(1) << rows) - 1;
 			const auto valid = validity ? validity[first / 64] & in_rows : in_rows;
-			auto dense = rows == 64;
-			if constexpr (!COMPARES_ANY_BITS<T>) {
-				dense = dense && valid == in_rows;
-			}
+			const auto dense = rows == 64 && (COMPARES_ANY_BITS<T> || valid == in_rows);
 			uint64_t bits = 0;
 			if (dense) {
 				for (idx_t j = 0; j < 64; j++) {
