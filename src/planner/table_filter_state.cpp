@@ -1,4 +1,5 @@
 #include "duckdb/planner/table_filter_state.hpp"
+#include "duckdb/common/array.hpp"
 #include "duckdb/common/bit_utils.hpp"
 #include "duckdb/common/operator/comparison_operators.hpp"
 #include "duckdb/common/type_util.hpp"
@@ -49,22 +50,18 @@ static constexpr idx_t MASK_WORDS = STANDARD_VECTOR_SIZE / 64;
 static constexpr idx_t SPARSE_WORD_ROWS = 4;
 static constexpr idx_t MAX_STRING_IN_COMPARISONS = 4;
 
-struct BytePositions {
-	consteval BytePositions() {
-		for (idx_t byte = 0; byte < 256; byte++) {
-			idx_t count = 0;
-			for (uint8_t bit = 0; bit < 8; bit++) {
-				if ((byte >> bit) & 1) {
-					positions[byte][count++] = bit;
-				}
+static constexpr auto BYTE_POSITIONS = [] {
+	array<array<uint8_t, 8>, 256> positions {};
+	for (idx_t byte = 0; byte < 256; byte++) {
+		idx_t count = 0;
+		for (uint8_t bit = 0; bit < 8; bit++) {
+			if ((byte >> bit) & 1) {
+				positions[byte][count++] = bit;
 			}
 		}
 	}
-
-	uint8_t positions[256][8] = {};
-};
-
-static constexpr BytePositions BYTE_POSITIONS;
+	return positions;
+}();
 
 static idx_t MaskToSelection(const uint64_t *mask, idx_t count, sel_t *sel) {
 	const auto words = (count + 63) / 64;
@@ -85,7 +82,7 @@ static idx_t MaskToSelection(const uint64_t *mask, idx_t count, sel_t *sel) {
 			continue;
 		}
 		for (auto first = UnsafeNumericCast<sel_t>(w * 64); bits != 0; bits >>= 8, first += 8) {
-			const auto &positions = BYTE_POSITIONS.positions[bits & 0xFF];
+			const auto &positions = BYTE_POSITIONS[bits & 0xFF];
 			for (idx_t j = 0; j < 8; j++) {
 				sel[result_count + j] = first + positions[j];
 			}
