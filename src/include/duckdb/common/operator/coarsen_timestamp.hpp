@@ -24,24 +24,19 @@
 
 namespace duckdb {
 
-template <class SRC, class DST>
-inline DST CoarsenTimestamp(SRC input) {
-	static_assert(SRC::PRECISION > DST::PRECISION, "CoarsenTimestamp only coarsens");
-	if (!input.IsFinite()) {
-		return DST(input.value);
-	}
-	//	Round away from the epoch.
-	//	Scale first so we don't overflow.
-	constexpr int64_t scaling = SRC::PRECISION / DST::PRECISION / 2;
-	auto value = input.value / scaling;
-	value += value < 0 ? -1 : 1;
-	return DST(value / 2);
-}
-
-struct CoarsenTimestampOperator {
+struct CoarsenTimestamp {
 	template <class SRC, class DST>
 	static inline DST Operation(SRC input) {
-		return CoarsenTimestamp<SRC, DST>(input);
+		static_assert(SRC::PRECISION > DST::PRECISION, "CoarsenTimestamp only coarsens");
+		if (!input.IsFinite()) {
+			return DST(input.value);
+		}
+		//	Round away from the epoch.
+		//	Scale first so we don't overflow.
+		constexpr int64_t scaling = SRC::PRECISION / DST::PRECISION / 2;
+		auto value = input.value / scaling;
+		value += value < 0 ? -1 : 1;
+		return DST(value / 2);
 	}
 };
 

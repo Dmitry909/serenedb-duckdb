@@ -1119,16 +1119,15 @@ bool TryCast::Operation(dtime_tz_t input, dtime_t &result, bool strict) {
 template <typename SRC, typename DST>
 static bool TryCastTimestampBase(const SRC &input, DST &result, bool strict = true) {
 	if constexpr (SRC::PRECISION > DST::PRECISION) {
-		result = CoarsenTimestamp<SRC, DST>(input);
+		result = CoarsenTimestamp::Operation<SRC, DST>(input);
 		return true;
-	} else {
-		if (SRC::PRECISION == DST::PRECISION || !input.IsFinite()) {
-			result.value = input.value;
-			return true;
-		}
-		const int64_t scaling = DST::PRECISION / SRC::PRECISION;
-		return TryMultiplyOperator::Operation(input.value, scaling, result.value);
 	}
+	if (SRC::PRECISION == DST::PRECISION || !input.IsFinite()) {
+		result.value = input.value;
+		return true;
+	}
+	const int64_t scaling = DST::PRECISION / SRC::PRECISION;
+	return TryMultiplyOperator::Operation(input.value, scaling, result.value);
 }
 
 template <typename SRC, typename DST>
