@@ -137,7 +137,7 @@ struct ICUZoneCasts {
 		} else if constexpr (DST::PRECISION > NAIVE::PRECISION) {
 			return DST(naive.value * (DST::PRECISION / NAIVE::PRECISION));
 		} else {
-			return CoarsenTimestamp<NAIVE, DST>(naive);
+			return CoarsenTimestamp::Operation<NAIVE, DST>(naive);
 		}
 	}
 
@@ -147,14 +147,12 @@ struct ICUZoneCasts {
 	}
 
 	template <class SRC, class DST>
-	static constexpr int64_t WIDENING =
-	    !IS_TIME<DST> && DST::PRECISION > SRC::PRECISION ? DST::PRECISION / SRC::PRECISION : 1;
-
-	template <class SRC>
-	static bool FixedShiftFits(const ZoneLUT &lut, const BaseStatistics &stats, int64_t widening) {
+	static bool FixedShiftFits(const ZoneLUT &lut, const BaseStatistics &stats) {
 		if (!lut.HasFixedOffset() || !NumericStats::HasMinMax(stats)) {
 			return false;
 		}
+		constexpr int64_t widening =
+		    !IS_TIME<DST> && DST::PRECISION > SRC::PRECISION ? DST::PRECISION / SRC::PRECISION : 1;
 		const auto shift = FixedShift<SRC>(lut);
 		const auto limit = (NumericLimits<int64_t>::Maximum() - 1) / widening;
 		return NumericStats::GetMin<int64_t>(stats) >= -limit - MinValue<int64_t>(shift, 0) &&

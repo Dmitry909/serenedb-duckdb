@@ -423,8 +423,7 @@ struct ICUToNaiveTimestamp : public ICUDateFunc {
 	static unique_ptr<BaseStatistics> CastToNaiveStatistics(CastStatisticsInput &input) {
 		input.SetFunction(CastToNaive<SRC, DST>);
 		auto &info = input.CastData()->Cast<CastData>().info->Cast<BindData>();
-		if (!info.lut ||
-		    !ICUZoneCasts::FixedShiftFits<SRC>(*info.lut, input.child_stats, ICUZoneCasts::WIDENING<SRC, DST>)) {
+		if (!info.lut || !ICUZoneCasts::FixedShiftFits<SRC, DST>(*info.lut, input.child_stats)) {
 			return nullptr;
 		}
 		input.SetFunction(CastToNaiveFixed<SRC, DST>);
