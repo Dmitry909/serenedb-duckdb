@@ -530,6 +530,7 @@ optional_idx GroupedAggregateHashTable::AddDictionaryGroups(DataChunk &groups, D
                                                             const unsafe_vector<idx_t> &filter, idx_t dict_size,
                                                             const string &dictionary_id, const SelectionVector &offsets,
                                                             const SLICE &slice) {
+	static constexpr idx_t DICTIONARY_THRESHOLD = 2;
 	if (dictionary_id.empty()) {
 		// dictionary has no id, we can't cache across vectors
 		// only use dictionary compression if there are fewer entries than groups
@@ -661,8 +662,7 @@ optional_idx GroupedAggregateHashTable::TryAddDictionaryCombinationGroups(DataCh
 	if (column_count > MAX_DICTIONARY_COLUMNS) {
 		return optional_idx();
 	}
-	array<idx_t, MAX_DICTIONARY_COLUMNS> sizes;
-	array<idx_t, MAX_DICTIONARY_COLUMNS> strides;
+	array<idx_t, MAX_DICTIONARY_COLUMNS + 1> strides;
 	auto &dict_state = state.dict_state;
 	auto &combined_id = dict_state.combined_id;
 	combined_id.clear();
@@ -678,15 +678,12 @@ optional_idx GroupedAggregateHashTable::TryAddDictionaryCombinationGroups(DataCh
 		    dict_size > MAX_DICTIONARY_SIZE_THRESHOLD / opt_dict_size.GetIndex()) {
 			return optional_idx();
 		}
-		sizes[col_idx] = opt_dict_size.GetIndex();
-		dict_size *= sizes[col_idx];
+		strides[col_idx] = dict_size;
+		dict_size *= opt_dict_size.GetIndex();
 		combined_id += id;
 		combined_id += '\x1f';
 	}
-	strides[column_count - 1] = 1;
-	for (idx_t col_idx = column_count - 1; col_idx > 0; col_idx--) {
-		strides[col_idx - 1] = strides[col_idx] * sizes[col_idx];
-	}
+	strides[column_count] = dict_size;
 	auto &combined_entries = dict_state.combined_entries;
 	if (!combined_entries.IsSet()) {
 		combined_entries.Initialize(STANDARD_VECTOR_SIZE);
@@ -695,7 +692,7 @@ optional_idx GroupedAggregateHashTable::TryAddDictionaryCombinationGroups(DataCh
 	const auto combined = combined_entries.data();
 	const auto &first = DictionaryVector::SelVector(groups.data[0]);
 	for (idx_t i = 0; i < count; i++) {
-		combined[i] = UnsafeNumericCast<sel_t>(first.get_index(i) * strides[0]);
+		combined[i] = UnsafeNumericCast<sel_t>(first.get_index(i));
 	}
 	for (idx_t col_idx = 1; col_idx < column_count; col_idx++) {
 		const auto &offsets = DictionaryVector::SelVector(groups.data[col_idx]);
@@ -710,7 +707,7 @@ optional_idx GroupedAggregateHashTable::TryAddDictionaryCombinationGroups(DataCh
 		    for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
 			    SelectionVector column_entries(unique_count);
 			    for (idx_t i = 0; i < unique_count; i++) {
-				    column_entries.set_index(i, unique_entries.get_index(i) / strides[col_idx] % sizes[col_idx]);
+				    column_entries.set_index(i, unique_entries.get_index(i) % strides[col_idx + 1] / strides[col_idx]);
 			    }
 			    unique_values.data[col_idx].Slice(DictionaryVector::Child(groups.data[col_idx]), column_entries,
 			                                      unique_count);

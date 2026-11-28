@@ -298,7 +298,6 @@ private:
 	void ReinsertEntries(const ht_entry_t *old_entries, idx_t old_capacity);
 
 	static constexpr idx_t MAX_DICTIONARY_SIZE_THRESHOLD = 20000;
-	static constexpr idx_t DICTIONARY_THRESHOLD = 2;
 	template <class SLICE>
 	optional_idx AddDictionaryGroups(DataChunk &groups, DataChunk &payload, const unsafe_vector<idx_t> &filter,
 	                                 idx_t dict_size, const string &dictionary_id, const SelectionVector &offsets,
