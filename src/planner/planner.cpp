@@ -207,6 +207,11 @@ void Planner::CreatePlan(SQLStatement &statement) {
 		auto binding_timer = profiler.StartTimer<MetricPlannerBindingTime>();
 		binder->SetParameters(bound_parameters);
 		auto bound_statement = binder->Bind(statement);
+		binder->CheckTableReads();
+		auto &file_access = binder->GetStatementProperties().file_access_authorized;
+		if (!file_access) {
+			file_access = true;
+		}
 		binding_timer.EndTimer();
 
 		RunPostBindExtensions(context, *binder, bound_statement);

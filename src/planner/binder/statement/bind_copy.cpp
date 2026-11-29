@@ -897,6 +897,7 @@ void Binder::BindCopyOptions(CopyInfo &info) {
 BoundStatement Binder::Bind(CopyStatement &stmt, CopyToType copy_to_type) {
 	// bind the copy options
 	BindCopyOptions(*stmt.info);
+	context.CheckFileAccess(stmt.info->file_path);
 	if (stmt.info->is_from && stmt.info->parsed_options.find("partition_path") != stmt.info->parsed_options.end()) {
 		throw InvalidInputException("Option partition_path is not supported for reading - only for writing");
 	}

@@ -1,7 +1,8 @@
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 
-#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/parsed_data/create_role_info.hpp"
 #include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
@@ -167,13 +168,24 @@ unique_ptr<AlterInfo> AlterPermissionsInfo::Copy() const {
 }
 
 string AlterPermissionsInfo::ToString() const {
-	auto object = ParseInfo::TypeToString(entry_catalog_type) + " " +
+	auto object = StringUtil::Upper(PermissionKindName(entry_catalog_type)) + " " +
 	              GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
 	if (!new_owner.empty()) {
 		return "ALTER " + object + " OWNER TO " + new_owner + ";";
 	}
-	return string(revoke ? "REVOKE " : "GRANT ") + EnumUtil::ToString(privileges) + " ON " + object +
-	       (revoke ? " FROM " : " TO ") + grantee + ";";
+	vector<string> names;
+	for (auto bit = static_cast<uint64_t>(AclMode::Insert); bit <= static_cast<uint64_t>(AclMode::Maintain);
+	     bit <<= 1) {
+		if ((privileges & static_cast<AclMode>(bit)) != AclMode::NoRights) {
+			names.push_back(StringUtil::Upper(EnumUtil::ToString(static_cast<AclMode>(bit))));
+		}
+	}
+	auto grant = string(revoke ? "REVOKE " : "GRANT ") + StringUtil::Join(names, ", ") + " ON ";
+	auto to = string(revoke ? " FROM " : " TO ") + grantee + ";";
+	if (default_objtype != CatalogType::INVALID) {
+		return "ALTER DEFAULT PRIVILEGES " + grant + StringUtil::Upper(PermissionKindName(default_objtype)) + "S" + to;
+	}
+	return grant + object + to;
 }
 
 ReplaceDefinitionInfo::ReplaceDefinitionInfo(unique_ptr<CreateInfo> definition_p)
@@ -246,11 +258,53 @@ unique_ptr<AlterInfo> AlterRoleInfo::Copy() const {
 }
 
 string AlterRoleInfo::ToString() const {
+	auto role = SQLIdentifier::ToString(GetQualifiedName().Name());
 	if (!grant_role.empty()) {
-		return string(revoke ? "REVOKE " : "GRANT ") + grant_role + (revoke ? " FROM " : " TO ") +
-		       GetQualifiedName().Name().GetIdentifierName() + ";";
+		auto granted = SQLIdentifier::ToString(grant_role);
+		if (revoke) {
+			return string("REVOKE ") + (option_only ? "ADMIN OPTION FOR " : "") + granted + " FROM " + role + ";";
+		}
+		vector<string> options;
+		for (auto [keyword, value] : {std::pair<const char *, int8_t> {"ADMIN", admin_option},
+		                              std::pair<const char *, int8_t> {"INHERIT", inherit_option},
+		                              std::pair<const char *, int8_t> {"SET", set_option}}) {
+			if (value != -1) {
+				options.push_back(keyword + string(value ? " TRUE" : " FALSE"));
+			}
+		}
+		return "GRANT " + granted + " TO " + role +
+		       (options.empty() ? "" : " WITH " + StringUtil::Join(options, ", ")) + ";";
 	}
-	return "ALTER ROLE " + GetQualifiedName().Name().GetIdentifierName() + ";";
+	auto result = "ALTER ROLE " + role;
+	if (!new_name.empty()) {
+		return result + " RENAME TO " + SQLIdentifier::ToString(new_name) + ";";
+	}
+	if (reset_all_config) {
+		return result + " RESET ALL;";
+	}
+	if (!reset_config.empty()) {
+		D_ASSERT(reset_config.size() == 1);
+		return result + " RESET " + SQLIdentifier::ToString(reset_config[0]) + ";";
+	}
+	if (!set_config.empty()) {
+		D_ASSERT(set_config.size() == 1);
+		auto &setting = set_config[0];
+		auto separator = setting.find('=');
+		return result + " SET " + SQLIdentifier::ToString(setting.substr(0, separator)) + " = " +
+		       SQLString::ToString(setting.substr(separator + 1)) + ";";
+	}
+	vector<string> options;
+	AppendRoleOptions(options, set_options, clear_options);
+	if (set_conn_limit) {
+		options.push_back("CONNECTION LIMIT " + std::to_string(conn_limit));
+	}
+	if (set_valid_until) {
+		options.push_back("VALID UNTIL " + RoleValidUntilToString(valid_until));
+	}
+	if (set_password) {
+		options.push_back(null_password ? "PASSWORD NULL" : "PASSWORD " + SQLString::ToString(password));
+	}
+	return result + " WITH " + StringUtil::Join(options, " ") + ";";
 }
 
 //===--------------------------------------------------------------------===//

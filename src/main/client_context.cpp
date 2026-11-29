@@ -1,5 +1,8 @@
 #include "duckdb/main/client_context.hpp"
 
+#include <absl/cleanup/cleanup.h>
+
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -287,6 +290,7 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatementInternal
 	auto &profiler = QueryProfiler::Get(*this);
 	profiler.StartQuery(statement->query, IsExplainAnalyze(*this, statement.get()));
 	Planner logical_planner(*this);
+	logical_planner.binder->SetPrincipal(principal);
 	if (parameters.statement_args) {
 		auto &parameter_values = *parameters.statement_args;
 		for (auto &value : parameter_values) {
@@ -299,6 +303,11 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatementInternal
 		D_ASSERT(logical_planner.plan || !logical_planner.properties.bound_all_parameters);
 	}
 
+	const auto previous_properties = planned_properties;
+	planned_properties = &logical_planner.properties;
+	absl::Cleanup restore_properties = [&]() noexcept {
+		planned_properties = previous_properties;
+	};
 	if (logical_planner.properties.bound_all_parameters) {
 		OnBoundPlan(*logical_planner.binder, *logical_planner.plan);
 		logical_planner.Optimize();
@@ -1050,6 +1059,62 @@ static absl::Duration TimeLeft(const optional_idx &deadline) {
 	}
 	auto left = static_cast<int64_t>(deadline.GetIndex()) - TimePoint::Now();
 	return absl::Nanoseconds(TimePoint::ToNanos(left));
+}
+
+void ClientContext::CheckDatabaseReference(optional_ptr<const RoleAccess> role, Catalog &catalog) {
+	if (entry_reference_handler && role && !catalog.IsSystemCatalog() && !catalog.IsTemporaryCatalog() &&
+	    catalog.GetName() != client_data->default_database) {
+		entry_reference_handler(*this, *role, catalog.GetAttached());
+	}
+}
+
+void ClientContext::ResolvePrincipal() {
+	if (principal_role == DConstants::INVALID_INDEX) {
+		principal = nullptr;
+		return;
+	}
+	principal = security ? security->Access(principal_role) : nullptr;
+	if (!principal) {
+		unknown_principal = RoleAccess();
+		unknown_principal.role = principal_role;
+		principal = &unknown_principal;
+	}
+}
+
+void ClientContext::SetPrincipalRole(idx_t role) {
+	principal_role = role;
+	InstallSecurity(db->GetSecurity());
+}
+
+void ClientContext::InstallSecurity(shared_ptr<const SecuritySnapshot> snapshot) {
+	security = std::move(snapshot);
+	ResolvePrincipal();
+}
+
+void ClientContext::RefreshSecurity() {
+	if (db->CurrentSecurity() != security.get()) {
+		InstallSecurity(db->GetSecurity());
+	}
+}
+
+void ClientContext::CheckFileAccess(const string &path) {
+	if (path == "/dev/stdin" || path == "/dev/stdout") {
+		return;
+	}
+	bool allowed;
+	if (file_access_scope) {
+		auto binding = file_access_scope->principal ? file_access_scope->principal : principal;
+		allowed = file_access_scope->catalog || !binding || binding->is_superuser;
+	} else if (auto properties = ActiveStatementProperties(); properties && properties->file_access_authorized) {
+		allowed = *properties->file_access_authorized;
+	} else {
+		allowed = !principal || principal->is_superuser;
+	}
+	if (!allowed) {
+		throw PermissionException(
+		    {{"detail", "Only roles with the SUPERUSER attribute may access server files and URLs."}},
+		    StringUtil::Format("permission denied to access \"%s\"", path));
+	}
 }
 
 void ClientContext::InterruptFromSignal() {

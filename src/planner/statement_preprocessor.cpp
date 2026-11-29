@@ -169,6 +169,10 @@ void StatementPreprocessor::ExpandTruncate(MultiStatement &multi_statement) cons
 	const auto named = group.size();
 	for (idx_t i = 0; cascade && i < group.size(); i++) {
 		for (auto &referencing : group[i].get().ReferencingTables(context)) {
+			if (!retriever.Shows(referencing.get())) {
+				throw PermissionException("permission denied for another table that references \"%s\"",
+				                          group[i].get().name.GetIdentifierName());
+			}
 			add(referencing.get());
 		}
 	}
@@ -283,7 +287,8 @@ void StatementPreprocessor::ExpandCopyDatabase(vector<unique_ptr<SQLStatement>> 
 			continue;
 		}
 		auto &copy = expanded.back()->Cast<CopyDatabaseStatement>();
-		if (copy.copy_type != CopyDatabaseType::COPY_SCHEMA) {
+		if (copy.copy_type != CopyDatabaseType::COPY_SCHEMA ||
+		    (context.principal && !context.principal->is_superuser)) {
 			continue;
 		}
 		auto &source = Catalog::GetCatalog(context, copy.from_database);

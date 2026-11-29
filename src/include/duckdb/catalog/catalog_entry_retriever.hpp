@@ -11,11 +11,13 @@
 #include <functional>
 #include "duckdb/common/enums/catalog_type.hpp"
 #include "duckdb/common/enums/on_entry_not_found.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/catalog/permissions.hpp"
 
 namespace duckdb {
 
@@ -30,7 +32,8 @@ class CatalogEntryRetriever {
 public:
 	explicit CatalogEntryRetriever(ClientContext &context) : context(context) {
 	}
-	CatalogEntryRetriever(const CatalogEntryRetriever &other) : callback(other.callback), context(other.context) {
+	CatalogEntryRetriever(const CatalogEntryRetriever &other)
+	    : callback(other.callback), context(other.context), principal(other.principal) {
 	}
 
 public:
@@ -42,6 +45,14 @@ public:
 	//! Look up an entry described by the (catalog/schema-qualified) EntryLookupInfo
 	optional_ptr<CatalogEntry> GetEntry(const EntryLookupInfo &lookup_info,
 	                                    OnEntryNotFound on_entry_not_found = OnEntryNotFound::THROW_EXCEPTION);
+	template <class T>
+	T &GetEntry(const QualifiedName &name) {
+		auto entry = GetEntry(EntryLookupInfo(T::Type, name), OnEntryNotFound::THROW_EXCEPTION);
+		if (entry->type != T::Type) {
+			throw CatalogException("%s is not an %s", name.Name().GetIdentifierName(), T::Name);
+		}
+		return entry->template Cast<T>();
+	}
 	//! Look up a (catalog/schema-qualified) type
 	LogicalType GetType(const QualifiedName &name, OnEntryNotFound on_entry_not_found = OnEntryNotFound::RETURN_NULL);
 	//! Look up the schema described by the (catalog-qualified) EntryLookupInfo
@@ -82,6 +93,13 @@ public:
 	optional_ptr<BoundAtClause> GetAtClause() const;
 	void SetAtClause(optional_ptr<BoundAtClause> at_clause);
 
+	optional_ptr<const RoleAccess> GetPrincipal() const {
+		return principal;
+	}
+	void SetPrincipal(optional_ptr<const RoleAccess> principal_p) {
+		principal = principal_p;
+	}
+
 private:
 	optional_ptr<CatalogEntry> ReturnAndCallback(optional_ptr<CatalogEntry> result);
 
@@ -91,6 +109,7 @@ private:
 	ClientContext &context;
 	shared_ptr<CatalogSearchPath> search_path;
 	optional_ptr<BoundAtClause> at_clause;
+	optional_ptr<const RoleAccess> principal;
 };
 
 } // namespace duckdb

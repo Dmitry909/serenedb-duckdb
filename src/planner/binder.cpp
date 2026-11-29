@@ -1,6 +1,7 @@
 #include "duckdb/planner/binder.hpp"
 
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/enums/cte_materialize.hpp"
@@ -10,8 +11,10 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/stack_depth.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -51,22 +54,29 @@ Binder::Binder(ClientContext &context, shared_ptr<Binder> parent_p, BinderType b
 		entry_retriever.Inherit(parent->entry_retriever);
 		inside_subquery = parent->inside_subquery;
 		macro_binding = parent->macro_binding;
+		principal = parent->principal;
+		caller = parent->caller;
 		if (binder_type != BinderType::VIEW_BINDER) {
 			// inherit expression binders from parent
 			active_binders = parent->active_binders;
+		} else {
+			entry_retriever.SetPrincipal(nullptr);
 		}
 	} else {
 		entry_retriever.SetCallback([this](CatalogEntry &entry) {
 			auto &properties = GetStatementProperties();
 			properties.resolved_entries.push_back(&entry);
-			if (auto &catalog = entry.ParentCatalog(); !catalog.IsSystemCatalog()) {
-				properties.RegisterDBRead(catalog, this->context);
+			auto &catalog = entry.ParentCatalog();
+			if (catalog.IsSystemCatalog() || properties.read_databases.count(catalog.GetName())) {
+				return;
 			}
+			properties.RegisterDBRead(catalog, this->context);
 		});
 	}
 }
 
 BoundStatement Binder::Bind(SQLStatement &statement) {
+	CheckStatementKind(statement);
 	switch (statement.type) {
 	case StatementType::SELECT_STATEMENT:
 		return Bind(statement.Cast<SelectStatement>());
@@ -265,6 +275,176 @@ void Binder::AddBoundView(ViewCatalogEntry &view) {
 		current = current->parent.get();
 	}
 	bound_views.insert(view);
+}
+
+bool Binder::InViewBody() const {
+	for (auto binder = this; binder; binder = binder->parent.get()) {
+		if (!binder->bound_views.empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void Binder::SetPrincipal(optional_ptr<const RoleAccess> principal_p) {
+	principal = principal_p;
+	entry_retriever.SetPrincipal(principal_p);
+	GetStatementProperties().check_database_references = principal_p;
+}
+
+optional_ptr<const RoleAccess> Binder::Caller() const {
+	return caller ? caller : context.principal;
+}
+
+const RoleAccess &Binder::AccessOf(idx_t role) {
+	auto entry = global_binder_state->role_access.try_emplace(role);
+	if (entry.second) {
+		const auto access = context.security ? context.security->Access(role) : nullptr;
+		if (access) {
+			entry.first->second = *access;
+		}
+		entry.first->second.role = role;
+	}
+	return entry.first->second;
+}
+
+optional_ptr<const RoleAccess> Binder::FunctionBodyRole(optional_idx owner) {
+	return owner.IsValid() ? &AccessOf(owner.GetIndex()) : Caller();
+}
+
+void Binder::BindAsFunctionBody(optional_ptr<const RoleAccess> role) {
+	principal = role;
+	caller = role;
+	entry_retriever.SetPrincipal(role);
+}
+
+void Binder::BindAsFunctionBody(const SelectStatement &statement) {
+	if (statement.function_body && principal) {
+		BindAsFunctionBody(FunctionBodyRole(statement.function_owner));
+	}
+}
+
+BoundStatement Binder::BindTarget(TableRef &ref, TableRefUse use) {
+	table_ref_use = use;
+	auto result = Bind(ref);
+	table_ref_use = TableRefUse::READ;
+	return result;
+}
+
+void Binder::CheckTableRead(TableBinding &binding, TableCatalogEntry &table) {
+	if (!principal || table_ref_use == TableRefUse::UTILITY_TARGET || IsUnowned(table) ||
+	    principal->Can(CatalogType::TABLE_ENTRY, table.permissions, AclMode::Select)) {
+		return;
+	}
+	binding.column_read = make_shared_ptr<ColumnReadCheck>(table, *principal);
+	if (table_ref_use != TableRefUse::DML_TARGET) {
+		global_binder_state->column_reads.push_back(binding.column_read);
+	}
+}
+
+void Binder::CheckCall(FunctionEntry &function) {
+	auto calling = principal ? Caller() : nullptr;
+	if (!calling) {
+		return;
+	}
+	if (function.superuser_only && !calling->is_superuser) {
+		ThrowPermissionDenied(function);
+	}
+	if ((function.type == CatalogType::MACRO_ENTRY || function.type == CatalogType::TABLE_MACRO_ENTRY) &&
+	    !IsUnowned(function) && !calling->Can(function.type, function.permissions, AclMode::Execute)) {
+		ThrowPermissionDenied(function);
+	}
+}
+
+void Binder::RequireSuperuser() {
+	if (principal && !principal->is_superuser) {
+		throw PermissionException("permission denied: superuser required");
+	}
+}
+
+void Binder::RequireOwner(CatalogEntry &entry) {
+	if (!principal) {
+		return;
+	}
+	auto owner = entry.permissions.owner;
+	if (entry.type == CatalogType::INDEX_ENTRY) {
+		auto relation =
+		    entry.Cast<IndexCatalogEntry>().GetRelation(entry.ParentCatalog().GetCatalogTransaction(context));
+		if (!relation) {
+			return;
+		}
+		owner = relation->permissions.owner;
+	}
+	if (!principal->Owns(owner)) {
+		throw PermissionException("must be owner of %s %s", PermissionKindName(entry), entry.name.GetIdentifierName());
+	}
+}
+
+void Binder::CheckStatementKind(SQLStatement &statement) {
+	if (!principal || principal->is_superuser) {
+		return;
+	}
+	switch (statement.type) {
+	case StatementType::EXPORT_STATEMENT:
+	case StatementType::LOAD_STATEMENT:
+	case StatementType::UPDATE_EXTENSIONS_STATEMENT:
+	case StatementType::COPY_DATABASE_STATEMENT:
+	case StatementType::CONNECT_STATEMENT:
+	case StatementType::EXTERNAL_RESOURCE_STATEMENT:
+	case StatementType::DETACH_STATEMENT:
+		RequireSuperuser();
+		break;
+	case StatementType::ATTACH_STATEMENT: {
+		auto &info = *statement.Cast<AttachStatement>().info;
+		auto type = info.options.find("type");
+		if (!info.path.empty() || info.external_resource || type == info.options.end() ||
+		    !StringUtil::CIEquals(type->second.ToString(), "serenedb")) {
+			RequireSuperuser();
+		}
+		if (!principal->Has(RoleOption::CreateDb)) {
+			throw PermissionException("permission denied to create database");
+		}
+		break;
+	}
+	case StatementType::INVALID_STATEMENT:
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::CREATE_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::PREPARE_STATEMENT:
+	case StatementType::EXECUTE_STATEMENT:
+	case StatementType::ALTER_STATEMENT:
+	case StatementType::TRANSACTION_STATEMENT:
+	case StatementType::COPY_STATEMENT:
+	case StatementType::ANALYZE_STATEMENT:
+	case StatementType::VARIABLE_SET_STATEMENT:
+	case StatementType::CREATE_FUNC_STATEMENT:
+	case StatementType::EXPLAIN_STATEMENT:
+	case StatementType::DROP_STATEMENT:
+	case StatementType::PRAGMA_STATEMENT:
+	case StatementType::VACUUM_STATEMENT:
+	case StatementType::CALL_STATEMENT:
+	case StatementType::SET_STATEMENT:
+	case StatementType::RELATION_STATEMENT:
+	case StatementType::EXTENSION_STATEMENT:
+	case StatementType::LOGICAL_PLAN_STATEMENT:
+	case StatementType::MULTI_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+	case StatementType::DISCONNECT_STATEMENT:
+	case StatementType::PASSTHROUGH_STATEMENT:
+	case StatementType::ENUM_SIZE:
+		break;
+	}
+}
+
+void Binder::CheckTableReads() {
+	for (auto &read : global_binder_state->column_reads) {
+		if (!read->referenced &&
+		    !read->principal.CanAnyColumn(read->table.permissions, AclMode::Select, read->table.GetColumns())) {
+			ThrowPermissionDenied(read->table);
+		}
+	}
 }
 
 TableIndex Binder::GenerateTableIndex() {
@@ -598,8 +778,8 @@ void Binder::BindDeleteIndexColumns(TableCatalogEntry &table, LogicalGet &get, v
 	}
 }
 
-BoundStatement Binder::BindReturning(vector<unique_ptr<ParsedExpression>> returning_list, TableCatalogEntry &table,
-                                     const Identifier &alias, TableIndex update_table_index,
+BoundStatement Binder::BindReturning(QueryNode &node, vector<unique_ptr<ParsedExpression>> returning_list,
+                                     TableCatalogEntry &table, const Identifier &alias, TableIndex update_table_index,
                                      unique_ptr<LogicalOperator> child_operator, virtual_column_map_t virtual_columns,
                                      optional_ptr<vector<column_t>> bound_virtual_columns) {
 	vector<LogicalType> types;
@@ -619,8 +799,13 @@ BoundStatement Binder::BindReturning(vector<unique_ptr<ParsedExpression>> return
 	}
 	const auto table_column_count = bound_columns.size();
 
-	binder->bind_context.AddBaseTable(update_table_index, alias, names, types, bound_columns, table,
-	                                  std::move(virtual_columns));
+	auto &binding = binder->bind_context.AddBaseTable(update_table_index, alias, names, types, bound_columns, table,
+	                                                  std::move(virtual_columns));
+	binder->SetPrincipal(principal);
+	binder->table_ref_use = TableRefUse::DML_TARGET;
+	if (!global_binder_state->trigger_base_nodes.count(node)) {
+		binder->CheckTableRead(binding, table);
+	}
 	ReturningBinder returning_binder(*binder, context);
 
 	vector<unique_ptr<Expression>> projection_expressions;

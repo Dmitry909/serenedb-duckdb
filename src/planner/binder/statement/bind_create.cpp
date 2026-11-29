@@ -301,14 +301,12 @@ QualifiedName Binder::BindTableName(const QualifiedName &name) {
 }
 
 void Binder::RegisterEntryRead(optional_ptr<Binder> binder, ClientContext &context, CatalogEntry &entry) {
+	if (binder) {
+		binder->GetStatementProperties().RegisterDBRead(entry.ParentCatalog(), context);
+	}
 	if (!binder || !binder->InViewBody()) {
-		context.CheckEntryReference(entry);
+		context.CheckEntryReference(binder ? binder->principal : context.principal, entry);
 	}
-	if (!binder) {
-		// no binder available (e.g. when re-binding a deserialized plan) - nothing is cached in that case
-		return;
-	}
-	binder->GetStatementProperties().RegisterDBRead(entry.ParentCatalog(), context);
 }
 
 void Binder::BindCreateSchema(CreateSchemaInfo &info) {
@@ -351,12 +349,11 @@ SchemaCatalogEntry &Binder::BindSchema(CreateInfo &info) {
 	SearchSchema(info);
 	auto &path = info.GetQualifiedName().Path();
 	vector<Identifier> schema_path(path.begin() + 1, path.end() - 1);
+	if (auto catalog = info.temporary ? nullptr : Catalog::GetCatalogEntry(context, path.front())) {
+		GetStatementProperties().RegisterDBModify(*catalog, context, DatabaseModificationType::CREATE_CATALOG_ENTRY);
+	}
 	auto &schema_obj = *Catalog::GetSchema(context, path.front(), schema_path, OnEntryNotFound::THROW_EXCEPTION);
 	D_ASSERT(schema_obj.type == CatalogType::SCHEMA_ENTRY);
-	if (!info.temporary) {
-		auto &properties = GetStatementProperties();
-		properties.RegisterDBModify(schema_obj.catalog, context, DatabaseModificationType::CREATE_CATALOG_ENTRY);
-	}
 	return schema_obj;
 }
 
@@ -365,7 +362,20 @@ SchemaCatalogEntry &Binder::BindCreateSchema(CreateInfo &info) {
 	if (schema.catalog.IsSystemCatalog()) {
 		throw BinderException("Cannot create entry in system catalog");
 	}
+	if (info.type != CatalogType::TRIGGER_ENTRY) {
+		RequireReplaceOwner(schema, info, info.GetQualifiedName().Name());
+	}
 	return schema;
+}
+
+void Binder::RequireReplaceOwner(SchemaCatalogEntry &schema, const CreateInfo &info, const Identifier &name) {
+	if (!principal || (info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT &&
+	                   info.on_conflict != OnCreateConflict::ALTER_ON_CONFLICT)) {
+		return;
+	}
+	if (auto existing = schema.GetEntry(schema.catalog.GetCatalogTransaction(context), info.type, name)) {
+		RequireOwner(*existing);
+	}
 }
 
 void Binder::SetCatalogLookupCallback(catalog_entry_callback_t callback) {
@@ -975,7 +985,7 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 	// Resolve the base table first — triggers inherit catalog/schema from their table (like Postgres).
 	TableDescription table_description(create_trigger_info.base_table->GetQualifiedName());
 	auto table_ref = make_uniq<BaseTableRef>(table_description);
-	auto bound_table = Bind(*table_ref);
+	auto bound_table = BindTarget(*table_ref, TableRefUse::UTILITY_TARGET);
 	if (bound_table.plan->type != LogicalOperatorType::LOGICAL_GET) {
 		throw BinderException("CREATE TRIGGER requires a base table, not a view or subquery");
 	}
@@ -1093,6 +1103,10 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 		}
 		create_trigger_info.dependencies.AddDependency(entry, flags);
 	});
+	if (catalog.Compatibility() == SqlCompatibility::POSTGRES && !catalog.IsTemporaryCatalog()) {
+		create_trigger_info.name_bindings.clear();
+		validation_binder->entry_retriever.RecordBindings(catalog.GetName(), create_trigger_info.name_bindings);
+	}
 	auto body_copy = create_trigger_info.trigger_action->Copy();
 
 	for (const auto &alias : {create_trigger_info.referencing_new_table, create_trigger_info.referencing_old_table}) {
@@ -1235,7 +1249,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		// Plan the table scan - the table lives in the same (possibly nested) schema as the index.
 		TableDescription table_description(create_index_info.GetQualifiedName().WithName(create_index_info.table));
 		auto table_ref = make_uniq<BaseTableRef>(table_description);
-		auto bound_table = Bind(*table_ref);
+		auto bound_table = BindTarget(*table_ref, TableRefUse::UTILITY_TARGET);
 		auto plan = std::move(bound_table.plan);
 		// Tables go through the LOGICAL_GET; otherwise resolve a view and let its catalog decide.
 		optional_ptr<TableCatalogEntry> table_ptr;
@@ -1261,6 +1275,8 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		}
 		if (table_ptr) {
 			auto &table = *table_ptr;
+			RequireOwner(table);
+			RequireReplaceOwner(table.ParentSchema(context), create_index_info, create_index_info.GetIndexName());
 			if (table.temporary) {
 				stmt.info->temporary = true;
 			}
@@ -1271,6 +1287,8 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 			    CatalogType::VIEW_ENTRY,
 			    BindTableName(create_index_info.GetQualifiedName().WithName(create_index_info.table)));
 			auto &view = EntryRetriever().GetEntry(view_lookup)->Cast<ViewCatalogEntry>();
+			RequireOwner(view);
+			RequireReplaceOwner(view.ParentSchema(context), create_index_info, create_index_info.GetIndexName());
 			properties.RegisterDBModify(view.catalog, context, DatabaseModificationType::CREATE_INDEX);
 			result.plan = view.catalog.BindCreateViewIndex(*this, stmt, view, std::move(plan));
 		}
@@ -1356,6 +1374,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		break;
 	}
 	case CatalogType::SECRET_ENTRY: {
+		RequireSuperuser();
 		CatalogTransaction transaction = CatalogTransaction(Catalog::GetSystemCatalog(context), context);
 		return_type = StatementReturnType::QUERY_RESULT;
 

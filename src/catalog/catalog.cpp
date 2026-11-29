@@ -2,6 +2,7 @@
 #include "duckdb/catalog/catalog.hpp"
 
 #include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/catalog/permissions.hpp"
 #include "duckdb/catalog/catalog_entry/list.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
@@ -808,6 +809,9 @@ vector<SimilarCatalogEntry> Catalog::SimilarEntriesInSchemas(ClientContext &cont
 	vector<SimilarCatalogEntry> results;
 	for (auto schema_ref : schemas) {
 		auto &schema = schema_ref.get();
+		if (!context.CanSeeDatabase(schema.catalog.GetAttached())) {
+			continue;
+		}
 		SimilarCatalogEntry entry;
 		try {
 			auto transaction = schema.catalog.GetCatalogTransaction(context);
@@ -1082,7 +1086,8 @@ CatalogException Catalog::CreateMissingEntryException(CatalogEntryRetriever &ret
 			break;
 		}
 		if (database->GetVisibility() == AttachVisibility::HIDDEN ||
-		    (ListingRank(database->GetCatalog()) != 1 && !search_path_catalogs.count(database->GetName()))) {
+		    (ListingRank(database->GetCatalog()) != 1 && !search_path_catalogs.count(database->GetName())) ||
+		    !context.CanSeeDatabase(*database)) {
 			continue;
 		}
 		vector<reference<SchemaCatalogEntry>> current_schemas;
@@ -1240,6 +1245,9 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, con
 			auto result = TryLookupEntryInternal(
 			    transaction, EntryLookupInfo(lookup_info, QualifiedName(GetName(), candidate_schema,
 			                                                            lookup_info.GetEntryIdentifier())));
+			if (result.schema && !CanUseSchema(retriever.GetPrincipal(), *result.schema)) {
+				continue;
+			}
 			if (result.Found()) {
 				return result;
 			}
@@ -1250,6 +1258,9 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, con
 	} else {
 		auto transaction = GetCatalogTransaction(context);
 		auto result = TryLookupEntryInternal(transaction, lookup_info);
+		if (result.schema && !CanUseSchema(retriever.GetPrincipal(), *result.schema)) {
+			ThrowPermissionDenied(*result.schema);
+		}
 		if (result.Found()) {
 			return result;
 		}
@@ -1292,6 +1303,7 @@ CatalogEntryLookup Catalog::TryLookupEntryAcrossCatalogs(CatalogEntryRetriever &
 		if (!catalog_entry) {
 			return {nullptr, nullptr, ErrorData()};
 		}
+		retriever.GetContext().CheckDatabaseReference(retriever.GetPrincipal(), *catalog_entry);
 		lookups.emplace_back(*catalog_entry, lookup_info);
 		return TryLookupEntry(retriever, lookups, lookup_info, if_not_found, false);
 	}
@@ -1313,6 +1325,9 @@ CatalogEntryLookup Catalog::TryLookupEntryAcrossCatalogs(CatalogEntryRetriever &
 			return {nullptr, nullptr, ErrorData()};
 		}
 		D_ASSERT(catalog_entry);
+		if (!IsInvalidCatalog(catalog)) {
+			retriever.GetContext().CheckDatabaseReference(retriever.GetPrincipal(), *catalog_entry);
+		}
 		auto lookup_behavior = catalog_entry->CatalogTypeLookupRule(lookup_info.GetCatalogType());
 		if (lookup_behavior == CatalogLookupBehavior::STANDARD) {
 			lookups.emplace_back(*catalog_entry, entry.GetSchema(), lookup_info);
@@ -1378,6 +1393,42 @@ static void ThrowDefaultTableAmbiguityException(CatalogEntryLookup &base_lookup,
 	    name, entry_type, name, name, entry_type, fully_qualified_name_hint, fully_qualified_catalog_name_hint);
 }
 
+static bool TakesPositionalArguments(const FunctionSignature &signature, idx_t count) {
+	return signature.GetRequiredParameterCount() <= count &&
+	       (signature.GetArgs() || count <= signature.GetPositionalParameterCount());
+}
+
+template <class T>
+static bool AnyTakesPositionalArguments(const vector<shared_ptr<const T>> &functions, idx_t count) {
+	return std::any_of(functions.begin(), functions.end(), [&](const shared_ptr<const T> &function) {
+		return TakesPositionalArguments(function->GetSignature(), count);
+	});
+}
+
+static bool TakesPositionalArguments(CatalogEntry &entry, idx_t count) {
+	if (count == DConstants::INVALID_INDEX) {
+		return true;
+	}
+	switch (entry.type) {
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+		return AnyTakesPositionalArguments(entry.Cast<ScalarFunctionCatalogEntry>().functions.functions, count);
+	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
+		return AnyTakesPositionalArguments(entry.Cast<AggregateFunctionCatalogEntry>().functions.functions, count);
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+		return AnyTakesPositionalArguments(entry.Cast<TableFunctionCatalogEntry>().functions.functions, count);
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY: {
+		auto &macros = entry.Cast<MacroCatalogEntry>().macros;
+		return std::any_of(macros.begin(), macros.end(), [&](const unique_ptr<MacroFunction> &macro) {
+			return count <= macro->parameters.size() &&
+			       count + macro->default_parameters.size() >= macro->parameters.size();
+		});
+	}
+	default:
+		return true;
+	}
+}
+
 CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, const vector<CatalogLookup> &lookups,
                                            const EntryLookupInfo &lookup_info, OnEntryNotFound if_not_found,
                                            bool allow_default_lookup) {
@@ -1386,9 +1437,26 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, con
 	bool all_errors = true;
 	ErrorData error_data;
 	CatalogEntryLookup result;
+	CatalogEntryLookup other_arguments;
 	for (auto &lookup : lookups) {
 		auto transaction = lookup.catalog.GetCatalogTransaction(context);
 		result = lookup.catalog.TryLookupEntryInternal(transaction, lookup.lookup_info);
+		if (result.schema && !CanUseSchema(retriever.GetPrincipal(), *result.schema)) {
+			if (!IsInvalidSchema(lookup_info.GetSchema())) {
+				ThrowPermissionDenied(*result.schema);
+			}
+			result = {nullptr, nullptr, ErrorData()};
+			all_errors = false;
+			continue;
+		}
+		if (result.Found() && !TakesPositionalArguments(*result.entry, lookup_info.GetArgumentCount())) {
+			if (!other_arguments.Found()) {
+				other_arguments = std::move(result);
+			}
+			result = {nullptr, nullptr, ErrorData()};
+			all_errors = false;
+			continue;
+		}
 		if (result.Found()) {
 			break;
 		}
@@ -1436,6 +1504,9 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, con
 		}
 	}
 
+	if (!result.Found() && other_arguments.Found()) {
+		result = std::move(other_arguments);
+	}
 	if (result.Found()) {
 		return result;
 	}
@@ -1507,7 +1578,11 @@ CatalogEntryLookup Catalog::TryLookupDefaultTable(CatalogEntryRetriever &retriev
 
 		EntryLookupInfo info(CatalogType::TABLE_ENTRY,
 		                     QualifiedName(catalog_by_name->GetName(), table_schema, table_name), at_clause, context);
-		return catalog_by_name->TryLookupEntryInternal(transaction, info);
+		auto result = catalog_by_name->TryLookupEntryInternal(transaction, info);
+		if (result.schema && !CanUseSchema(retriever.GetPrincipal(), *result.schema)) {
+			return {nullptr, nullptr, ErrorData()};
+		}
+		return result;
 	}
 
 	return {nullptr, nullptr, ErrorData()};
@@ -1530,6 +1605,9 @@ CatalogEntryLookup Catalog::TryLookupDefaultSchema(CatalogEntryRetriever &retrie
 		EntryLookupInfo default_schema_lookup(
 		    lookup_info, QualifiedName(catalog_entry->GetName(), *default_schema, lookup_info.GetEntryIdentifier()));
 		auto result = catalog_entry->TryLookupEntryInternal(transaction, default_schema_lookup);
+		if (result.schema && !CanUseSchema(retriever.GetPrincipal(), *result.schema)) {
+			continue;
+		}
 		if (result.Found() || result.error.HasError()) {
 			return result;
 		}
@@ -1687,6 +1765,9 @@ optional_ptr<SchemaCatalogEntry> Catalog::GetSchema(CatalogEntryRetriever &retri
 			// skip if it is not an attached database
 			continue;
 		}
+		if (!IsInvalidCatalog(catalog_name)) {
+			retriever.GetContext().CheckDatabaseReference(retriever.GetPrincipal(), *catalog);
+		}
 		const auto on_not_found = i + 1 == entries.size() ? if_not_found : OnEntryNotFound::RETURN_NULL;
 		auto result = catalog->GetSchema(retriever.GetContext(), schema_lookup, on_not_found);
 		if (result) {
@@ -1778,6 +1859,9 @@ Catalog::GetAllSchemas(ClientContext &context, bool include_hidden,
 		if (needs_database && !needs_database(*database)) {
 			continue;
 		}
+		if (!context.CanSeeDatabase(*database)) {
+			continue;
+		}
 		// Pin the database for the meta transaction: the returned schema (and downstream entry) references
 		// outlive this scope, and a catalog whose scan path starts no transaction (e.g. snapshot-backed
 		// catalogs) would otherwise be destroyed by a concurrent DETACH/DROP DATABASE mid-statement.
@@ -1791,7 +1875,11 @@ Catalog::GetAllSchemas(ClientContext &context, bool include_hidden,
 			LogSkippedListing(context, StringUtil::Format("database \"%s\"", database->GetName()), ex);
 			continue;
 		}
-		result.insert(result.end(), new_schemas.begin(), new_schemas.end());
+		for (auto &schema : new_schemas) {
+			if (context.CanSee(schema.get())) {
+				result.push_back(schema);
+			}
+		}
 	}
 	SDB_PARK_ONCE_ON_FAILURE("catalog_all_schemas_listed");
 	sort(result.begin(), result.end(),
@@ -1828,6 +1916,9 @@ void Catalog::ScanListedEntries(ClientContext &context, SchemaCatalogEntry &sche
 		return;
 	}
 	for (auto &entry : entries) {
+		if (!context.CanSee(entry.get())) {
+			continue;
+		}
 		try {
 			callback(entry.get());
 		} catch (const InterruptException &) {

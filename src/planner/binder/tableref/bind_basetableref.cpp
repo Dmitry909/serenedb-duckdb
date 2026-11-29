@@ -256,6 +256,9 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		GetStatementProperties().RegisterDataRead(table, context, table_index);
 
 		unique_ptr<FunctionData> bind_data;
+		ClientContext::FileAccessScope file_access_scope;
+		file_access_scope.catalog = true;
+		ClientContext::FileAccessScopeGuard file_access_guard(context, file_access_scope);
 		auto scan_function = table.GetScanFunction(context, bind_data, table_lookup);
 		if (bind_data && !bind_data->SupportStatementCache()) {
 			SetAlwaysRequireRebind();
@@ -294,7 +297,8 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		// column validation). A facade catalog delegates the scan to a storage
 		// table in another catalog, so bind the alias to the catalog-resolved
 		// entry the user named -- not the storage table inside the LogicalGet.
-		bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, table);
+		CheckTableRead(bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, table),
+		               table);
 		BoundStatement result;
 		result.types = table_types;
 		result.names = table_names;
@@ -304,6 +308,11 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 	case CatalogType::VIEW_ENTRY: {
 		// the node is a view: get the query that the view represents
 		auto &view_catalog_entry = table_or_view->Cast<ViewCatalogEntry>();
+		if (principal && table_ref_use != TableRefUse::UTILITY_TARGET &&
+		    (!IsUnowned(view_catalog_entry) || view_catalog_entry.ParentCatalog().IsSystemCatalog()) &&
+		    !principal->Can(CatalogType::TABLE_ENTRY, view_catalog_entry.permissions, AclMode::Select)) {
+			ThrowPermissionDenied(view_catalog_entry);
+		}
 		const auto scope_begin = global_binder_state->bound_tables;
 		const auto resolved_begin = GetStatementProperties().resolved_entries.size();
 		// We need to use a new binder for the view that doesn't reference any CTEs
@@ -311,6 +320,11 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		// for the view and for the current query
 		auto view_binder = Binder::CreateBinder(context, this, BinderType::VIEW_BINDER);
 		view_binder->SetCanContainNulls(true);
+		if (principal && view_catalog_entry.security_invoker) {
+			view_binder->principal = Caller();
+		} else if (principal && !IsUnowned(view_catalog_entry)) {
+			view_binder->principal = &AccessOf(view_catalog_entry.permissions.owner);
+		}
 
 		// The view may contain CTEs, but maybe only in the cte_map, so we need create CTE nodes for them
 		auto query = view_catalog_entry.GetQuery().Copy();

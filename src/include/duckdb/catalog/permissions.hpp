@@ -17,9 +17,13 @@
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/vector.hpp"
 
+#include <functional>
 #include <span>
 
 namespace duckdb {
+class CatalogEntry;
+class ColumnList;
+class TableCatalogEntry;
 
 constexpr idx_t ACL_ID_PUBLIC = 0;
 
@@ -170,10 +174,16 @@ struct RoleAccess {
 	bool Can(CatalogType type, const Permissions &permissions, AclMode need) const;
 	bool CanAny(CatalogType type, const Permissions &permissions, AclMode need) const;
 	bool CanColumns(const Permissions &permissions, AclMode need, std::span<const std::span<const AclItem>> acls) const;
-	bool CanAnyColumn(const Permissions &permissions, AclMode need,
-	                  std::span<const std::span<const AclItem>> acls) const;
+	bool CanAnyColumn(const Permissions &permissions, AclMode need, const ColumnList &columns) const;
 	AclMode HeldModes(std::span<const AclItem> acl) const;
 	AclMode GrantableModes(std::span<const AclItem> acl) const;
+};
+
+struct ConstraintKeyReader {
+	const RoleAccess &role;
+	const TableCatalogEntry &table;
+
+	DUCKDB_API bool CanRead(std::span<const LogicalIndex> columns) const;
 };
 
 class SecuritySnapshot {
@@ -196,5 +206,14 @@ private:
 	vector<idx_t> arena;
 	vector<RoleAccess> roles;
 };
+
+DUCKDB_API bool IsUnowned(const CatalogEntry &entry);
+DUCKDB_API bool CanUseSchema(optional_ptr<const RoleAccess> principal, const CatalogEntry &schema);
+DUCKDB_API bool ReferencesRole(const CatalogEntry &entry, idx_t role);
+DUCKDB_API void ForEachRoleReference(const CatalogEntry &entry, const std::function<void(idx_t role)> &callback);
+DUCKDB_API vector<idx_t> RoleReferences(const CatalogEntry &entry);
+DUCKDB_API string PermissionKindName(CatalogType type);
+DUCKDB_API string PermissionKindName(const CatalogEntry &entry);
+[[noreturn]] DUCKDB_API void ThrowPermissionDenied(const CatalogEntry &entry);
 
 } // namespace duckdb

@@ -512,6 +512,17 @@ ResultSetManager &DatabaseInstance::GetResultSetManager() {
 	return *result_set_manager;
 }
 
+void DatabaseInstance::PublishSecurity(shared_ptr<const SecuritySnapshot> snapshot) {
+	lock_guard<mutex> guard(security_lock);
+	current_security.store(snapshot.get(), std::memory_order_release);
+	security = std::move(snapshot);
+}
+
+shared_ptr<const SecuritySnapshot> DatabaseInstance::GetSecurity() const {
+	lock_guard<mutex> guard(security_lock);
+	return security;
+}
+
 ConnectionManager &DatabaseInstance::GetConnectionManager() {
 	return *connection_manager;
 }
@@ -598,6 +609,8 @@ void DatabaseInstance::Configure(DBConfig &new_config, const char *database_path
 		    config.options.block_allocator_size);
 	}
 	config.replacement_scans = std::move(new_config.replacement_scans);
+	config.superuser_functions = std::move(new_config.superuser_functions);
+	config.file_free_functions = std::move(new_config.file_free_functions);
 	if (new_config.callback_manager) {
 		config.callback_manager = std::move(new_config.callback_manager);
 		new_config.callback_manager = make_uniq<ExtensionCallbackManager>();

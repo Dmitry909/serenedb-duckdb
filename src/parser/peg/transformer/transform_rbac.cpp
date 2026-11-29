@@ -4,7 +4,9 @@
 #include <charconv>
 #include <string_view>
 
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/catalog/permissions.hpp"
+#include "duckdb/common/exception/parser_exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_role_info.hpp"
@@ -13,7 +15,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
-#include "duckdb/parser/statement/pragma_statement.hpp"
+#include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -43,16 +45,6 @@ string QualifiedTableName(PEGTransformer &transformer, ParseResult &qname_pr) {
 	}
 	result += name.Name();
 	return result;
-}
-
-unique_ptr<ParsedExpression> StrConst(std::string_view s) {
-	return ConstantExpression::String(string(s));
-}
-unique_ptr<ParsedExpression> BoolConst(bool b) {
-	return ConstantExpression::Boolean(b);
-}
-unique_ptr<ParsedExpression> BigIntConst(int64_t i) {
-	return ConstantExpression::FromValue(Value::BIGINT(i));
 }
 
 // 'VALID' 'UNTIL' StringLiteral -> microseconds since the Unix epoch (UTC). The
@@ -103,6 +95,16 @@ KeywordParseResult &FirstKeyword(ParseResult &node) {
 			return cur->Cast<KeywordParseResult>();
 		}
 	}
+}
+
+std::string_view TransformPassword(ParseResult &opt) {
+	auto &list = opt.Cast<ListParseResult>();
+	auto &encryption = list.Child<OptionalParseResult>(0);
+	if (encryption.HasResult() && StringUtil::Upper(FirstKeyword(encryption.GetResult()).keyword) == "UNENCRYPTED") {
+		throw NotImplementedException({{"hint", "Remove UNENCRYPTED to store the password in encrypted form instead."}},
+		                              "UNENCRYPTED PASSWORD is no longer supported");
+	}
+	return list.GetChild(2).Cast<StringLiteralParseResult>().result;
 }
 
 // An optional OptionBool ('TRUE'/'FALSE') child of a member option. Returns a
@@ -192,6 +194,54 @@ CatalogType GrantObjectType(const string &keyword) {
 
 } // namespace
 
+void PEGTransformerFactory::CollectConfigClause(PEGTransformer &transformer, ParseResult &config,
+                                                vector<string> &set_config, vector<string> &reset_config,
+                                                bool &reset_all_config) {
+	auto &clause = config.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult().Cast<ListParseResult>();
+	if (clause.Name() == "AlterRoleReset") {
+		auto &target = clause.Child<ListParseResult>(1).Child<ChoiceParseResult>(0).GetResult();
+		if (target.Name() == "AlterRoleResetAll") {
+			reset_all_config = true;
+		} else {
+			reset_config.push_back(target.Cast<IdentifierParseResult>().identifier.GetIdentifierName());
+		}
+		return;
+	}
+	SettingInfo setting;
+	setting.name = clause.Child<IdentifierParseResult>(1).identifier;
+	const auto name = setting.name.GetIdentifierName();
+	auto &value = clause.Child<ListParseResult>(2).Child<ChoiceParseResult>(0).GetResult();
+	if (value.Name() == "AlterRoleSetFromCurrent") {
+		set_config.push_back(name);
+		return;
+	}
+	vector<unique_ptr<ParsedExpression>> values;
+	for (auto &element : ExtractParseResultsFromList(value.Cast<ListParseResult>().GetChild(1))) {
+		values.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(element.get()));
+	}
+	if (values.size() == 1 && values[0]->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
+		reset_config.push_back(name);
+		return;
+	}
+	string text;
+	if (setting.name == "search_path") {
+		auto statement = TransformStandardAssignment(transformer, setting, std::move(values));
+		auto &assigned = *statement->Cast<SetVariableStatement>().value;
+		if (assigned.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+			throw ParserException("SET search_path: expected identifier or string literal");
+		}
+		text = CatalogSearchEntry::ListToString(CatalogSearchEntry::ParseList(ConfigValueText(assigned)));
+	} else {
+		for (auto &expr : values) {
+			if (!text.empty()) {
+				text += ", ";
+			}
+			text += ConfigValueText(*expr);
+		}
+	}
+	set_config.push_back(name + "=" + text);
+}
+
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformCreateRoleStatement(PEGTransformer &transformer,
                                                                              ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
@@ -262,9 +312,8 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformCreateRoleStatement(PEG
 			once("validuntil");
 			info->valid_until = TransformValidUntil(opt);
 		} else if (opt.Name() == "PasswordOption") {
-			// PasswordOption <- 'ENCRYPTED'? 'PASSWORD' StringLiteral
+			info->password = TransformPassword(opt);
 			once("password");
-			info->password = opt.Cast<ListParseResult>().GetChild(2).Cast<StringLiteralParseResult>().result;
 		} else if (opt.Name() == "PasswordNullOption") {
 			once("password");
 		} else if (opt.Name() == "SysIdOption") {
@@ -309,183 +358,24 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformDropRoleStatement(PEGTr
 	return std::move(result);
 }
 
-namespace {
-
-// An optional clause `KW ( A / B / ... )` at `child`: the keyword precedes an
-// inline ordered-choice group. The group is wrapped in its own single-child
-// LIST at `group_idx` of the clause (mirrors AlterOwner's OwnerObjectType read).
-string OptionalKeyword(ParseResult &list, idx_t child, idx_t group_idx, std::string_view dflt) {
-	auto &opt = list.Cast<ListParseResult>().Child<OptionalParseResult>(child);
-	if (!opt.HasResult()) {
-		return string(dflt);
-	}
-	auto &kw = opt.GetResult()
-	               .Cast<ListParseResult>()
-	               .Child<ListParseResult>(group_idx)
-	               .Child<ChoiceParseResult>(0)
-	               .GetResult()
-	               .Cast<KeywordParseResult>();
-	return StringUtil::Upper(kw.keyword);
-}
-
-// Optional Parens(Expression) clause at `child` (e.g. PolicyUsing/PolicyCheck).
-// Returns {has, text}: the predicate rendered to SQL text for re-parse at
-// enforcement time (a pragma arg cannot carry a live column-referencing AST).
-// The Parens node sits at `parens_idx` of the clause LIST; descend into it for
-// the wrapped expression. USING ( e ) -> LIST: 0:'USING' 1:Parens.
-std::pair<bool, string> OptionalPolicyExpr(PEGTransformer &transformer, ParseResult &list, idx_t child,
-                                           idx_t parens_idx) {
-	auto &opt = list.Cast<ListParseResult>().Child<OptionalParseResult>(child);
-	if (!opt.HasResult()) {
-		return {false, string()};
-	}
-	auto &parens = opt.GetResult().Cast<ListParseResult>().GetChild(parens_idx);
-	auto &inner = PEGTransformerFactory::ExtractResultFromParens(parens);
-	auto expr = transformer.Transform<unique_ptr<ParsedExpression>>(inner);
-	return {true, expr->ToString()};
-}
-
-// PolicyToRoles? at `child`: 'TO' List(Grantee). Empty (absent) -> PUBLIC, which
-// the command layer encodes as the empty role set. Each grantee is a role name
-// or "public".
-unique_ptr<ParsedExpression> OptionalPolicyRoles(PEGTransformer &transformer, ParseResult &list, idx_t child) {
-	vector<Value> roles;
-	auto &opt = list.Cast<ListParseResult>().Child<OptionalParseResult>(child);
-	if (opt.HasResult()) {
-		// LIST(PolicyToRoles): 0:'TO' 1:List(Grantee)
-		for (auto &g :
-		     PEGTransformerFactory::ExtractParseResultsFromList(opt.GetResult().Cast<ListParseResult>().GetChild(1))) {
-			roles.push_back(Value(TransformGrantee(transformer, g.get())));
-		}
-	}
-	return ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, std::move(roles)));
-}
-
-} // namespace
-
-// CREATE POLICY name ON table [AS PERMISSIVE|RESTRICTIVE] [FOR cmd] [TO roles]
-//   [USING (expr)] [WITH CHECK (expr)]
-//   -> PRAGMA sdb_create_policy('name', 'table', permissive, 'cmd',
-//          [roles], has_using, 'using_text', has_check, 'check_text')
-// AS defaults PERMISSIVE; FOR defaults ALL; TO defaults PUBLIC (empty list).
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformCreatePolicyStatement(PEGTransformer &transformer,
                                                                                ParseResult &parse_result) {
-	auto &list_pr = parse_result.Cast<ListParseResult>();
-	// 0:'CREATE' 1:'POLICY' 2:ColId 3:'ON' 4:QualifiedName 5:Permissive? 6:For? 7:To? 8:Using? 9:Check?
-	auto name = TransformColIdName(transformer, list_pr.GetChild(2));
-	auto table = QualifiedTableName(transformer, list_pr.GetChild(4));
-	bool permissive = OptionalKeyword(list_pr, 5, 1, "PERMISSIVE") != "RESTRICTIVE";
-	string cmd = OptionalKeyword(list_pr, 6, 1, "ALL");
-	auto roles = OptionalPolicyRoles(transformer, list_pr, 7);
-	auto [has_using, using_text] = OptionalPolicyExpr(transformer, list_pr, 8, 1);
-	auto [has_check, check_text] = OptionalPolicyExpr(transformer, list_pr, 9, 2);
-
-	auto result = make_uniq<PragmaStatement>();
-	result->info->name = "sdb_create_policy";
-	result->info->parameters.push_back(StrConst(name));
-	result->info->parameters.push_back(StrConst(table));
-	result->info->parameters.push_back(BoolConst(permissive));
-	result->info->parameters.push_back(StrConst(cmd));
-	result->info->parameters.push_back(std::move(roles));
-	result->info->parameters.push_back(BoolConst(has_using));
-	result->info->parameters.push_back(StrConst(using_text));
-	result->info->parameters.push_back(BoolConst(has_check));
-	result->info->parameters.push_back(StrConst(check_text));
-	return std::move(result);
+	throw NotImplementedException("row-level security is not supported");
 }
 
-// ALTER POLICY name ON table ( RENAME TO new | [TO roles] [USING (e)] [WITH CHECK (e)] )
-//   rename  -> PRAGMA sdb_alter_policy('name', 'table', true, 'new', false, "", false, "", false, "")
-//   alter   -> PRAGMA sdb_alter_policy('name', 'table', false, "", has_roles,
-//                  [roles], has_using, 'using', has_check, 'check')
-// FOR and PERMISSIVE/RESTRICTIVE are NOT alterable (PG: drop & recreate). Each
-// clause is tri-stated via a has_* flag so "unspecified" != "set".
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterPolicyStatement(PEGTransformer &transformer,
                                                                               ParseResult &parse_result) {
-	auto &list_pr = parse_result.Cast<ListParseResult>();
-	// 0:'ALTER' 1:'POLICY' 2:ColId 3:'ON' 4:QualifiedName 5:(PolicyRename / PolicyAlterClauses)
-	auto name = TransformColIdName(transformer, list_pr.GetChild(2));
-	auto table = QualifiedTableName(transformer, list_pr.GetChild(4));
-	auto &chosen = list_pr.GetChild(5).Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
-
-	auto result = make_uniq<PragmaStatement>();
-	result->info->name = "sdb_alter_policy";
-	result->info->parameters.push_back(StrConst(name));
-	result->info->parameters.push_back(StrConst(table));
-
-	if (chosen.Name() == "PolicyRename") {
-		// LIST(PolicyRename): 0:'RENAME' 1:'TO' 2:ColId
-		auto new_name = TransformColIdName(transformer, chosen.Cast<ListParseResult>().GetChild(2));
-		result->info->parameters.push_back(BoolConst(true)); // is_rename
-		result->info->parameters.push_back(StrConst(new_name));
-		result->info->parameters.push_back(BoolConst(false)); // has_roles
-		result->info->parameters.push_back(ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, {})));
-		result->info->parameters.push_back(BoolConst(false)); // has_using
-		result->info->parameters.push_back(StrConst(string()));
-		result->info->parameters.push_back(BoolConst(false)); // has_check
-		result->info->parameters.push_back(StrConst(string()));
-		return std::move(result);
-	}
-
-	// LIST(PolicyAlterClauses): 0:PolicyToRoles? 1:PolicyUsing? 2:PolicyCheck?
-	auto &clauses = chosen.Cast<ListParseResult>();
-	bool has_roles = clauses.Child<OptionalParseResult>(0).HasResult();
-	auto roles = OptionalPolicyRoles(transformer, clauses, 0);
-	auto [has_using, using_text] = OptionalPolicyExpr(transformer, clauses, 1, 1);
-	auto [has_check, check_text] = OptionalPolicyExpr(transformer, clauses, 2, 2);
-
-	result->info->parameters.push_back(BoolConst(false)); // is_rename
-	result->info->parameters.push_back(StrConst(string()));
-	result->info->parameters.push_back(BoolConst(has_roles));
-	result->info->parameters.push_back(std::move(roles));
-	result->info->parameters.push_back(BoolConst(has_using));
-	result->info->parameters.push_back(StrConst(using_text));
-	result->info->parameters.push_back(BoolConst(has_check));
-	result->info->parameters.push_back(StrConst(check_text));
-	return std::move(result);
+	throw NotImplementedException("row-level security is not supported");
 }
 
-// DROP POLICY [IF EXISTS] name ON table [CASCADE|RESTRICT]
-//   -> PRAGMA sdb_drop_policy('name', 'table', if_exists)
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformDropPolicyStatement(PEGTransformer &transformer,
                                                                              ParseResult &parse_result) {
-	auto &list_pr = parse_result.Cast<ListParseResult>();
-	// 0:'DROP' 1:'POLICY' 2:IfExists? 3:ColId 4:'ON' 5:QualifiedName 6:DropBehavior?
-	bool if_exists = list_pr.Child<OptionalParseResult>(2).HasResult();
-	auto name = TransformColIdName(transformer, list_pr.GetChild(3));
-	auto table = QualifiedTableName(transformer, list_pr.GetChild(5));
-
-	auto result = make_uniq<PragmaStatement>();
-	result->info->name = "sdb_drop_policy";
-	result->info->parameters.push_back(StrConst(name));
-	result->info->parameters.push_back(StrConst(table));
-	result->info->parameters.push_back(BoolConst(if_exists));
-	return std::move(result);
+	throw NotImplementedException("row-level security is not supported");
 }
 
-// ALTER TABLE [IF EXISTS] table {ENABLE|DISABLE|FORCE|NO FORCE} ROW LEVEL SECURITY
-//   -> PRAGMA sdb_alter_table_row_security('table', 'ENABLE'|'DISABLE'|'FORCE'|'NOFORCE')
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterTableRowSecurityStatement(PEGTransformer &transformer,
                                                                                         ParseResult &parse_result) {
-	auto &list_pr = parse_result.Cast<ListParseResult>();
-	// 0:'ALTER' 1:'TABLE' 2:IfExists? 3:QualifiedName 4:RowSecurityAction
-	auto table = QualifiedTableName(transformer, list_pr.GetChild(3));
-	// LIST(RowSecurityAction): 0:RowSecurityVerb 1:'ROW' 2:'LEVEL' 3:'SECURITY'
-	auto &verb = list_pr.GetChild(4).Cast<ListParseResult>().Child<ListParseResult>(0).Child<ChoiceParseResult>(0);
-	auto &chosen = verb.GetResult();
-	// 'NO' 'FORCE' is a LIST of two keywords; the others are a single keyword.
-	string action;
-	if (chosen.type == ParseResultType::LIST) {
-		action = "NOFORCE";
-	} else {
-		action = StringUtil::Upper(chosen.Cast<KeywordParseResult>().keyword);
-	}
-
-	auto result = make_uniq<PragmaStatement>();
-	result->info->name = "sdb_alter_table_row_security";
-	result->info->parameters.push_back(StrConst(table));
-	result->info->parameters.push_back(StrConst(action));
-	return std::move(result);
+	throw NotImplementedException("row-level security is not supported");
 }
 
 // ALTER ROLE/USER name ( RENAME TO new | <option>+ )
@@ -514,45 +404,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterRoleStatement(PEGT
 	}
 
 	if (chosen.Name() == "AlterRoleConfig") {
-		// LIST(AlterRoleConfig) -> CHOICE(AlterRoleSet / AlterRoleReset).
-		auto &cfg = chosen.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
-		if (cfg.Name() == "AlterRoleSet") {
-			// LIST(AlterRoleSet): 0:'SET' 1:SettingName 2:GROUP-LIST -> CHOICE(
-			// AlterRoleSetTo / AlterRoleSetFromCurrent). SettingName is a
-			// matcher-handled IdentifierParseResult; an inline (A / B) group is
-			// wrapped in its own single-child LIST.
-			auto setting = cfg.Cast<ListParseResult>().Child<IdentifierParseResult>(1).identifier;
-			auto &val_choice =
-			    cfg.Cast<ListParseResult>().Child<ListParseResult>(2).Child<ChoiceParseResult>(0).GetResult();
-			string value;
-			if (val_choice.Name() == "AlterRoleSetTo") {
-				// LIST(AlterRoleSetTo): 0:GROUP-LIST('='|'TO') 1:List(Expression). Join
-				// the rendered expression values with ", " (PG's setconfig rendering).
-				for (auto &e : PEGTransformerFactory::ExtractParseResultsFromList(
-				         val_choice.Cast<ListParseResult>().GetChild(1))) {
-					auto expr = transformer.Transform<unique_ptr<ParsedExpression>>(e.get());
-					if (!value.empty()) {
-						value += ", ";
-					}
-					value += ConfigValueText(*expr);
-				}
-			}
-			// AlterRoleSetFromCurrent records the GUC's current value; SereneDB has
-			// no session GUC store, so it persists an empty value (the GUC name
-			// alone), matching PG's "setting=" shape closely enough for surfacing.
-			info->set_config.push_back(setting + "=" + value);
-		} else {
-			// LIST(AlterRoleReset): 0:'RESET' 1:GROUP-LIST -> CHOICE(AlterRoleResetAll
-			// / SettingName).
-			auto &reset_choice =
-			    cfg.Cast<ListParseResult>().Child<ListParseResult>(1).Child<ChoiceParseResult>(0).GetResult();
-			if (reset_choice.Name() == "AlterRoleResetAll") {
-				info->reset_all_config = true;
-			} else {
-				// SettingName is a matcher-handled IdentifierParseResult.
-				info->reset_config.push_back(reset_choice.Cast<IdentifierParseResult>().identifier.GetIdentifierName());
-			}
-		}
+		CollectConfigClause(transformer, chosen, info->set_config, info->reset_config, info->reset_all_config);
 		result->info = std::move(info);
 		return std::move(result);
 	}
@@ -568,10 +420,9 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterRoleStatement(PEGT
 	for (auto &opt_ref : repeat.GetChildren()) {
 		auto &opt = opt_ref.get().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
 		if (opt.Name() == "PasswordOption") {
-			// PasswordOption <- 'ENCRYPTED'? 'PASSWORD' StringLiteral
+			info->password = TransformPassword(opt);
 			once("password");
 			info->set_password = true;
-			info->password = opt.Cast<ListParseResult>().GetChild(2).Cast<StringLiteralParseResult>().result;
 			continue;
 		}
 		if (opt.Name() == "PasswordNullOption") {
@@ -626,6 +477,14 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterRoleStatement(PEGT
 	return std::move(result);
 }
 
+Identifier PEGTransformerFactory::TransformOwnerRoleSpec(PEGTransformer &transformer, ParseResult &owner_role_spec) {
+	auto &role = owner_role_spec.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+	if (role.type == ParseResultType::KEYWORD) {
+		return Identifier(StringUtil::Upper(role.Cast<KeywordParseResult>().keyword));
+	}
+	return transformer.Transform<Identifier>(role);
+}
+
 // ALTER <objtype> name OWNER TO role
 //   -> PRAGMA serenedb_alter_owner('objtype', 'name', 'new_owner')
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterOwnerStatement(PEGTransformer &transformer,
@@ -638,15 +497,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterOwnerStatement(PEG
 	    list_pr.GetChild(1).Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult().Cast<KeywordParseResult>();
 	auto info = make_uniq<AlterPermissionsInfo>(GrantObjectType(StringUtil::Upper(obj_kw.keyword)),
 	                                            transformer.Transform<QualifiedName>(list_pr.GetChild(2)));
-
-	// OwnerRoleSpec: a rule wrapping CHOICE(CURRENT_USER / SESSION_USER /
-	// CURRENT_ROLE keyword / ColId).
-	auto &role_choice = list_pr.GetChild(5).Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
-	if (role_choice.type == ParseResultType::KEYWORD) {
-		info->new_owner = StringUtil::Upper(role_choice.Cast<KeywordParseResult>().keyword);
-	} else {
-		info->new_owner = transformer.Transform<string>(role_choice);
-	}
+	info->new_owner = TransformOwnerRoleSpec(transformer, list_pr.GetChild(5)).GetIdentifierName();
 
 	auto result = make_uniq<AlterStatement>();
 	result->info = std::move(info);

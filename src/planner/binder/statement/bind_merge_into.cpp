@@ -234,7 +234,7 @@ BoundStatement Binder::BindNode(MergeQueryNode &node) {
 	// bind the target table
 	auto target_binder = Binder::CreateBinder(context, this);
 	auto table_alias = node.target->alias;
-	auto bound_table = target_binder->Bind(*node.target);
+	auto bound_table = target_binder->BindTarget(*node.target, TableRefUse::DML_TARGET);
 	if (bound_table.plan->type != LogicalOperatorType::LOGICAL_GET) {
 		throw BinderException("Can only merge into base tables!");
 	}
@@ -251,6 +251,63 @@ BoundStatement Binder::BindNode(MergeQueryNode &node) {
 		table_ptr = &resolved->Cast<TableCatalogEntry>();
 	}
 	auto &table = *table_ptr;
+	if (principal) {
+		const auto named_acls = [&](const vector<Identifier> &names) {
+			vector<std::span<const AclItem>> acls;
+			for (auto &name : names) {
+				if (table.ColumnExists(name)) {
+					acls.emplace_back(table.GetColumn(name).Acl());
+				}
+			}
+			return acls;
+		};
+		const auto leading_acls = [&](idx_t count) {
+			vector<std::span<const AclItem>> acls;
+			for (auto &column : table.GetColumns().Logical()) {
+				if (acls.size() == count) {
+					break;
+				}
+				acls.emplace_back(column.Acl());
+			}
+			return acls;
+		};
+		for (auto &entry : node.actions) {
+			for (auto &action : entry.second) {
+				bool allowed;
+				switch (action->action_type) {
+				case MergeActionType::MERGE_UPDATE:
+					allowed = principal->CanColumns(table.permissions, AclMode::Update,
+					                                action->update_info && !action->update_info->columns.empty()
+					                                    ? named_acls(action->update_info->columns)
+					                                    : leading_acls(table.GetColumns().LogicalColumnCount()));
+					break;
+				case MergeActionType::MERGE_DELETE:
+					allowed = principal->Can(CatalogType::TABLE_ENTRY, table.permissions, AclMode::Delete);
+					break;
+				case MergeActionType::MERGE_INSERT:
+					if (on_conflict_merge.get() == &node) {
+						allowed = true;
+					} else if (action->default_values) {
+						allowed = principal->CanAnyColumn(table.permissions, AclMode::Insert, table.GetColumns());
+					} else if (!action->insert_columns.empty()) {
+						allowed = principal->CanColumns(table.permissions, AclMode::Insert,
+						                                named_acls(action->insert_columns));
+					} else {
+						const auto count = action->column_order == InsertColumnOrder::INSERT_BY_POSITION
+						                       ? action->expressions.size()
+						                       : table.GetColumns().LogicalColumnCount();
+						allowed = principal->CanColumns(table.permissions, AclMode::Insert, leading_acls(count));
+					}
+					break;
+				default:
+					continue;
+				}
+				if (!allowed) {
+					ThrowPermissionDenied(table);
+				}
+			}
+		}
+	}
 
 	bool has_triggers = false;
 	auto transaction = table.ParentCatalog().GetCatalogTransaction(context);
@@ -309,7 +366,7 @@ BoundStatement Binder::BindNode(MergeQueryNode &node) {
 	vector<unique_ptr<Expression>> projection_expressions;
 
 	// bind table constraints/default values in case these are referenced
-	BindDefaultValues(table.GetColumns(), merge_into->bound_defaults, table.ParentSchema(context));
+	BindDefaultValues(table, merge_into->bound_defaults);
 
 	merge_into->bound_constraints = BindConstraints(table);
 
@@ -475,7 +532,7 @@ BoundStatement Binder::BindNode(MergeQueryNode &node) {
 		// add the merge_action virtual column
 		virtual_column_map_t virtual_columns;
 		virtual_columns.insert(make_pair(VIRTUAL_COLUMN_START, TableColumn("merge_action", LogicalType::VARCHAR)));
-		return BindReturning(std::move(node.returning_list), table, table_alias, merge_table_index,
+		return BindReturning(node, std::move(node.returning_list), table, table_alias, merge_table_index,
 		                     std::move(index_as_logicaloperator), std::move(virtual_columns));
 	}
 
