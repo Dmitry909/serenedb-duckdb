@@ -160,6 +160,29 @@ void CheckType(ClientContext &context, const LogicalType &type, const std::funct
 	if (type.id() != LogicalTypeId::BOOLEAN) {
 		CheckInList(context, values, {value_of(10), value_of(11)});
 	}
+
+	const vector<Value> constants {value_of(1), value_of(4), value_of(7)};
+	const ExpressionFilter filter(InList(type, constants));
+	auto state = TableFilterState::Initialize(context, filter);
+	auto stored = StoredDictionaryRows(type, 40, value_of);
+	CheckRows(*state, stored, constants, 1);
+	Vector dictionary(type, 40);
+	for (idx_t entry = 0; entry < 40; entry++) {
+		dictionary.SetValue(entry, value_of(entry));
+	}
+	FlatVector::SetSize(dictionary, count_t(40));
+	SelectionVector entries(IN_ROWS);
+	for (idx_t row = 0; row < IN_ROWS; row++) {
+		entries.set_index(row, (row * 7) % 40);
+	}
+	Vector unnamed(type);
+	unnamed.Dictionary(dictionary, 40, entries, IN_ROWS);
+	CheckRows(*state, unnamed, constants, 1);
+	Vector dense(type, IN_ROWS);
+	for (idx_t row = 0; row < IN_ROWS; row++) {
+		dense.SetValue(row, value_of(row % 10));
+	}
+	CheckRows(*state, dense, constants, 3);
 }
 
 } // namespace
