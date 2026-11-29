@@ -44,6 +44,8 @@ void ViewCatalogEntry::Initialize(CreateViewInfo &info) {
 	this->security_invoker = info.security_invoker;
 	this->rule_oid = AssignPostgresOid(catalog, info.internal, info.rule_oid, 1);
 	this->row_type_oid = AssignPostgresOid(catalog, info.internal, info.row_type_oid, 2);
+	this->column_acls = info.column_acls;
+	this->name_bindings = info.name_bindings;
 }
 
 ViewCatalogEntry::ViewCatalogEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateViewInfo &info)
@@ -73,6 +75,8 @@ unique_ptr<CreateInfo> ViewCatalogEntry::GetInfo() const {
 	result->security_invoker = security_invoker;
 	result->rule_oid = rule_oid;
 	result->row_type_oid = row_type_oid;
+	result->column_acls = column_acls;
+	result->name_bindings = name_bindings;
 	return std::move(result);
 }
 
@@ -122,7 +126,31 @@ unique_ptr<CatalogEntry> ViewCatalogEntry::AlterEntry(ClientContext &context, Al
 		replaced_view.column_comments_map = column_comments;
 		replaced_view.rule_oid = rule_oid;
 		replaced_view.row_type_oid = row_type_oid;
+		replaced_view.column_acls = column_acls;
 		return make_uniq<ViewCatalogEntry>(catalog, ParentSchema(context), replaced_view);
+	}
+
+	if (info.type == AlterType::ALTER_PERMISSIONS) {
+		BindView(context);
+		auto columns = GetColumnInfo();
+		ColumnList column_list(false, catalog.IsCaseSensitive());
+		for (idx_t i = 0; i < columns->names.size(); i++) {
+			ColumnDefinition column(i < aliases.size() ? aliases[i] : columns->names[i], columns->types[i]);
+			const auto acl = ColumnAcl(i);
+			column.SetAcl(vector<AclItem>(acl.begin(), acl.end()));
+			column_list.AddColumn(std::move(column));
+		}
+		auto result = Copy(context);
+		auto &view = result->Cast<ViewCatalogEntry>();
+		info.Cast<AlterPermissionsInfo>().ApplyTo(view.permissions, type, &column_list);
+		view.column_acls.clear();
+		for (idx_t i = 0; i < columns->names.size(); i++) {
+			view.column_acls.push_back(column_list.GetColumn(LogicalIndex(i)).Acl());
+		}
+		while (!view.column_acls.empty() && view.column_acls.back().empty()) {
+			view.column_acls.pop_back();
+		}
+		return result;
 	}
 
 	// Column comments have a special alter type
@@ -141,6 +169,13 @@ unique_ptr<CatalogEntry> ViewCatalogEntry::AlterEntry(ClientContext &context, Al
 
 shared_ptr<ViewColumnInfo> ViewCatalogEntry::GetColumnInfo() const {
 	return view_columns.atomic_load();
+}
+
+std::span<const AclItem> ViewCatalogEntry::ColumnAcl(idx_t column_index) const {
+	if (column_index >= column_acls.size()) {
+		return {};
+	}
+	return column_acls[column_index];
 }
 
 Value ViewCatalogEntry::GetColumnComment(idx_t column_index) {
@@ -191,8 +226,8 @@ void ViewCatalogEntry::BindView(ClientContext &context, BindViewAction action) {
 	bind_thread = ThreadUtil::GetThreadId();
 	try {
 		auto columns = make_shared_ptr<ViewColumnInfo>();
-		Binder::BindView(context, GetQuery(), ParentCatalog().GetName(), ParentSchema(context).name, nullptr, aliases,
-		                 columns->types, columns->names);
+		Binder::BindView(context, GetQuery(), ParentCatalog().GetName(), ParentSchema(context).name, nullptr, nullptr,
+		                 aliases, columns->types, columns->names);
 		view_columns.atomic_store(columns);
 	} catch (...) {
 		bind_state = prev_bind_state;

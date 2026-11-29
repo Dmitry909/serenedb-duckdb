@@ -776,6 +776,7 @@ public:
 	static Identifier TransformOwnerRoleSpec(PEGTransformer &transformer, ParseResult &owner_role_spec);
 	static void CollectConfigClause(PEGTransformer &transformer, ParseResult &config, vector<string> &set_config,
 	                                vector<string> &reset_config, bool &reset_all_config);
+	static string OwnerRoleName(PEGTransformer &transformer, ParseResult &spec);
 
 	static void InitializePivotStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizePivotStatementTrampoline(PEGTransformer &transformer,
@@ -4440,6 +4441,28 @@ public:
 	                                                                   GeneratedTransformProcess &process);
 	static unique_ptr<SQLStatement> TransformAlterStatement(PEGTransformer &transformer,
 	                                                        unique_ptr<AlterInfo> alter_options);
+	static unique_ptr<AlterInfo> TransformAlterSetSchemaStmt(PEGTransformer &transformer,
+	                                                         const CatalogType &set_schema_entry_type,
+	                                                         const optional<bool> &if_exists,
+	                                                         unique_ptr<BaseTableRef> base_table_name,
+	                                                         const Identifier &col_id);
+	static CatalogType TransformSetSchemaProcedure(PEGTransformer &transformer);
+	static CatalogType TransformSetSchemaDictionary(PEGTransformer &transformer);
+	static unique_ptr<AlterInfo> TransformAlterJobStmt(PEGTransformer &transformer, const optional<bool> &if_exists,
+	                                                   const QualifiedName &qualified_name,
+	                                                   unique_ptr<AlterInfo> alter_job_action);
+	static unique_ptr<AlterInfo> TransformAlterJobRename(PEGTransformer &transformer, const Identifier &col_id);
+	static unique_ptr<AlterInfo> TransformAlterJobSuspend(PEGTransformer &transformer);
+	static unique_ptr<AlterInfo> TransformAlterJobResume(PEGTransformer &transformer);
+	static unique_ptr<AlterInfo> TransformAlterJobSetSchedule(PEGTransformer &transformer,
+	                                                          JobScheduleInfo job_schedule);
+	static unique_ptr<AlterInfo> TransformAlterIndexStmt(PEGTransformer &transformer, const optional<bool> &if_exists,
+	                                                     unique_ptr<BaseTableRef> base_table_name,
+	                                                     unique_ptr<AlterTableInfo> alter_index_alter);
+	static unique_ptr<AlterInfo> TransformAlterFunctionStmt(PEGTransformer &transformer,
+	                                                        const optional<bool> &if_exists,
+	                                                        const QualifiedName &qualified_name, bool has_arguments,
+	                                                        unique_ptr<AlterTableInfo> rename_alter);
 	static unique_ptr<AlterInfo> TransformAlterTableStmt(PEGTransformer &transformer, const optional<bool> &if_exists,
 	                                                     unique_ptr<BaseTableRef> base_table_name,
 	                                                     vector<unique_ptr<AlterTableInfo>> alter_table_options);

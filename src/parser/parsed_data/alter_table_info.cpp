@@ -164,6 +164,11 @@ unique_ptr<AlterInfo> AlterPermissionsInfo::Copy() const {
 	result->target_role = target_role;
 	result->default_scope = default_scope;
 	result->all_in_schema = all_in_schema;
+	result->include_functions = include_functions;
+	result->include_procedures = include_procedures;
+	result->foreign_data_wrapper_id = foreign_data_wrapper_id;
+	result->foreign_data_wrapper_owner_id = foreign_data_wrapper_owner_id;
+	result->drop_owned_role_id = drop_owned_role_id;
 	return std::move(result);
 }
 
@@ -171,6 +176,10 @@ string AlterPermissionsInfo::ToString() const {
 	auto object = StringUtil::Upper(PermissionKindName(entry_catalog_type)) + " " +
 	              GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
 	if (!new_owner.empty()) {
+		if (entry_catalog_type == CatalogType::MACRO_ENTRY) {
+			const auto kind = !include_procedures ? "FUNCTION " : !include_functions ? "PROCEDURE " : "ROUTINE ";
+			object = kind + GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
+		}
 		return "ALTER " + object + " OWNER TO " + new_owner + ";";
 	}
 	vector<string> names;
@@ -305,6 +314,48 @@ string AlterRoleInfo::ToString() const {
 		options.push_back(null_password ? "PASSWORD NULL" : "PASSWORD " + SQLString::ToString(password));
 	}
 	return result + " WITH " + StringUtil::Join(options, " ") + ";";
+}
+
+ReassignOwnedInfo::ReassignOwnedInfo() : AlterInfo(AlterType::REASSIGN_OWNED) {
+}
+
+CatalogType ReassignOwnedInfo::GetCatalogType() const {
+	return CatalogType::INVALID;
+}
+
+unique_ptr<AlterInfo> ReassignOwnedInfo::Copy() const {
+	auto result = make_uniq<ReassignOwnedInfo>();
+	result->SetQualifiedName(GetQualifiedName());
+	result->roles = roles;
+	result->new_owner = new_owner;
+	result->role_ids = role_ids;
+	result->new_owner_id = new_owner_id;
+	return std::move(result);
+}
+
+string ReassignOwnedInfo::ToString() const {
+	return "REASSIGN OWNED BY " + StringUtil::Join(roles, ", ") + " TO " + new_owner + ";";
+}
+
+DropOwnedInfo::DropOwnedInfo() : AlterInfo(AlterType::DROP_OWNED) {
+}
+
+CatalogType DropOwnedInfo::GetCatalogType() const {
+	return CatalogType::INVALID;
+}
+
+unique_ptr<AlterInfo> DropOwnedInfo::Copy() const {
+	auto result = make_uniq<DropOwnedInfo>();
+	result->SetQualifiedName(GetQualifiedName());
+	result->roles = roles;
+	result->cascade = cascade;
+	result->role_ids = role_ids;
+	result->grantors = grantors;
+	return std::move(result);
+}
+
+string DropOwnedInfo::ToString() const {
+	return "DROP OWNED BY " + StringUtil::Join(roles, ", ") + (cascade ? " CASCADE;" : ";");
 }
 
 //===--------------------------------------------------------------------===//

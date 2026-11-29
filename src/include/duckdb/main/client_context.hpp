@@ -179,6 +179,8 @@ public:
 	shared_ptr<const SecuritySnapshot> security;
 	optional_ptr<const RoleAccess> principal;
 	idx_t principal_role = DConstants::INVALID_INDEX;
+	idx_t session_role = DConstants::INVALID_INDEX;
+	bool hide_secrets = false;
 
 	class FileAccessScopeGuard {
 	public:

@@ -15,6 +15,7 @@
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/catalog/default/default_schemas.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -31,7 +32,9 @@
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_data/create_foreign_server_info.hpp"
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
+#include "duckdb/parser/parsed_data/create_sequence_info.hpp"
 #include "duckdb/parser/parsed_data/create_job_info.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/parsed_data/create_tokenizer_info.hpp"
@@ -357,13 +360,41 @@ SchemaCatalogEntry &Binder::BindSchema(CreateInfo &info) {
 	return schema_obj;
 }
 
+static idx_t CreationOwner(ClientContext &context, const CreateInfo &info, const RoleAccess &principal) {
+	if (info.type == CatalogType::SEQUENCE_ENTRY) {
+		auto &sequence = info.Cast<CreateSequenceInfo>();
+		if (sequence.serial) {
+			auto table = Catalog::GetEntry(
+			    context,
+			    EntryLookupInfo(CatalogType::TABLE_ENTRY,
+			                    QualifiedName::FromPath({sequence.owned_by.begin(), sequence.owned_by.end() - 1})),
+			    OnEntryNotFound::RETURN_NULL);
+			if (table) {
+				return table->permissions.owner;
+			}
+		}
+	}
+	return principal.role;
+}
+
 SchemaCatalogEntry &Binder::BindCreateSchema(CreateInfo &info) {
 	auto &schema = BindSchema(info);
 	if (schema.catalog.IsSystemCatalog()) {
 		throw BinderException("Cannot create entry in system catalog");
 	}
 	if (info.type != CatalogType::TRIGGER_ENTRY) {
+		RequireSchemaCreate(schema);
 		RequireReplaceOwner(schema, info, info.GetQualifiedName().Name());
+	}
+	if (schema.internal && DefaultSchemaGenerator::IsDefaultSchema(schema.name)) {
+		throw PermissionException(
+		    unordered_map<string, string> {{"detail", "System catalog modifications are currently disallowed."}},
+		    StringUtil::Format("permission denied to create \"%s.%s\"", schema.name.GetIdentifierName(),
+		                       info.GetQualifiedName().Name().GetIdentifierName()));
+	}
+	if (principal) {
+		AssignOwner(info.permissions, schema.ParentCatalog(), Permissions::AclClass(info.type), &schema,
+		            CreationOwner(context, info, *principal));
 	}
 	return schema;
 }
@@ -414,8 +445,8 @@ private:
 
 void Binder::BindView(ClientContext &context, const SelectStatement &stmt, const Identifier &catalog_name,
                       const Identifier &schema_name, optional_ptr<LogicalDependencyList> dependencies,
-                      const vector<Identifier> &aliases, vector<LogicalType> &result_types,
-                      vector<Identifier> &result_names) {
+                      optional_ptr<vector<NameBinding>> name_bindings, const vector<Identifier> &aliases,
+                      vector<LogicalType> &result_types, vector<Identifier> &result_names) {
 	auto view_binder = Binder::CreateBinder(context);
 	auto &catalog = Catalog::GetCatalog(context, catalog_name);
 
@@ -431,6 +462,9 @@ void Binder::BindView(ClientContext &context, const SelectStatement &stmt, const
 
 	auto view_search_path = view_binder->GetSearchPath(catalog, schema_name, true);
 	view_binder->entry_retriever.SetSearchPath(std::move(view_search_path));
+	if (name_bindings) {
+		view_binder->entry_retriever.RecordBindings(catalog.GetName(), *name_bindings);
+	}
 
 	auto copy = stmt.Copy();
 	auto query_node = view_binder->Bind(*copy);
@@ -476,8 +510,13 @@ void Binder::BindCreateViewInfo(CreateViewInfo &base) {
 	if (Settings::Get<EnableViewDependenciesSetting>(context)) {
 		dependencies = base.dependencies;
 	}
+	auto &catalog = Catalog::GetCatalog(context, base.GetQualifiedName().Catalog());
+	optional_ptr<vector<NameBinding>> name_bindings;
+	if (catalog.Compatibility() == SqlCompatibility::POSTGRES && !catalog.IsTemporaryCatalog()) {
+		name_bindings = base.name_bindings;
+	}
 	BindView(context, *base.query, base.GetQualifiedName().Catalog(), base.GetQualifiedName().Schema(), dependencies,
-	         base.aliases, base.types, base.names);
+	         name_bindings, base.aliases, base.types, base.names);
 }
 
 void Binder::MergeMacroOverloads(CreateInfo &info) {
@@ -995,6 +1034,9 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 		throw BinderException("CREATE TRIGGER requires a base table");
 	}
 	auto &table = *table_ptr;
+	if (principal && !principal->Can(CatalogType::TABLE_ENTRY, table.permissions, AclMode::Trigger)) {
+		ThrowPermissionDenied(table);
+	}
 	// Dropping the trigger's own table must not require CASCADE. If the trigger body also references this table,
 	// the body-reference dependency below merges in ALTER-blocking flags.
 	create_trigger_info.dependencies.AddDependency(table, DependencyDependentFlags());
@@ -1176,7 +1218,29 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 	switch (catalog_type) {
 	case CatalogType::SCHEMA_ENTRY: {
 		auto &info = stmt.info->Cast<CreateSchemaInfo>();
+		if (const auto authorization = RoleSpecKeyword(info.authorization.GetIdentifierName());
+		    authorization.IsValid()) {
+			const Identifier role_name(RoleName(authorization.GetIndex()));
+			auto path = info.GetQualifiedName().Path();
+			if (path.size() == 2 && path[0].GetIdentifierName() == info.authorization.GetIdentifierName()) {
+				path[0] = role_name;
+				info.SetQualifiedName(QualifiedName::FromPath(std::move(path)));
+			}
+			info.authorization = role_name;
+		}
 		BindCreateSchema(info);
+		auto owner = principal ? principal->role : idx_t(0);
+		if (principal && !info.authorization.empty()) {
+			owner = RoleId(info.authorization);
+		}
+		RequireDatabasePrivilege(info.SchemaCatalog(), AclMode::Create);
+		if (principal) {
+			if (!principal->CanSet(owner)) {
+				throw PermissionException("must be able to SET ROLE \"%s\"", info.authorization.GetIdentifierName());
+			}
+			AssignOwner(info.permissions, Catalog::GetCatalog(context, info.SchemaCatalog()), CatalogType::SCHEMA_ENTRY,
+			            nullptr, owner);
+		}
 		properties.RegisterDBModify(Catalog::GetCatalog(context, info.SchemaCatalog()), context,
 		                            DatabaseModificationType::CREATE_CATALOG_ENTRY);
 		result.plan = make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_SCHEMA, std::move(stmt.info));
@@ -1276,6 +1340,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		if (table_ptr) {
 			auto &table = *table_ptr;
 			RequireOwner(table);
+			RequireSchemaCreate(table.ParentSchema(context));
 			RequireReplaceOwner(table.ParentSchema(context), create_index_info, create_index_info.GetIndexName());
 			if (table.temporary) {
 				stmt.info->temporary = true;
@@ -1288,6 +1353,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 			    BindTableName(create_index_info.GetQualifiedName().WithName(create_index_info.table)));
 			auto &view = EntryRetriever().GetEntry(view_lookup)->Cast<ViewCatalogEntry>();
 			RequireOwner(view);
+			RequireSchemaCreate(view.ParentSchema(context));
 			RequireReplaceOwner(view.ParentSchema(context), create_index_info, create_index_info.GetIndexName());
 			properties.RegisterDBModify(view.catalog, context, DatabaseModificationType::CREATE_INDEX);
 			result.plan = view.catalog.BindCreateViewIndex(*this, stmt, view, std::move(plan));
@@ -1317,6 +1383,13 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 			QualifyUserFunctions(table_schema, create_info);
 		}
 		auto bound_info = BindCreateTableInfo(std::move(stmt.info), table_schema);
+		RequireTypeUsage(bound_info->Base().dependencies);
+		if (principal) {
+			for (auto &serial : bound_info->serial_sequences) {
+				AssignOwner(serial.permissions, bound_info->schema.ParentCatalog(), CatalogType::SEQUENCE_ENTRY,
+				            &bound_info->schema, principal->role);
+			}
+		}
 		auto root = std::move(bound_info->query);
 
 		// create the logical operator
@@ -1465,6 +1538,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		break;
 	}
 	case CatalogType::ROLE_ENTRY:
+		stmt.info->SetQualifiedName(ClusterName(stmt.info->GetQualifiedName()));
 		result.plan = make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_ROLE, std::move(stmt.info));
 		break;
 	case CatalogType::TABLESPACE_ENTRY:
@@ -1475,6 +1549,11 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		break;
 	case CatalogType::FOREIGN_SERVER_ENTRY: {
 		auto catalog = BindCatalog(stmt.info->GetQualifiedName().Catalog());
+		if (principal) {
+			RequireForeignDataWrapperUsage(*principal, catalog, stmt.info->Cast<CreateForeignServerInfo>().fdw_name);
+			AssignOwner(stmt.info->permissions, Catalog::GetCatalog(context, catalog),
+			            CatalogType::FOREIGN_SERVER_ENTRY, nullptr, principal->role);
+		}
 		properties.RegisterDBModify(Catalog::GetCatalog(context, catalog), context,
 		                            DatabaseModificationType::CREATE_CATALOG_ENTRY);
 		result.plan =

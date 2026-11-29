@@ -153,8 +153,9 @@ vector<CatalogSearchEntry> CatalogSearchEntry::ParseList(const string &input) {
 	return result;
 }
 
-CatalogSearchPath::CatalogSearchPath(ClientContext &context_p, vector<CatalogSearchEntry> entries)
-    : context(context_p) {
+CatalogSearchPath::CatalogSearchPath(ClientContext &context_p, vector<CatalogSearchEntry> entries,
+                                     bool session_objects_p)
+    : context(context_p), session_objects(session_objects_p) {
 	SetPathsInternal(std::move(entries));
 }
 
@@ -338,25 +339,30 @@ static string ResolveSchema(ClientContext &context, const CatalogSearchEntry &en
 }
 
 static bool IsBuiltinPath(const CatalogSearchEntry &path) {
-	return path.GetCatalog() == TEMP_CATALOG || path.GetCatalog() == SYSTEM_CATALOG || path.GetSchema() == "pg_catalog";
+	return path.GetCatalog() == SYSTEM_CATALOG || path.GetSchema() == "pg_catalog";
 }
 
 template <class F>
-static void ForEachInLookupOrder(const vector<CatalogSearchEntry> &paths, bool builtins_first, F &&visit) {
+static void ForEachInLookupOrder(const vector<CatalogSearchEntry> &paths, bool builtins_first, bool temporary_first,
+                                 F &&visit) {
 	if (!builtins_first) {
 		for (auto &path : paths) {
 			visit(path);
 		}
 		return;
 	}
-	for (auto &path : paths) {
-		if (IsBuiltinPath(path)) {
-			visit(path);
+	const idx_t first = temporary_first ? 1 : 0;
+	if (temporary_first) {
+		visit(paths[0]);
+	}
+	for (idx_t i = first; i < paths.size(); i++) {
+		if (IsBuiltinPath(paths[i])) {
+			visit(paths[i]);
 		}
 	}
-	for (auto &path : paths) {
-		if (!IsBuiltinPath(path)) {
-			visit(path);
+	for (idx_t i = first; i < paths.size(); i++) {
+		if (!IsBuiltinPath(paths[i])) {
+			visit(paths[i]);
 		}
 	}
 }
@@ -364,7 +370,7 @@ static void ForEachInLookupOrder(const vector<CatalogSearchEntry> &paths, bool b
 vector<CatalogSearchEntry> CatalogSearchPath::Get() const {
 	vector<CatalogSearchEntry> res;
 	res.reserve(paths.size());
-	ForEachInLookupOrder(paths, builtins_first_order, [&](const CatalogSearchEntry &path) {
+	ForEachInLookupOrder(paths, builtins_first_order, temporary_first, [&](const CatalogSearchEntry &path) {
 		auto resolved = ResolveSchema(context, path);
 		if (!resolved.empty()) {
 			res.emplace_back(path.GetCatalog(), Identifier(std::move(resolved)));
@@ -528,7 +534,7 @@ vector<CatalogSearchEntry> CatalogSearchPath::GetImplicitSearchCatalogs() const 
 
 vector<CatalogSearchEntry> CatalogSearchPath::GetWithPrecedenceSchemas(ClientContext &context) const {
 	vector<CatalogSearchEntry> res;
-	ForEachInLookupOrder(paths, builtins_first_order, [&](const CatalogSearchEntry &path) {
+	ForEachInLookupOrder(paths, builtins_first_order, temporary_first, [&](const CatalogSearchEntry &path) {
 		// Resolve implicit entries with default_schema_precedence to the catalog's default schema.
 		if (!path.GetSchema().empty()) {
 			auto resolved = ResolveSchema(context, path);
@@ -553,12 +559,17 @@ vector<CatalogSearchEntry> CatalogSearchPath::GetWithPrecedenceSchemas(ClientCon
 }
 
 const CatalogSearchEntry &CatalogSearchPath::GetDefault() const {
-	D_ASSERT(paths.size() >= 2);
-	return paths[1];
+	for (idx_t i = temporary_first ? 1 : 0; i < paths.size(); i++) {
+		if (paths[i].GetCatalog() != TEMP_CATALOG) {
+			return paths[i];
+		}
+	}
+	throw InternalException("a search path has no default entry");
 }
 
 CatalogSearchEntry CatalogSearchPath::GetResolvedDefault() const {
-	D_ASSERT(paths.size() >= set_paths.size() + 2);
+	const idx_t first = temporary_first ? 1 : 0;
+	D_ASSERT(paths.size() >= set_paths.size() + first + 1);
 	// No user-set entries -> no default schema (PG: current_schema is NULL,
 	// CREATE without schema prefix errors with "no schema has been selected").
 	if (set_paths.empty()) {
@@ -567,10 +578,13 @@ CatalogSearchEntry CatalogSearchPath::GetResolvedDefault() const {
 	// Walk the user-set range and return the first entry whose schema resolves
 	// AND actually exists in the target catalog. PG falls through to the next
 	// search_path entry when "$user" doesn't match a real schema.
-	auto user_end = 1 + set_paths.size();
+	auto user_end = first + set_paths.size();
 	const bool can_check_existence = context.transaction.HasActiveTransaction();
 	bool skipped_unusable = false;
-	for (idx_t i = 1; i < user_end; i++) {
+	for (idx_t i = first; i < user_end; i++) {
+		if (paths[i].GetCatalog() == TEMP_CATALOG) {
+			continue;
+		}
 		auto resolved = ResolveSchema(context, paths[i]);
 		if (resolved.empty()) {
 			continue;
@@ -605,6 +619,36 @@ static Identifier TemporarySchema(ClientContext &context) {
 
 void CatalogSearchPath::SetPathsInternal(vector<CatalogSearchEntry> new_paths) {
 	this->set_paths = std::move(new_paths);
+	paths.clear();
+	paths.reserve(set_paths.size() + 5);
+	const auto temporary = TemporarySchema(context);
+	const auto names_temporary = [&](const CatalogSearchEntry &path) {
+		return session_objects &&
+		       (path.GetCatalog() == TEMP_CATALOG || (temporary != DEFAULT_SCHEMA && path.GetSchema() == temporary));
+	};
+	temporary_first = session_objects && absl::c_none_of(set_paths, names_temporary);
+	if (temporary_first) {
+		paths.emplace_back(TEMP_CATALOG, temporary);
+	}
+	for (auto &path : set_paths) {
+		if (names_temporary(path)) {
+			paths.emplace_back(TEMP_CATALOG, temporary);
+		} else {
+			paths.push_back(path);
+		}
+	}
+	if (!Catalog::GetSystemCatalog(context).IsDuckCatalog()) {
+		paths.emplace_back(INVALID_CATALOG, "pg_catalog");
+	} else {
+		paths.emplace_back(INVALID_CATALOG, DEFAULT_SCHEMA);
+		paths.emplace_back(SYSTEM_CATALOG, DEFAULT_SCHEMA);
+		paths.emplace_back(INVALID_CATALOG, "pg_catalog");
+		paths.emplace_back(SYSTEM_CATALOG, "pg_catalog");
+		// set extension schemas on the search path, if any
+		for (auto &schema : ExtensionCallbackManager::Get(context).GetExtensionSchemas()) {
+			paths.emplace_back(Identifier(SYSTEM_CATALOG), Identifier(schema));
+		}
+	}
 	if (context.client_data) {
 		auto &session_path = *context.client_data->catalog_search_path;
 		if (&session_path == this) {
@@ -615,25 +659,6 @@ void CatalogSearchPath::SetPathsInternal(vector<CatalogSearchEntry> new_paths) {
 		    std::any_of(set_paths.begin(), set_paths.end(),
 		                [](const CatalogSearchEntry &path) { return path.GetSchema() == "pg_catalog"; });
 		builtins_first_order = session_path.postgres_mode && !pg_catalog_named;
-	}
-
-	paths.clear();
-	paths.reserve(set_paths.size() + 5);
-	paths.emplace_back(TEMP_CATALOG, TemporarySchema(context));
-	for (auto &path : set_paths) {
-		paths.push_back(path);
-	}
-	if (!Catalog::GetSystemCatalog(context).IsDuckCatalog()) {
-		paths.emplace_back(INVALID_CATALOG, "pg_catalog");
-		return;
-	}
-	paths.emplace_back(INVALID_CATALOG, DEFAULT_SCHEMA);
-	paths.emplace_back(SYSTEM_CATALOG, DEFAULT_SCHEMA);
-	paths.emplace_back(INVALID_CATALOG, "pg_catalog");
-	paths.emplace_back(SYSTEM_CATALOG, "pg_catalog");
-	// set extension schemas on the search path, if any
-	for (auto &schema : ExtensionCallbackManager::Get(context).GetExtensionSchemas()) {
-		paths.emplace_back(Identifier(SYSTEM_CATALOG), Identifier(schema));
 	}
 }
 

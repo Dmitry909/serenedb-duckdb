@@ -1,9 +1,15 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/catalog/dependency_manager.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/catalog/permissions.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -13,6 +19,7 @@
 #include "duckdb/parser/parsed_data/alter_schema_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
+#include "duckdb/parser/parsed_data/create_foreign_server_info.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -194,6 +201,277 @@ static optional_ptr<CatalogEntry> BindSetSchemaEntry(SetSchemaInfo &info, const 
 	return lookup(declared, info.if_not_found);
 }
 
+static RoleAccess AccessOf(ClientContext &context, idx_t role) {
+	if (auto access = context.security ? context.security->Access(role) : nullptr) {
+		return *access;
+	}
+	RoleAccess missing;
+	missing.role = role;
+	return missing;
+}
+
+static idx_t GranteeId(Binder &binder, const string &name) {
+	return name == "public" ? ACL_ID_PUBLIC : binder.RoleSpecId(name);
+}
+
+static void RequireGrantable(Binder &binder, CatalogEntry &entry) {
+	auto principal = binder.principal;
+	auto &permissions = entry.permissions;
+	if (!principal || principal->Owns(permissions.owner)) {
+		return;
+	}
+	vector<AclItem> defaults;
+	std::span<const AclItem> stored = permissions.acl;
+	if (stored.empty()) {
+		defaults = Permissions::AclDefault(Permissions::AclClass(entry.type), permissions.owner);
+		stored = defaults;
+	}
+	auto held = principal->HeldModes(stored) | principal->GrantableModes(stored);
+	if (entry.type == CatalogType::TABLE_ENTRY) {
+		for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			held |= principal->HeldModes(column.Acl()) | principal->GrantableModes(column.Acl());
+		}
+	} else if (entry.type == CatalogType::VIEW_ENTRY) {
+		for (auto &acl : entry.Cast<ViewCatalogEntry>().column_acls) {
+			held |= principal->HeldModes(acl) | principal->GrantableModes(acl);
+		}
+	}
+	if (held == AclMode::NoRights) {
+		ThrowPermissionDenied(entry);
+	}
+}
+
+static CatalogEntry &ResolvePermissionsTarget(Binder &binder, AlterPermissionsInfo &info) {
+	auto &context = binder.context;
+	auto &name = info.GetQualifiedName();
+	if (info.entry_catalog_type == CatalogType::SCHEMA_ENTRY) {
+		auto &schema = Catalog::GetSchema(context, name.Catalog(), name.Name());
+		info.SetQualifiedName(schema.ParentCatalog().GetName(), Identifier(), schema.name);
+		return schema;
+	}
+	if (info.entry_catalog_type == CatalogType::FOREIGN_SERVER_ENTRY) {
+		auto &catalog = Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context)).Cast<DuckCatalog>();
+		auto server = catalog.GetCatalogSet(CatalogType::FOREIGN_SERVER_ENTRY)
+		                  .GetEntry(catalog.GetCatalogTransaction(context), name.Name());
+		if (!server) {
+			throw CatalogException(unordered_map<string, string> {{"type", "Foreign Server"}},
+			                       StringUtil::Format("server \"%s\" does not exist", name.Name().GetIdentifierName()));
+		}
+		info.SetQualifiedName(server->ParentCatalog().GetName(), Identifier(), server->name);
+		return *server;
+	}
+	if (info.entry_catalog_type == CatalogType::DATABASE_ENTRY) {
+		auto database = binder.ClusterEntry(CatalogType::DATABASE_ENTRY, name.Name());
+		if (!database) {
+			throw CatalogException(
+			    unordered_map<string, string> {{"type", "Database"}},
+			    StringUtil::Format("database \"%s\" does not exist", name.Name().GetIdentifierName()));
+		}
+		return *database;
+	}
+	auto entry = binder.GetCatalogEntry(EntryLookupInfo(info.entry_catalog_type, name), OnEntryNotFound::RETURN_NULL);
+	if (!entry && info.entry_catalog_type == CatalogType::MACRO_ENTRY) {
+		entry =
+		    binder.GetCatalogEntry(EntryLookupInfo(CatalogType::TABLE_MACRO_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+	}
+	if (!entry) {
+		const bool relation =
+		    info.entry_catalog_type == CatalogType::TABLE_ENTRY || info.entry_catalog_type == CatalogType::VIEW_ENTRY;
+		throw CatalogException(unordered_map<string, string> {{"type", CatalogTypeToString(info.entry_catalog_type)}},
+		                       StringUtil::Format("%s \"%s\" does not exist",
+		                                          relation ? "relation" : PermissionKindName(info.entry_catalog_type),
+		                                          name.ToString()));
+	}
+	if (info.entry_catalog_type == CatalogType::VIEW_ENTRY && entry->type != CatalogType::VIEW_ENTRY) {
+		throw CatalogException(Exception::InitializeExtraInfo("WRONG_OBJECT_TYPE", optional_idx()),
+		                       StringUtil::Format("\"%s\" is not a view", name.Name().GetIdentifierName()));
+	}
+	info.entry_catalog_type = entry->type == CatalogType::VIEW_ENTRY ? CatalogType::TABLE_ENTRY : entry->type;
+	info.SetQualifiedName(QualifiedName::FromCatalogSchema(
+	    entry->ParentCatalog().GetName(),
+	    entry->ParentSchemaPath(entry->ParentCatalog().GetCatalogTransaction(context)), entry->name));
+	return *entry;
+}
+
+static void RefuseOwnedSequence(ClientContext &context, CatalogEntry &sequence) {
+	auto &catalog = sequence.ParentCatalog();
+	auto dependency_manager = catalog.GetDependencyManager();
+	if (!dependency_manager) {
+		return;
+	}
+	auto table = dependency_manager->OwnerOf(catalog.GetCatalogTransaction(context), sequence);
+	if (!table) {
+		return;
+	}
+	auto &name = sequence.name.GetIdentifierName();
+	throw NotImplementedException(
+	    unordered_map<string, string> {{"detail", StringUtil::Format("Sequence \"%s\" is linked to table \"%s\".", name,
+	                                                                 table->name.GetIdentifierName())}},
+	    StringUtil::Format("cannot change owner of sequence \"%s\"", name));
+}
+
+static vector<idx_t> CallerGrantors(Binder &binder) {
+	vector<idx_t> grantors;
+	auto principal = binder.principal;
+	if (principal && !principal->is_superuser) {
+		grantors.push_back(principal->role);
+		grantors.insert(grantors.end(), principal->closure.begin(), principal->closure.end());
+	}
+	return grantors;
+}
+
+static void ResolveGrant(Binder &binder, AlterPermissionsInfo &info) {
+	auto principal = binder.principal;
+	info.grantee_id = GranteeId(binder, info.grantee);
+	if (!info.granted_by.empty()) {
+		auto granted_by = binder.RoleSpecId(info.granted_by);
+		if (principal && !principal->MemberOf(granted_by)) {
+			throw PermissionException("must be member of role \"%s\"", binder.RoleName(granted_by));
+		}
+		info.grantors = {granted_by};
+	} else {
+		info.grantors = CallerGrantors(binder);
+	}
+	if (info.entry_catalog_type == CatalogType::FOREIGN_DATA_WRAPPER_ENTRY) {
+		auto &name = info.GetQualifiedName().Name().GetIdentifierName();
+		auto &wrapper = DBConfig::GetConfig(binder.context).GetForeignDataWrapper(name);
+		auto database_name = DatabaseManager::GetDefaultDatabase(binder.context);
+		auto database = binder.ClusterEntry(CatalogType::DATABASE_ENTRY, database_name);
+		if (!database) {
+			throw CatalogException(
+			    unordered_map<string, string> {{"type", "Database"}},
+			    StringUtil::Format("database \"%s\" does not exist", database_name.GetIdentifierName()));
+		}
+		auto acl = database->permissions.ForeignDataWrapperAcl(wrapper.oid);
+		if (principal && !principal->Owns(wrapper.owner) &&
+		    (principal->HeldModes(acl) | principal->GrantableModes(acl)) == AclMode::NoRights) {
+			throw PermissionException("permission denied for foreign-data wrapper %s", name);
+		}
+		info.foreign_data_wrapper_id = wrapper.oid;
+		info.foreign_data_wrapper_owner_id = wrapper.owner;
+		info.entry_catalog_type = CatalogType::DATABASE_ENTRY;
+		info.SetQualifiedName(Identifier(), Identifier(), database_name);
+		return;
+	}
+	if (info.all_in_schema) {
+		return;
+	}
+	RequireGrantable(binder, ResolvePermissionsTarget(binder, info));
+}
+
+static void ResolveOwner(Binder &binder, AlterPermissionsInfo &info) {
+	auto &context = binder.context;
+	auto &entry = ResolvePermissionsTarget(binder, info);
+	info.new_owner_id = binder.RoleSpecId(info.new_owner);
+	auto principal = binder.principal;
+	const bool enforce = principal && !principal->is_superuser;
+	const bool relation = Catalog::InRelationNamespace(entry.type);
+	if (enforce && relation) {
+		binder.RequireOwner(entry);
+	}
+	if (info.new_owner_id == entry.permissions.owner) {
+		return;
+	}
+	if (entry.type == CatalogType::SEQUENCE_ENTRY) {
+		RefuseOwnedSequence(context, entry);
+	}
+	if (!enforce) {
+		return;
+	}
+	if (!relation) {
+		binder.RequireOwner(entry);
+	}
+	if (!principal->CanSet(info.new_owner_id)) {
+		throw PermissionException("must be able to SET ROLE \"%s\"", binder.RoleName(info.new_owner_id));
+	}
+	if (entry.type == CatalogType::SCHEMA_ENTRY) {
+		binder.RequireDatabasePrivilege(entry.ParentCatalog().GetName(), AclMode::Create);
+	} else if (entry.type == CatalogType::DATABASE_ENTRY) {
+		if (!principal->Has(RoleOption::CreateDb)) {
+			throw PermissionException("permission denied to change owner of database");
+		}
+	} else if (entry.type == CatalogType::FOREIGN_SERVER_ENTRY) {
+		binder.RequireForeignDataWrapperUsage(AccessOf(context, info.new_owner_id), entry.ParentCatalog().GetName(),
+		                                      entry.GetInfo()->Cast<CreateForeignServerInfo>().fdw_name);
+	} else {
+		auto &schema = entry.ParentSchema(context);
+		if (!AccessOf(context, info.new_owner_id).Can(CatalogType::SCHEMA_ENTRY, schema.permissions, AclMode::Create)) {
+			ThrowPermissionDenied(schema);
+		}
+	}
+}
+
+static void ResolveDefaultPrivileges(Binder &binder, AlterPermissionsInfo &info) {
+	auto &context = binder.context;
+	auto principal = binder.principal;
+	info.target_role = info.for_role.empty() ? context.principal_role : binder.RoleSpecId(info.for_role);
+	if (principal && !principal->MemberOf(info.target_role)) {
+		throw PermissionException("permission denied to change default privileges");
+	}
+	info.grantee_id = GranteeId(binder, info.grantee);
+	const auto database = DatabaseManager::GetDefaultDatabase(context);
+	if (!info.default_schema.empty()) {
+		info.default_scope = Catalog::GetSchema(context, database, Identifier(info.default_schema)).oid;
+	}
+	if (!binder.ClusterEntry(CatalogType::DATABASE_ENTRY, database)) {
+		throw CatalogException(unordered_map<string, string> {{"type", "Database"}},
+		                       StringUtil::Format("database \"%s\" does not exist", database.GetIdentifierName()));
+	}
+	info.SetQualifiedName(Identifier(), Identifier(), database);
+}
+
+static idx_t ResolveOwnedRole(Binder &binder, const string &name, const string &action, const string &detail) {
+	auto role = binder.RoleSpecId(name);
+	if (binder.principal && !binder.principal->MemberOf(role)) {
+		throw PermissionException(
+		    unordered_map<string, string> {{"detail", StringUtil::Format(detail, binder.RoleName(role), action)}},
+		    StringUtil::Format("permission denied to %s objects", action));
+	}
+	return role;
+}
+
+static vector<idx_t> ResolveOwnedRoles(Binder &binder, const vector<string> &names, const string &action) {
+	vector<idx_t> result;
+	for (auto &name : names) {
+		result.push_back(ResolveOwnedRole(binder, name, action,
+		                                  "Only roles with privileges of role \"%s\" may %s objects owned by it."));
+	}
+	return result;
+}
+
+static void RefuseBootstrapRole(Binder &binder, const vector<idx_t> &roles, const string &action) {
+	const auto bootstrap = DBConfig::GetConfig(binder.context).bootstrap_role;
+	if (bootstrap != 0 && std::find(roles.begin(), roles.end(), bootstrap) != roles.end()) {
+		throw DependencyException("cannot %s owned by role %s because they are required by the database system", action,
+		                          binder.RoleName(bootstrap));
+	}
+}
+
+static void ResolveOwned(Binder &binder, AlterInfo &info) {
+	if (info.type == AlterType::DROP_OWNED) {
+		auto &drop = info.Cast<DropOwnedInfo>();
+		drop.role_ids = ResolveOwnedRoles(binder, drop.roles, "drop");
+		drop.grantors = CallerGrantors(binder);
+		RefuseBootstrapRole(binder, drop.role_ids, "drop objects");
+		return;
+	}
+	auto &reassign = info.Cast<ReassignOwnedInfo>();
+	reassign.role_ids = ResolveOwnedRoles(binder, reassign.roles, "reassign");
+	reassign.new_owner_id = ResolveOwnedRole(binder, reassign.new_owner, "reassign",
+	                                         "Only roles with privileges of role \"%s\" may %s objects to it.");
+	RefuseBootstrapRole(binder, reassign.role_ids, "reassign ownership of objects");
+}
+
+static void ResolvePermissions(Binder &binder, AlterPermissionsInfo &info) {
+	if (!info.new_owner.empty()) {
+		ResolveOwner(binder, info);
+	} else if (info.default_objtype != CatalogType::INVALID) {
+		ResolveDefaultPrivileges(binder, info);
+	} else {
+		ResolveGrant(binder, info);
+	}
+}
+
 BoundStatement Binder::Bind(AlterStatement &stmt) {
 	BoundStatement result;
 	result.names = {"Success"};
@@ -223,7 +501,20 @@ BoundStatement Binder::Bind(AlterStatement &stmt) {
 		    Catalog::GetSchema(context, info.SchemaCatalog(), info.SchemaPath(), OnEntryNotFound::RETURN_NULL);
 		if (schema) {
 			RequireOwner(*schema);
+			RequireDatabasePrivilege(info.SchemaCatalog(), AclMode::Create);
 		}
+		result.plan = make_uniq<LogicalAlter>(std::move(stmt.info));
+		return result;
+	}
+
+	if (stmt.info->type == AlterType::REASSIGN_OWNED || stmt.info->type == AlterType::DROP_OWNED) {
+		ResolveOwned(*this, *stmt.info);
+		auto &catalog = Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+		stmt.info->SetQualifiedName(catalog.GetName(), Identifier(), Identifier());
+		auto &properties = GetStatementProperties();
+		properties.return_type = StatementReturnType::NOTHING;
+		properties.RegisterDBModify(
+		    catalog, context, DatabaseModificationType::ALTER_TABLE | DatabaseModificationType::DROP_CATALOG_ENTRY);
 		result.plan = make_uniq<LogicalAlter>(std::move(stmt.info));
 		return result;
 	}
@@ -234,10 +525,20 @@ BoundStatement Binder::Bind(AlterStatement &stmt) {
 		properties.return_type = StatementReturnType::NOTHING;
 		const auto catalog_type = stmt.info->GetCatalogType();
 		if (catalog_type != CatalogType::DATABASE_ENTRY && catalog_type != CatalogType::ROLE_ENTRY &&
-		    catalog_type != CatalogType::TABLESPACE_ENTRY) {
+		    catalog_type != CatalogType::TABLESPACE_ENTRY && catalog_type != CatalogType::FOREIGN_DATA_WRAPPER_ENTRY) {
 			stmt.info->SetQualifiedName(BindTableName(stmt.info->GetQualifiedName()));
 			auto &catalog = Catalog::GetCatalog(context, stmt.info->GetQualifiedName().Catalog());
 			properties.RegisterDBModify(catalog, context, DatabaseModificationType::ALTER_TABLE);
+		}
+		if (stmt.info->type == AlterType::ALTER_PERMISSIONS) {
+			ResolvePermissions(*this, stmt.info->Cast<AlterPermissionsInfo>());
+		} else if (const auto role = RoleSpecKeyword(stmt.info->GetQualifiedName().Name().GetIdentifierName());
+		           role.IsValid()) {
+			stmt.info->SetQualifiedName(Identifier(), Identifier(), Identifier(RoleName(role.GetIndex())));
+		}
+		const auto target_type = stmt.info->GetCatalogType();
+		if (target_type == CatalogType::DATABASE_ENTRY || target_type == CatalogType::ROLE_ENTRY) {
+			stmt.info->SetQualifiedName(ClusterName(stmt.info->GetQualifiedName()));
 		}
 		result.plan = make_uniq<LogicalAlter>(std::move(stmt.info));
 		return result;
@@ -270,6 +571,7 @@ BoundStatement Binder::Bind(AlterStatement &stmt) {
 		}
 		if (function) {
 			RequireOwner(*function);
+			RequireSchemaCreate(function->ParentSchema(context));
 		}
 		auto &catalog = Catalog::GetCatalog(context, stmt.info->GetQualifiedName().Catalog());
 		auto &properties = GetStatementProperties();
@@ -329,6 +631,7 @@ BoundStatement Binder::Bind(AlterStatement &stmt) {
 	if (!entry) {
 		// Bind types in this binder
 		BindAlterTypes(*this, stmt);
+		RequireTypeUsage(nullptr);
 
 		result.plan = make_uniq<LogicalAlter>(std::move(stmt.info));
 		return result;
@@ -336,6 +639,16 @@ BoundStatement Binder::Bind(AlterStatement &stmt) {
 
 	D_ASSERT(!entry->deleted);
 	RequireOwner(*entry);
+	if (stmt.info->GetNewName()) {
+		RequireSchemaCreate(entry->ParentSchema(context));
+	}
+	if (auto new_schema = stmt.info->GetNewSchema()) {
+		EntryLookupInfo schema_lookup(CatalogType::SCHEMA_ENTRY,
+		                              QualifiedName(entry->ParentCatalog().GetName(), Identifier(), *new_schema));
+		if (auto target = Catalog::GetSchema(entry_retriever, schema_lookup, OnEntryNotFound::RETURN_NULL)) {
+			RequireSchemaCreate(*target);
+		}
+	}
 	auto &catalog = entry->ParentCatalog();
 
 	// Bind types in the same catalog as the entry
@@ -343,6 +656,7 @@ BoundStatement Binder::Bind(AlterStatement &stmt) {
 	type_binder->SetSearchPath(catalog, stmt.info->GetQualifiedName().Schema());
 
 	BindAlterTypes(*type_binder, stmt);
+	RequireTypeUsage(nullptr);
 	if (catalog.Compatibility() == SqlCompatibility::POSTGRES) {
 		auto &schema = entry->ParentSchema(context);
 		QualifyAlterUserFunctions(*this, schema, stmt);

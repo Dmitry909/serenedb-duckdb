@@ -391,8 +391,8 @@ public:
 	void BindCreateViewInfo(CreateViewInfo &base);
 	static void BindView(ClientContext &context, const SelectStatement &stmt, const Identifier &catalog_name,
 	                     const Identifier &schema_name, optional_ptr<LogicalDependencyList> dependencies,
-	                     const vector<Identifier> &aliases, vector<LogicalType> &result_types,
-	                     vector<Identifier> &result_names);
+	                     optional_ptr<vector<NameBinding>> name_bindings, const vector<Identifier> &aliases,
+	                     vector<LogicalType> &result_types, vector<Identifier> &result_names);
 
 	void SearchSchema(CreateInfo &info);
 	//! Resolve the leading component of a (possibly qualified) name into a catalog: if it names an attached database it
@@ -457,6 +457,18 @@ public:
 	void RequireSuperuser();
 	void RequireOwner(CatalogEntry &entry);
 	void RequireReplaceOwner(SchemaCatalogEntry &schema, const CreateInfo &info, const Identifier &name);
+	optional_ptr<CatalogEntry> ClusterEntry(CatalogType type, const Identifier &name);
+	QualifiedName ClusterName(const QualifiedName &name);
+	idx_t RoleId(const Identifier &name);
+	optional_idx RoleSpecKeyword(const string &name);
+	idx_t RoleSpecId(const string &name);
+	string RoleName(idx_t role);
+	void RequireDatabasePrivilege(const Identifier &database, AclMode need);
+	void RequireForeignDataWrapperUsage(const RoleAccess &role, const Identifier &database, const string &wrapper);
+	void RequireSchemaCreate(SchemaCatalogEntry &schema);
+	void RequireTypeUsage(optional_ptr<const LogicalDependencyList> dependencies);
+	void AssignOwner(Permissions &permissions, Catalog &catalog, CatalogType objtype,
+	                 optional_ptr<SchemaCatalogEntry> schema, idx_t owner);
 
 	void BeginSubqueryBind(Binder &parent, ExpressionBinder &binder);
 	//! The innermost enclosing scope
@@ -541,6 +553,7 @@ public:
 	                                           TableIndex table_index = TableIndex());
 
 	void SetSearchPath(Catalog &catalog, const Identifier &schema);
+	void SetSearchPath(Catalog &catalog, const Identifier &schema, const vector<NameBinding> &bindings);
 
 	void BindDefaultValue(const ColumnDefinition &column, vector<unique_ptr<Expression>> &bound_defaults,
 	                      const SchemaCatalogEntry &schema);
@@ -804,6 +817,7 @@ private:
 
 	vector<CatalogSearchEntry> GetSearchPath(Catalog &catalog, const Identifier &schema_name,
 	                                         bool default_schema_precedence = false);
+	vector<CatalogSearchEntry> GetBodySearchPath(Catalog &catalog, const Identifier &schema_name);
 
 	BoundStatement BindSelectNode(SelectNode &statement, BoundStatement from_table);
 

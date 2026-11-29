@@ -119,13 +119,15 @@ int32_t TransformOptionBool(ParseResult &option_list, idx_t bool_child) {
 	return StringUtil::Upper(kw.keyword) == "TRUE" ? 1 : 0;
 }
 
-// LIST(Grantee) -> CHOICE -> 'PUBLIC' keyword / LIST(ColId).
 string TransformGrantee(PEGTransformer &transformer, ParseResult &grantee_list) {
 	auto &chosen = grantee_list.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
 	if (chosen.type == ParseResultType::KEYWORD) {
 		return "public";
 	}
-	return transformer.Transform<string>(chosen);
+	if (chosen.Name() == "GroupGrantee") {
+		return PEGTransformerFactory::OwnerRoleName(transformer, chosen.Cast<ListParseResult>().GetChild(1));
+	}
+	return PEGTransformerFactory::OwnerRoleName(transformer, chosen);
 }
 
 // Optional DropBehavior? ('CASCADE' / 'RESTRICT') at `child`. True iff CASCADE.
@@ -160,12 +162,15 @@ string TransformGrantedBy(PEGTransformer &transformer, ParseResult &list, idx_t 
 		return string();
 	}
 	// LIST(GrantedBy): 0:'GRANTED' 1:'BY' 2:ColId
-	return TransformColIdName(transformer, opt.GetResult().Cast<ListParseResult>().GetChild(2));
+	return PEGTransformerFactory::OwnerRoleName(transformer, opt.GetResult().Cast<ListParseResult>().GetChild(2));
 }
 
 CatalogType GrantObjectType(const string &keyword) {
-	if (keyword == "TABLE" || keyword == "VIEW" || keyword == "TABLES") {
+	if (keyword == "TABLE" || keyword == "TABLES") {
 		return CatalogType::TABLE_ENTRY;
+	}
+	if (keyword == "VIEW") {
+		return CatalogType::VIEW_ENTRY;
 	}
 	if (keyword == "SEQUENCE" || keyword == "SEQUENCES") {
 		return CatalogType::SEQUENCE_ENTRY;
@@ -186,16 +191,47 @@ CatalogType GrantObjectType(const string &keyword) {
 	if (keyword == "JOB") {
 		return CatalogType::JOB_ENTRY;
 	}
-	if (keyword == "FOREIGN SERVER") {
+	if (keyword == "FOREIGN SERVER" || keyword == "SERVER") {
 		return CatalogType::FOREIGN_SERVER_ENTRY;
 	}
 	if (keyword == "TABLESPACE") {
 		return CatalogType::TABLESPACE_ENTRY;
 	}
+	if (keyword == "FOREIGN DATA WRAPPER") {
+		return CatalogType::FOREIGN_DATA_WRAPPER_ENTRY;
+	}
+	if (keyword == "TEXT SEARCH DICTIONARY") {
+		return CatalogType::TOKENIZER_ENTRY;
+	}
 	throw ParserException("unrecognized privilege object type %s", keyword);
 }
 
+string ObjectTypeKeyword(ParseResult &objtype) {
+	auto &chosen = objtype.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+	if (chosen.type == ParseResultType::KEYWORD) {
+		return StringUtil::Upper(chosen.Cast<KeywordParseResult>().keyword);
+	}
+	vector<string> words;
+	for (auto &child : chosen.Cast<ListParseResult>().GetChildren()) {
+		words.push_back(StringUtil::Upper(child.get().Cast<KeywordParseResult>().keyword));
+	}
+	return StringUtil::Join(words, " ");
+}
+
+void SetObjectTarget(AlterPermissionsInfo &info, CatalogType type, QualifiedName name) {
+	info.entry_catalog_type = type;
+	if (type == CatalogType::DATABASE_ENTRY) {
+		info.SetQualifiedName(Identifier(), Identifier(), name.Name());
+	} else {
+		info.SetQualifiedName(std::move(name));
+	}
+}
+
 } // namespace
+
+string PEGTransformerFactory::OwnerRoleName(PEGTransformer &transformer, ParseResult &spec) {
+	return TransformOwnerRoleSpec(transformer, spec).GetIdentifierName();
+}
 
 void PEGTransformerFactory::CollectConfigClause(PEGTransformer &transformer, ParseResult &config,
                                                 vector<string> &set_config, vector<string> &reset_config,
@@ -393,7 +429,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterRoleStatement(PEGT
                                                                             ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
 	// 0:'ALTER' 1:RoleOrUser 2:ColId 3:(AlterRoleRename / AlterRoleConfig / AlterRoleOptionList)
-	auto name = TransformColIdName(transformer, list_pr.GetChild(2));
+	auto name = OwnerRoleName(transformer, list_pr.GetChild(2));
 	auto &chosen = list_pr.GetChild(3).Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
 
 	auto info = make_uniq<AlterRoleInfo>(Identifier(name));
@@ -488,20 +524,51 @@ Identifier PEGTransformerFactory::TransformOwnerRoleSpec(PEGTransformer &transfo
 	return transformer.Transform<Identifier>(role);
 }
 
-// ALTER <objtype> name OWNER TO role
-//   -> PRAGMA serenedb_alter_owner('objtype', 'name', 'new_owner')
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterOwnerStatement(PEGTransformer &transformer,
                                                                              ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
-	// 0:'ALTER' 1:OwnerObjectType 2:QualifiedName 3:'OWNER' 4:'TO' 5:OwnerRoleSpec
-	// OwnerObjectType is a rule wrapping a CHOICE of keywords; child 0 of its
-	// LIST is the CHOICE (mirrors LoginOption handling above).
-	auto &obj_kw =
-	    list_pr.GetChild(1).Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult().Cast<KeywordParseResult>();
-	auto info = make_uniq<AlterPermissionsInfo>(GrantObjectType(StringUtil::Upper(obj_kw.keyword)),
-	                                            transformer.Transform<QualifiedName>(list_pr.GetChild(2)));
-	info->new_owner = TransformOwnerRoleSpec(transformer, list_pr.GetChild(5)).GetIdentifierName();
+	auto &target =
+	    list_pr.GetChild(1).Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult().Cast<ListParseResult>();
+	auto info = make_uniq<AlterPermissionsInfo>(CatalogType::INVALID, QualifiedName());
+	if (target.Name() == "OwnerRoutineTarget") {
+		const auto kind = ObjectTypeKeyword(target.GetChild(0));
+		SetObjectTarget(*info, CatalogType::MACRO_ENTRY,
+		                transformer.Transform<QualifiedName>(target.Child<ListParseResult>(1).GetChild(0)));
+		info->include_functions = kind != "PROCEDURE";
+		info->include_procedures = kind != "FUNCTION";
+	} else {
+		SetObjectTarget(*info, GrantObjectType(ObjectTypeKeyword(target.GetChild(0))),
+		                transformer.Transform<QualifiedName>(target.GetChild(1)));
+	}
 
+	info->new_owner = OwnerRoleName(transformer, list_pr.GetChild(4));
+
+	auto result = make_uniq<AlterStatement>();
+	result->info = std::move(info);
+	return std::move(result);
+}
+
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformReassignOwnedStatement(PEGTransformer &transformer,
+                                                                                ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto info = make_uniq<ReassignOwnedInfo>();
+	for (auto &role : ExtractParseResultsFromList(list_pr.GetChild(3))) {
+		info->roles.push_back(OwnerRoleName(transformer, role.get()));
+	}
+	info->new_owner = OwnerRoleName(transformer, list_pr.GetChild(5));
+	auto result = make_uniq<AlterStatement>();
+	result->info = std::move(info);
+	return std::move(result);
+}
+
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformDropOwnedStatement(PEGTransformer &transformer,
+                                                                            ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto info = make_uniq<DropOwnedInfo>();
+	for (auto &role : ExtractParseResultsFromList(list_pr.GetChild(3))) {
+		info->roles.push_back(OwnerRoleName(transformer, role.get()));
+	}
+	transformer.TransformOptional<bool>(list_pr, 4, info->cascade);
 	auto result = make_uniq<AlterStatement>();
 	result->info = std::move(info);
 	return std::move(result);
@@ -553,12 +620,13 @@ static void TransformPrivilegeList(PEGTransformer &transformer, ParseResult &pri
 	}
 }
 
-static void TransformGrantTarget(PEGTransformer &transformer, ParseResult &target_choice_holder,
-                                 AlterPermissionsInfo &info) {
+static vector<QualifiedName> TransformGrantTarget(PEGTransformer &transformer, ParseResult &target_choice_holder,
+                                                  AlterPermissionsInfo &info) {
 	auto &chosen = target_choice_holder.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+	auto &target = chosen.Cast<ListParseResult>();
+	vector<QualifiedName> names;
 	if (chosen.Name() == "GrantAllInSchema") {
-		auto &all = chosen.Cast<ListParseResult>();
-		auto kind = StringUtil::Upper(all.GetChild(1)
+		auto kind = StringUtil::Upper(target.GetChild(1)
 		                                  .Cast<ListParseResult>()
 		                                  .Child<ChoiceParseResult>(0)
 		                                  .GetResult()
@@ -570,87 +638,84 @@ static void TransformGrantTarget(PEGTransformer &transformer, ParseResult &targe
 			info.entry_catalog_type = CatalogType::SEQUENCE_ENTRY;
 		} else {
 			info.entry_catalog_type = CatalogType::MACRO_ENTRY;
+			info.include_functions = kind != "PROCEDURES";
+			info.include_procedures = kind != "FUNCTIONS";
 		}
-		auto schema = transformer.Transform<QualifiedName>(all.GetChild(4));
-		info.SetQualifiedName(schema.Schema(), schema.Name(), Identifier());
 		info.all_in_schema = true;
-		return;
+		for (auto &schema_ref : PEGTransformerFactory::ExtractParseResultsFromList(target.GetChild(4))) {
+			auto schema = transformer.Transform<QualifiedName>(schema_ref.get());
+			names.emplace_back(schema.Schema(), schema.Name(), Identifier());
+		}
+		return names;
 	}
 	if (chosen.Name() == "GrantFunctionTarget") {
-		// 0:GrantRoutineKind 1:QualifiedName 2:FuncArgSignature?
 		info.entry_catalog_type = CatalogType::MACRO_ENTRY;
-		info.SetQualifiedName(transformer.Transform<QualifiedName>(chosen.Cast<ListParseResult>().GetChild(1)));
-		return;
-	}
-	// GrantNamedTarget: 0:GrantObjType? 1:QualifiedName
-	auto &named = chosen.Cast<ListParseResult>();
-	string objtype = "TABLE";
-	auto &objtype_opt = named.Child<OptionalParseResult>(0);
-	if (objtype_opt.HasResult()) {
-		auto &chosen = objtype_opt.GetResult().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
-		if (chosen.type == ParseResultType::KEYWORD) {
-			objtype = StringUtil::Upper(chosen.Cast<KeywordParseResult>().keyword);
-		} else {
-			// A multi-keyword object type (e.g. FOREIGN SERVER) is a rule whose
-			// body is a keyword sequence; join them into one space-separated word.
-			vector<string> words;
-			for (auto &child : chosen.Cast<ListParseResult>().GetChildren()) {
-				words.push_back(StringUtil::Upper(child.get().Cast<KeywordParseResult>().keyword));
-			}
-			objtype = StringUtil::Join(words, " ");
+		for (auto &routine : PEGTransformerFactory::ExtractParseResultsFromList(target.GetChild(1))) {
+			names.push_back(transformer.Transform<QualifiedName>(routine.get().Cast<ListParseResult>().GetChild(0)));
 		}
+		return names;
 	}
-	info.entry_catalog_type = GrantObjectType(objtype);
-	auto name = transformer.Transform<QualifiedName>(named.GetChild(1));
-	if (info.entry_catalog_type == CatalogType::DATABASE_ENTRY) {
-		info.SetQualifiedName(Identifier(), Identifier(), name.Name());
-	} else {
-		info.SetQualifiedName(std::move(name));
+	auto &objtype_opt = target.Child<OptionalParseResult>(0);
+	info.entry_catalog_type =
+	    GrantObjectType(objtype_opt.HasResult() ? ObjectTypeKeyword(objtype_opt.GetResult()) : "TABLE");
+	for (auto &name : PEGTransformerFactory::ExtractParseResultsFromList(target.GetChild(1))) {
+		names.push_back(transformer.Transform<QualifiedName>(name.get()));
 	}
+	return names;
 }
 
-// Children from `privs_child`: 0:PrivilegeList 1:'ON' 2:GrantTarget 3:TO/FROM
-// 4:Grantee 5:WithGrantOption?/DropBehavior? 6:GrantedBy?
+static unique_ptr<SQLStatement> SingleOrMulti(unique_ptr<MultiStatement> statements) {
+	if (statements->statements.size() == 1) {
+		return std::move(statements->statements[0]);
+	}
+	return std::move(statements);
+}
+
 static unique_ptr<SQLStatement> BuildGrantTable(PEGTransformer &transformer, ListParseResult &list_pr, bool revoke,
                                                 idx_t privs_child, bool option_only) {
-	auto info = make_uniq<AlterPermissionsInfo>(CatalogType::INVALID, QualifiedName());
-	TransformGrantTarget(transformer, list_pr.GetChild(privs_child + 2), *info);
-	TransformPrivilegeList(transformer, list_pr.GetChild(privs_child), *info);
-	info->grantee = TransformGrantee(transformer, list_pr.GetChild(privs_child + 4));
-	info->revoke = revoke;
-	info->option_only = option_only;
+	AlterPermissionsInfo info(CatalogType::INVALID, QualifiedName());
+	auto targets = TransformGrantTarget(transformer, list_pr.GetChild(privs_child + 2), info);
+	TransformPrivilegeList(transformer, list_pr.GetChild(privs_child), info);
+	info.revoke = revoke;
+	info.option_only = option_only;
 
 	// GRANT: WithGrantOption? at +5, GrantedBy? at +6.
 	// REVOKE table: GrantedBy? at +5, DropBehavior? at +6.
 	if (revoke) {
-		info->granted_by = TransformGrantedBy(transformer, list_pr, privs_child + 5);
-		info->cascade = TransformCascade(list_pr, privs_child + 6);
+		info.granted_by = TransformGrantedBy(transformer, list_pr, privs_child + 5);
+		info.cascade = TransformCascade(list_pr, privs_child + 6);
 	} else {
-		info->with_grant_option = list_pr.Child<OptionalParseResult>(privs_child + 5).HasResult();
-		info->granted_by = TransformGrantedBy(transformer, list_pr, privs_child + 6);
+		info.with_grant_option = list_pr.Child<OptionalParseResult>(privs_child + 5).HasResult();
+		info.granted_by = TransformGrantedBy(transformer, list_pr, privs_child + 6);
 	}
 
-	auto result = make_uniq<AlterStatement>();
-	result->info = std::move(info);
-	return std::move(result);
+	auto statements = make_uniq<MultiStatement>();
+	for (auto &target : targets) {
+		for (auto &grantee : PEGTransformerFactory::ExtractParseResultsFromList(list_pr.GetChild(privs_child + 4))) {
+			auto alter = info.Copy();
+			auto &permissions = alter->Cast<AlterPermissionsInfo>();
+			SetObjectTarget(permissions, info.entry_catalog_type, target);
+			permissions.grantee = TransformGrantee(transformer, grantee.get());
+			PEGTransformerFactory::AddToMultiStatement(statements, std::move(alter));
+		}
+	}
+	return SingleOrMulti(std::move(statements));
 }
 
-// Build a serenedb_grant_role pragma. `option_only` marks REVOKE ADMIN OPTION
-// FOR (keep the membership edge, drop only its admin option).
-static unique_ptr<SQLStatement> BuildGrantRole(PEGTransformer &transformer, ListParseResult &list_pr, bool revoke,
-                                               bool option_only, idx_t opts_child) {
-	auto info = make_uniq<AlterRoleInfo>(Identifier(TransformColIdName(transformer, list_pr.GetChild(2))));
-	info->grant_role = TransformColIdName(transformer, list_pr.GetChild(0));
-	info->revoke = revoke;
-	info->option_only = option_only;
-
-	// Per-edge options, tri-state (-1 unspecified / 0 false / 1 true). REVOKE has
-	// no option list. ADMIN OPTION FOR forces admin := 0.
-	if (option_only) {
-		info->admin_option = 0;
+static unique_ptr<SQLStatement> BuildGrantRole(PEGTransformer &transformer, ListParseResult &list_pr, idx_t roles_child,
+                                               bool revoke, const string &option) {
+	AlterRoleInfo info {Identifier()};
+	info.revoke = revoke;
+	info.option_only = !option.empty();
+	if (option == "ADMIN") {
+		info.admin_option = 0;
+	} else if (option == "INHERIT") {
+		info.inherit_option = 0;
+	} else if (option == "SET") {
+		info.set_option = 0;
 	}
 	if (!revoke) {
-		auto &opts_opt = list_pr.Child<OptionalParseResult>(opts_child);
+		auto &opts_opt = list_pr.Child<OptionalParseResult>(roles_child + 3);
 		if (opts_opt.HasResult()) {
 			// LIST(MemberOptionList): 0:'WITH' 1:List(MemberOption). Flatten the
 			// List into its MemberOption elements (each a CHOICE of the 3 forms).
@@ -662,19 +727,28 @@ static unique_ptr<SQLStatement> BuildGrantRole(PEGTransformer &transformer, List
 					v = 1; // bare 'WITH ADMIN OPTION' / 'WITH INHERIT' means TRUE
 				}
 				if (chosen.Name() == "AdminOption") {
-					info->admin_option = NumericCast<int8_t>(v);
+					info.admin_option = NumericCast<int8_t>(v);
 				} else if (chosen.Name() == "InheritMemberOption") {
-					info->inherit_option = NumericCast<int8_t>(v);
+					info.inherit_option = NumericCast<int8_t>(v);
 				} else {
-					info->set_option = NumericCast<int8_t>(v);
+					info.set_option = NumericCast<int8_t>(v);
 				}
 			}
 		}
 	}
 
-	auto result = make_uniq<AlterStatement>();
-	result->info = std::move(info);
-	return std::move(result);
+	auto statements = make_uniq<MultiStatement>();
+	for (auto &role : PEGTransformerFactory::ExtractParseResultsFromList(list_pr.GetChild(roles_child))) {
+		for (auto &member : PEGTransformerFactory::ExtractParseResultsFromList(list_pr.GetChild(roles_child + 2))) {
+			auto alter = info.Copy();
+			auto &membership = alter->Cast<AlterRoleInfo>();
+			membership.SetQualifiedName(Identifier(), Identifier(),
+			                            Identifier(PEGTransformerFactory::OwnerRoleName(transformer, member.get())));
+			membership.grant_role = TransformColIdName(transformer, role.get());
+			PEGTransformerFactory::AddToMultiStatement(statements, std::move(alter));
+		}
+	}
+	return SingleOrMulti(std::move(statements));
 }
 
 // Shared body for GRANT/REVOKE. `revoke` selects the direction; `inner` is the
@@ -694,24 +768,13 @@ static unique_ptr<SQLStatement> BuildGrant(PEGTransformer &transformer, ChoicePa
 		return BuildGrantTable(transformer, form.Cast<ListParseResult>(), /*revoke=*/true, /*privs_child=*/3,
 		                       /*option_only=*/true);
 	}
-	// REVOKE ADMIN OPTION FOR <role> FROM <member>: 0:'ADMIN' 1:'OPTION' 2:'FOR'
-	// 3:ColId(role) 4:'FROM' 5:ColId(member) 6:DropBehavior?. Reuse the role
-	// builder by viewing children 3.. as role/from/member.
 	if (form.Name() == "RevokeAdminOptionFor") {
-		auto &list_pr = form.Cast<ListParseResult>();
-		auto info = make_uniq<AlterRoleInfo>(Identifier(TransformColIdName(transformer, list_pr.GetChild(5))));
-		info->grant_role = TransformColIdName(transformer, list_pr.GetChild(3));
-		info->revoke = true;
-		info->option_only = true;
-		info->admin_option = 0;
-		auto result = make_uniq<AlterStatement>();
-		result->info = std::move(info);
-		return std::move(result);
+		auto &option = form.Cast<ListParseResult>().Child<ListParseResult>(0).Child<ChoiceParseResult>(0).GetResult();
+		return BuildGrantRole(transformer, form.Cast<ListParseResult>(), 3, true,
+		                      StringUtil::Upper(option.Cast<KeywordParseResult>().keyword));
 	}
 
-	// GrantRoleMembership / RevokeRoleMembership: 0:role 2:member, options at 3.
-	return BuildGrantRole(transformer, form.Cast<ListParseResult>(), revoke, /*option_only=*/false,
-	                      /*opts_child=*/3);
+	return BuildGrantRole(transformer, form.Cast<ListParseResult>(), 0, revoke, string());
 }
 
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformGrantStatement(PEGTransformer &transformer,
@@ -735,22 +798,27 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterDefaultPrivilegesS
 	auto &list_pr = parse_result.Cast<ListParseResult>();
 	// 0:'ALTER' 1:'DEFAULT' 2:'PRIVILEGES' 3:DefaultPrivForRole? 4:DefaultPrivInSchema?
 	// 5:DefaultPrivAction
-	auto info = make_uniq<AlterPermissionsInfo>(CatalogType::DATABASE_ENTRY, QualifiedName());
+	AlterPermissionsInfo info(CatalogType::DATABASE_ENTRY, QualifiedName());
+	vector<string> for_roles {string()};
 	if (auto &for_opt = list_pr.Child<OptionalParseResult>(3); for_opt.HasResult()) {
-		// LIST(DefaultPrivForRole): 0:'FOR' 1:RoleOrUser 2:List(ColId)
-		auto &for_role_pr = for_opt.GetResult().Cast<ListParseResult>();
-		info->for_role = TransformColIdName(
-		    transformer, PEGTransformerFactory::ExtractParseResultsFromList(for_role_pr.GetChild(2))[0].get());
+		for_roles.clear();
+		for (auto &role : PEGTransformerFactory::ExtractParseResultsFromList(
+		         for_opt.GetResult().Cast<ListParseResult>().GetChild(2))) {
+			for_roles.push_back(OwnerRoleName(transformer, role.get()));
+		}
 	}
+	vector<string> schemas {string()};
 	if (auto &schema_opt = list_pr.Child<OptionalParseResult>(4); schema_opt.HasResult()) {
 		// LIST(DefaultPrivInSchema): 0:'IN' 1:'SCHEMA' 2:List(QualifiedName)
-		auto &schema_pr = schema_opt.GetResult().Cast<ListParseResult>();
-		info->default_schema = QualifiedTableName(
-		    transformer, PEGTransformerFactory::ExtractParseResultsFromList(schema_pr.GetChild(2))[0].get());
+		schemas.clear();
+		for (auto &schema : PEGTransformerFactory::ExtractParseResultsFromList(
+		         schema_opt.GetResult().Cast<ListParseResult>().GetChild(2))) {
+			schemas.push_back(QualifiedTableName(transformer, schema.get()));
+		}
 	}
 
 	auto &action = list_pr.GetChild(5).Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
-	info->revoke = action.Name() == "DefaultPrivRevoke";
+	info.revoke = action.Name() == "DefaultPrivRevoke";
 	auto &g = action.Cast<ListParseResult>();
 	const auto objtype_of = [&](idx_t child) {
 		auto &kw = g.GetChild(child)
@@ -760,26 +828,34 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterDefaultPrivilegesS
 		               .Cast<KeywordParseResult>();
 		return GrantObjectType(StringUtil::Upper(kw.keyword));
 	};
-	if (!info->revoke) {
-		// DefaultPrivGrant: 0:'GRANT' 1:PrivilegeList 2:'ON' 3:DefaultPrivObjType
-		// 4:'TO' 5:Grantee 6:WithGrantOption?
-		info->default_objtype = objtype_of(3);
-		TransformPrivilegeList(transformer, g.GetChild(1), *info);
-		info->grantee = TransformGrantee(transformer, g.GetChild(5));
-		info->with_grant_option = g.Child<OptionalParseResult>(6).HasResult();
+	idx_t grantees_child;
+	if (!info.revoke) {
+		info.default_objtype = objtype_of(3);
+		TransformPrivilegeList(transformer, g.GetChild(1), info);
+		grantees_child = 5;
+		info.with_grant_option = g.Child<OptionalParseResult>(6).HasResult();
 	} else {
-		// DefaultPrivRevoke: 0:'REVOKE' 1:DefaultPrivRevokeGrantOpt? 2:PrivilegeList
-		// 3:'ON' 4:DefaultPrivObjType 5:'FROM' 6:Grantee 7:DropBehavior?
-		info->option_only = g.Child<OptionalParseResult>(1).HasResult();
-		info->default_objtype = objtype_of(4);
-		TransformPrivilegeList(transformer, g.GetChild(2), *info);
-		info->grantee = TransformGrantee(transformer, g.GetChild(6));
-		info->cascade = TransformCascade(g, 7);
+		info.option_only = g.Child<OptionalParseResult>(1).HasResult();
+		info.default_objtype = objtype_of(4);
+		TransformPrivilegeList(transformer, g.GetChild(2), info);
+		grantees_child = 6;
+		info.cascade = TransformCascade(g, 7);
 	}
 
-	auto result = make_uniq<AlterStatement>();
-	result->info = std::move(info);
-	return std::move(result);
+	auto statements = make_uniq<MultiStatement>();
+	for (auto &for_role : for_roles) {
+		for (auto &schema : schemas) {
+			for (auto &grantee : PEGTransformerFactory::ExtractParseResultsFromList(g.GetChild(grantees_child))) {
+				auto alter = info.Copy();
+				auto &defaults = alter->Cast<AlterPermissionsInfo>();
+				defaults.for_role = for_role;
+				defaults.default_schema = schema;
+				defaults.grantee = TransformGrantee(transformer, grantee.get());
+				PEGTransformerFactory::AddToMultiStatement(statements, std::move(alter));
+			}
+		}
+	}
+	return SingleOrMulti(std::move(statements));
 }
 
 } // namespace duckdb

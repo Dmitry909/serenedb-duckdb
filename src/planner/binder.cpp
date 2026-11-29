@@ -4,6 +4,8 @@
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/catalog/dependency_manager.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/common/enums/cte_materialize.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
@@ -11,10 +13,11 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/stack_depth.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
-#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -36,6 +39,8 @@
 #include "duckdb/planner/query_node/list.hpp"
 #include "duckdb/planner/tableref/list.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/storage_info.hpp"
+#include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/common/types/uuid.hpp"
 
 #include <algorithm>
@@ -380,6 +385,156 @@ void Binder::RequireOwner(CatalogEntry &entry) {
 	}
 }
 
+optional_ptr<CatalogEntry> Binder::ClusterEntry(CatalogType type, const Identifier &name) {
+	auto &cluster_catalog = DBConfig::GetConfig(context).cluster_catalog;
+	if (cluster_catalog.empty()) {
+		return nullptr;
+	}
+	auto &cluster = Catalog::GetCatalog(context, cluster_catalog).Cast<DuckCatalog>();
+	return cluster.GetCatalogSet(type).GetEntry(cluster.GetCatalogTransaction(context), name);
+}
+
+QualifiedName Binder::ClusterName(const QualifiedName &name) {
+	auto &cluster_catalog = DBConfig::GetConfig(context).cluster_catalog;
+	if (cluster_catalog.empty()) {
+		return name;
+	}
+	return QualifiedName(cluster_catalog, Identifier(), name.Name());
+}
+
+idx_t Binder::RoleId(const Identifier &name) {
+	auto role = ClusterEntry(CatalogType::ROLE_ENTRY, name);
+	if (!role) {
+		throw CatalogException(unordered_map<string, string> {{"type", "Role"}},
+		                       StringUtil::Format("role \"%s\" does not exist", name.GetIdentifierName()));
+	}
+	return role->oid;
+}
+
+optional_idx Binder::RoleSpecKeyword(const string &name) {
+	if (name == "CURRENT_USER" || name == "CURRENT_ROLE") {
+		return context.principal_role;
+	}
+	if (name == "SESSION_USER") {
+		return context.session_role;
+	}
+	return optional_idx();
+}
+
+idx_t Binder::RoleSpecId(const string &name) {
+	const auto keyword = RoleSpecKeyword(name);
+	return keyword.IsValid() ? keyword.GetIndex() : RoleId(Identifier(name));
+}
+
+string Binder::RoleName(idx_t role) {
+	string result;
+	auto &cluster_catalog = DBConfig::GetConfig(context).cluster_catalog;
+	if (cluster_catalog.empty()) {
+		return result;
+	}
+	auto &cluster = Catalog::GetCatalog(context, cluster_catalog).Cast<DuckCatalog>();
+	cluster.GetCatalogSet(CatalogType::ROLE_ENTRY)
+	    .Scan(cluster.GetCatalogTransaction(context), [&](CatalogEntry &entry) {
+		    if (entry.oid == role) {
+			    result = entry.name.GetIdentifierName();
+		    }
+	    });
+	return result;
+}
+
+static bool StoresPermissions(Catalog &catalog) {
+	return !catalog.IsDuckCatalog() || catalog.GetAttached().IsTemporary() ||
+	       IsSereneDBStorageVersion(catalog.GetAttached().GetStorageManager().GetStorageVersion());
+}
+
+void Binder::AssignOwner(Permissions &permissions, Catalog &catalog, CatalogType objtype,
+                         optional_ptr<SchemaCatalogEntry> schema, idx_t owner) {
+	if (!StoresPermissions(catalog)) {
+		return;
+	}
+	auto database = ClusterEntry(CatalogType::DATABASE_ENTRY, catalog.GetName());
+	permissions.AssignOwner(owner, objtype, database ? &database->permissions : nullptr,
+	                        schema ? optional_idx(schema->oid) : optional_idx());
+}
+
+void Binder::RequireDatabasePrivilege(const Identifier &database, AclMode need) {
+	if (!principal) {
+		return;
+	}
+	auto entry = ClusterEntry(CatalogType::DATABASE_ENTRY, database);
+	if (entry && !principal->Can(CatalogType::DATABASE_ENTRY, entry->permissions, need)) {
+		ThrowPermissionDenied(*entry);
+	}
+}
+
+void Binder::RequireForeignDataWrapperUsage(const RoleAccess &role, const Identifier &database, const string &wrapper) {
+	auto &found = DBConfig::GetConfig(context).GetForeignDataWrapper(wrapper);
+	if (role.Owns(found.owner)) {
+		return;
+	}
+	auto entry = ClusterEntry(CatalogType::DATABASE_ENTRY, database);
+	if (!entry ||
+	    (role.HeldModes(entry->permissions.ForeignDataWrapperAcl(found.oid)) & AclMode::Usage) == AclMode::NoRights) {
+		throw PermissionException("permission denied for foreign-data wrapper %s", wrapper);
+	}
+}
+
+void Binder::RequireSchemaCreate(SchemaCatalogEntry &schema) {
+	if (!principal) {
+		return;
+	}
+	if (schema.ParentCatalog().GetAttached().IsTemporary()) {
+		auto &database = ClientData::Get(context).default_database;
+		auto entry = ClusterEntry(CatalogType::DATABASE_ENTRY, database);
+		if (entry && !principal->Can(CatalogType::DATABASE_ENTRY, entry->permissions, AclMode::CreateTemp)) {
+			throw PermissionException("permission denied to create temporary tables in database \"%s\"",
+			                          database.GetIdentifierName());
+		}
+		return;
+	}
+	if (!principal->Can(CatalogType::SCHEMA_ENTRY, schema.permissions, AclMode::Create)) {
+		ThrowPermissionDenied(schema);
+	}
+}
+
+void Binder::RequireTypeUsage(optional_ptr<const LogicalDependencyList> dependencies) {
+	if (!principal) {
+		return;
+	}
+	reference_set_t<const CatalogEntry> checked;
+	auto check = [&](const CatalogEntry &entry) {
+		if (entry.type != CatalogType::TYPE_ENTRY || IsUnowned(entry) || !checked.insert(entry).second) {
+			return;
+		}
+		if (!principal->Can(entry.type, entry.permissions, AclMode::Usage)) {
+			ThrowPermissionDenied(entry);
+		}
+	};
+	if (dependencies) {
+		for (auto &dependency : dependencies->Set()) {
+			if (dependency.entry.type != CatalogType::TYPE_ENTRY) {
+				continue;
+			}
+			auto &catalog = Catalog::GetCatalog(context, dependency.catalog);
+			auto dependency_manager = catalog.GetDependencyManager();
+			auto entry = dependency_manager
+			                 ? dependency_manager->LookupEntry(catalog.GetCatalogTransaction(context), dependency)
+			                 : Catalog::GetEntry(context,
+			                                     EntryLookupInfo(CatalogType::TYPE_ENTRY,
+			                                                     QualifiedName::FromCatalogSchema(
+			                                                         dependency.catalog, dependency.entry.schema_path,
+			                                                         dependency.entry.name)),
+			                                     OnEntryNotFound::RETURN_NULL);
+			if (entry) {
+				check(*entry);
+			}
+		}
+	}
+	for (auto entry : GetStatementProperties().resolved_entries) {
+		check(*entry);
+	}
+}
+
 void Binder::CheckStatementKind(SQLStatement &statement) {
 	if (!principal || principal->is_superuser) {
 		return;
@@ -440,9 +595,8 @@ void Binder::CheckStatementKind(SQLStatement &statement) {
 
 void Binder::CheckTableReads() {
 	for (auto &read : global_binder_state->column_reads) {
-		if (!read->referenced &&
-		    !read->principal.CanAnyColumn(read->table.permissions, AclMode::Select, read->table.GetColumns())) {
-			ThrowPermissionDenied(read->table);
+		if (!read->referenced && !read->CanReadAny()) {
+			ThrowPermissionDenied(read->entry);
 		}
 	}
 }

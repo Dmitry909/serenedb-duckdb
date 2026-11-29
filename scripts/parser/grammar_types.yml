@@ -74,6 +74,8 @@ SQLStatement:
     - UnlistenStatement
     - CreateRoleStatement
     - DropRoleStatement
+    - ReassignOwnedStatement
+    - DropOwnedStatement
     - AlterRoleStatement
     - AlterOwnerStatement
     - AlterDefaultPrivilegesStatement
@@ -1174,6 +1176,8 @@ String:
   rules:
     - StringLiteral
     - DropOrSet
+    - CreateDatabaseOwner
+    - DatabaseOwnerName
     - TriggerFireMode
     - ReplicaFireMode
     - AlwaysFireMode
@@ -2141,7 +2145,13 @@ excluded_rules:
   - AlterRoleOption
   - ConnLimitOption
   - ValidUntilOption
+  - OwnerTarget
+  - GrantRoutineKind
+  - OwnerRoutineTarget
+  - OwnerNamedTarget
   - OwnerRoleSpec
+  - GroupGrantee
+  - MemberOptionName
   - DefaultPrivForRole
   - DefaultPrivInSchema
   - DefaultPrivAction
@@ -2156,6 +2166,7 @@ excluded_rules:
   - GrantTarget
   - GrantAllInSchema
   - GrantFunctionTarget
+  - RoutineSignature
   - FuncArgSignature
   - FuncArg
   - GrantNamedTarget
@@ -2169,6 +2180,7 @@ excluded_rules:
   - PolicyRename
   - PolicyAlterClauses
   - PolicyToRoles
+  - PolicyRole
   - PolicyUsing
   - PolicyCheck
   - PrivilegeList
