@@ -13,7 +13,11 @@ ReturnMacroBody <- 'RETURN' Expression
 MacroDefinitionBody <- TableMacroDefinition / ScalarMacroDefinition
 
 MacroParameters <- List(MacroParameter)
-MacroParameter <- NamedParameter / SimpleParameter
+MacroParameter <- NamedParameter / DefaultParameter / ModeParameter / SimpleParameter
+DefaultParameter <- ParameterSignature ParameterDefault Expression
+ParameterSignature <- ModeParameter / SimpleParameter
+ParameterDefault <- 'DEFAULT' / '='
+ModeParameter <- FuncArgMode TypeFuncName Type?
 SimpleParameter <- TypeFuncName Type?
 
 ScalarMacroDefinition <- Expression
@@ -21,7 +25,7 @@ TableMacroDefinition <- 'TABLE' SelectStatementInternal
 
 FunctionDecorator <- ReturnsClause / VolatilityKeyword / StrictClause / LanguageClause / SecurityClause / CostClause / RowsClause / ParallelClause / LeakproofClause
 
-ReturnsClause <- 'RETURNS' (ReturnsTable / ReturnsNull / Type)
+ReturnsClause <- 'RETURNS' (ReturnsTable / ReturnsNull / SetofType / Type)
 ReturnsTable <- 'TABLE' Parens(List(ColIdType))
 ReturnsNull <- 'NULL' 'ON' 'NULL' 'INPUT'
 VolatilityKeyword <- 'IMMUTABLE' / 'STABLE' / 'VOLATILE'
