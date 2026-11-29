@@ -2358,6 +2358,21 @@ TEST_CASE("A read-ahead window asks nothing where its reader says it landed, and
 	REQUIRE(mapped->Warm(40 * BLOCK, InputFile::HINT_CHUNK) == 0);
 }
 
+TEST_CASE("A read-ahead window keeps what it asked when its reader lands inside it", "[external_file_cache]") {
+	constexpr idx_t MAX = 16 * BLOCK;
+	const auto asks = [](FileRange range, idx_t offset, idx_t size) {
+		return range.offset == offset && range.size == size;
+	};
+	ReadAheadWindow window;
+	window.Arm(0, 100 * BLOCK, BLOCK);
+	REQUIRE(asks(window.Extend(0, MAX), 0, BLOCK));
+	REQUIRE(asks(window.Extend(BLOCK / 2, MAX), BLOCK, 2 * BLOCK));
+	window.Landed(2 * BLOCK);
+	REQUIRE(asks(window.Extend(2 * BLOCK, MAX), 3 * BLOCK, 4 * BLOCK));
+	window.Landed(40 * BLOCK);
+	REQUIRE(asks(window.Extend(40 * BLOCK, MAX), 40 * BLOCK, BLOCK));
+}
+
 TEST_CASE("A mapped file is read once a window at a time when the read is longer than the kernel is asked to hold",
           "[external_file_cache]") {
 	constexpr idx_t SIZE = 160ULL * 1024 * 1024;
