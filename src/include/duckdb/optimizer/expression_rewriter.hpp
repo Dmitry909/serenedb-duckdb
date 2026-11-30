@@ -32,6 +32,10 @@ public:
 public:
 	void VisitOperator(LogicalOperator &op) override;
 	void VisitExpression(unique_ptr<Expression> *expression) override;
+	void VisitOperatorWithoutDerivation(LogicalOperator &op);
+	bool DerivesFilters() const {
+		return derives_filters;
+	}
 
 	// Generates either a constant_or_null(child) expression
 	static unique_ptr<Expression> ConstantOrNull(ClientContext &context, unique_ptr<Expression> child, Value value);
@@ -74,6 +78,7 @@ private:
 	bool throws = false;
 	bool child_not_foldable = false;
 	bool not_foldable = false;
+	bool derives_filters = true;
 	unordered_map<uint16_t, RuleSet> rule_sets;
 	idx_t rule_sets_rule_count = 0;
 };

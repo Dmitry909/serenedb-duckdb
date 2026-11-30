@@ -14,6 +14,7 @@
 #include "duckdb/optimizer/rule/invoke_inlining.hpp"
 
 #include <absl/algorithm/container.h>
+#include <absl/cleanup/cleanup.h>
 #include <absl/time/clock.h>
 
 namespace duckdb {
@@ -215,6 +216,14 @@ void ExpressionRewriter::VisitOperator(LogicalOperator &op) {
 	} else {
 		VisitOperatorExpressions(op);
 	}
+}
+
+void ExpressionRewriter::VisitOperatorWithoutDerivation(LogicalOperator &op) {
+	derives_filters = false;
+	absl::Cleanup restore = [&] {
+		derives_filters = true;
+	};
+	VisitOperator(op);
 }
 
 void ExpressionRewriter::VisitExpression(unique_ptr<Expression> *expression) {
