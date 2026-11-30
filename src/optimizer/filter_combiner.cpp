@@ -1289,10 +1289,13 @@ FilterResult FilterCombiner::AddBoundComparisonFilter(Expression &expr) {
 			// add the node to the left bucket
 			left_bucket.push_back(right_expr);
 		}
+		equivalence_map.erase(right_equivalence_set);
 		// now add all constant values from the right bucket to the left bucket
 		D_ASSERT(constant_values.find(left_equivalence_set) != constant_values.end());
 		D_ASSERT(constant_values.find(right_equivalence_set) != constant_values.end());
-		auto &right_constant_bucket = constant_values.find(right_equivalence_set)->second;
+		auto right_constant_bucket = std::move(constant_values.find(right_equivalence_set)->second);
+		constant_values.erase(right_equivalence_set);
+		constant_indexes.erase(right_equivalence_set);
 		for (auto &right_constant : right_constant_bucket) {
 			if (AddConstantComparison(left_equivalence_set, right_constant) == FilterResult::UNSATISFIABLE) {
 				return FilterResult::UNSATISFIABLE;
