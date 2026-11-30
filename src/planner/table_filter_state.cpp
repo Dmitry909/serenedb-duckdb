@@ -62,16 +62,18 @@ static constexpr auto BYTE_POSITIONS = [] {
 	return positions;
 }();
 
-static idx_t MaskToSelection(const uint64_t *mask, idx_t count, sel_t *sel) {
+static idx_t CountRows(const uint64_t *mask, idx_t count) {
+	const auto words = (count + 63) / 64;
+	idx_t rows = 0;
+	for (idx_t w = 0; w < words; w++) {
+		rows += UnsafeNumericCast<idx_t>(std::popcount(mask[w]));
+	}
+	return rows;
+}
+
+static void WriteSelection(const uint64_t *mask, idx_t count, sel_t *sel) {
 	const auto words = (count + 63) / 64;
 	idx_t result_count = 0;
-	for (idx_t w = 0; w < words; w++) {
-		result_count += UnsafeNumericCast<idx_t>(std::popcount(mask[w]));
-	}
-	if (result_count == count) {
-		return count;
-	}
-	result_count = 0;
 	for (idx_t w = 0; w < words; w++) {
 		auto bits = mask[w];
 		if (UnsafeNumericCast<idx_t>(std::popcount(bits)) <= SPARSE_WORD_ROWS) {
@@ -88,7 +90,14 @@ static idx_t MaskToSelection(const uint64_t *mask, idx_t count, sel_t *sel) {
 			result_count += UnsafeNumericCast<idx_t>(std::popcount(bits & 0xFF));
 		}
 	}
-	return result_count;
+}
+
+static idx_t MaskToSelection(const uint64_t *mask, idx_t count, sel_t *sel) {
+	const auto rows = CountRows(mask, count);
+	if (rows != count) {
+		WriteSelection(mask, count, sel);
+	}
+	return rows;
 }
 
 class ConjunctionAndFilterExecutor final : public ExpressionFilterExecutor {
@@ -109,21 +118,17 @@ public:
 		if (filters_masks && !sel.IsSet() && vector.GetVectorType() == VectorType::FLAT_VECTOR &&
 		    approved_tuple_count != 0 && approved_tuple_count <= STANDARD_VECTOR_SIZE) {
 			uint64_t mask[MASK_WORDS];
-			const auto words = (approved_tuple_count + 63) / 64;
-			std::fill_n(mask, words, ~uint64_t(0));
-			for (auto rows = approved_tuple_count;
-			     child < children.size() && rows * MASKED_SHARE >= approved_tuple_count; child++) {
+			std::fill_n(mask, (approved_tuple_count + 63) / 64, ~uint64_t(0));
+			auto rows = approved_tuple_count;
+			for (; child < children.size() && rows * MASKED_SHARE >= approved_tuple_count; child++) {
 				children[child]->FilterMask(vector, approved_tuple_count, mask);
-				rows = 0;
-				for (idx_t w = 0; w < words; w++) {
-					rows += UnsafeNumericCast<idx_t>(std::popcount(mask[w]));
-				}
+				rows = CountRows(mask, approved_tuple_count);
 			}
-			if (!result_sel.IsSet()) {
-				result_sel.Initialize(STANDARD_VECTOR_SIZE);
-			}
-			const auto rows = MaskToSelection(mask, approved_tuple_count, result_sel.data());
 			if (rows != approved_tuple_count) {
+				if (!result_sel.IsSet()) {
+					result_sel.Initialize(STANDARD_VECTOR_SIZE);
+				}
+				WriteSelection(mask, approved_tuple_count, result_sel.data());
 				sel.Initialize(result_sel);
 				approved_tuple_count = rows;
 			}
