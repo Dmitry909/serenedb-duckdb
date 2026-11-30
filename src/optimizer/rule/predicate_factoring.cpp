@@ -171,16 +171,19 @@ unique_ptr<Expression> PredicateFactoringRule::Apply(LogicalOperator &op, vector
 		auto &predicates = binding_map.find(*binding_it)->second;
 		D_ASSERT(!predicates.empty());
 		if (absl::c_any_of(predicates,
-		                   [](const reference<Expression> &predicate) { return !predicate.get().IsDerivable(); })) {
+		                   [](const reference<Expression> &predicate) { return predicate.get().IsScored(); })) {
 			continue;
 		}
 
 		// Create disjunction on single-column predicates
 		if (predicates.size() == 1) {
-			derived_filter->GetChildrenMutable().push_back(predicates[0].get().Copy());
+			auto column_filter = predicates[0].get().Copy();
+			column_filter->SetRewriteGuard(RewriteGuard::DERIVED);
+			derived_filter->GetChildrenMutable().push_back(std::move(column_filter));
 			continue;
 		}
 		auto column_filter = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+		column_filter->SetRewriteGuard(RewriteGuard::DERIVED);
 		column_filter->GetChildrenMutable().reserve(predicates.size());
 		for (auto &expr : predicates) {
 			column_filter->GetChildrenMutable().push_back(expr.get().Copy());

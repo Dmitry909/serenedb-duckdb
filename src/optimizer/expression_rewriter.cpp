@@ -49,7 +49,7 @@ static bool ApplyRule(LogicalOperator &op, const vector<reference<Rule>> &rules,
 					result->SetAlias(std::move(alias));
 				}
 				if ((expr->GetRewriteGuard() == RewriteGuard::SCORED ||
-				     expr->GetRewriteGuard() == RewriteGuard::UNDERIVABLE) &&
+				     expr->GetRewriteGuard() == RewriteGuard::DERIVED) &&
 				    result->GetRewriteGuard() == RewriteGuard::NONE) {
 					result->SetRewriteGuard(expr->GetRewriteGuard());
 				}
