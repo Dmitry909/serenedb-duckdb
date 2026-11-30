@@ -5891,7 +5891,7 @@ const StringUtil::EnumStringLiteral *GetRewriteGuardValues() {
 		{ static_cast<uint32_t>(RewriteGuard::NONE), "NONE" },
 		{ static_cast<uint32_t>(RewriteGuard::SCORED), "SCORED" },
 		{ static_cast<uint32_t>(RewriteGuard::FIXED_CHILDREN), "FIXED_CHILDREN" },
-		{ static_cast<uint32_t>(RewriteGuard::UNDERIVABLE), "UNDERIVABLE" }
+		{ static_cast<uint32_t>(RewriteGuard::DERIVED), "DERIVED" }
 	};
 	return values;
 }
