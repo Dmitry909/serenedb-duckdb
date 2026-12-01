@@ -108,6 +108,7 @@ BlockCopyName CopyNameOf(const string &path, const CacheValidationInfo &validati
 	BlockCopyName name;
 	memcpy(&name.high, digest.data(), sizeof(name.high));
 	memcpy(&name.low, digest.data() + sizeof(name.high), sizeof(name.low));
+	name.high &= ~BlockCopyName::OF_RUN;
 	return name;
 }
 
@@ -789,7 +790,8 @@ void ExternalFileCache::PublishWrittenFile(InputFile &file, const CacheValidatio
 		auto &target = memory.get();
 		const auto name = CopyNameOf(file.path, written, file.BlockSize(), block);
 		auto lock = target.GetLock();
-		if (target.KeepsCopy() && !target.HasTemporaryFile() && !target.GetCopyName().IsSet()) {
+		if (name.IsSet() && target.KeepsCopy() && !target.HasTemporaryFile() &&
+		    (!target.GetCopyName().IsSet() || target.GetCopyName().OfRun())) {
 			target.SetCopyName(name);
 		}
 	}

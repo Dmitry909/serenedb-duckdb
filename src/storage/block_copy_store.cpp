@@ -54,8 +54,8 @@ void BlockCopyStore::Load(idx_t limit) {
 		}
 		const auto path = fs.JoinPath(directory, file_name);
 		BlockCopyName name;
-		const auto stats =
-		    BlockCopyName::TryParse(file_name, name) ? fs.GetStatsIfExists(path) : optional<FileMetadata>();
+		const auto stats = BlockCopyName::TryParse(file_name, name) && !name.OfRun() ? fs.GetStatsIfExists(path)
+		                                                                             : optional<FileMetadata>();
 		if (!stats || stats->file_size < int64_t(sizeof(CopyHeader))) {
 			strays.push_back(path);
 			return;
@@ -148,9 +148,15 @@ void BlockCopyStore::Release(const BlockCopyName &name) {
 	if (entry == entries.end() || entry->second.holds == 0) {
 		return;
 	}
-	if (--entry->second.holds == 0) {
-		entry->second.unheld = unheld.insert(unheld.end(), name);
+	if (--entry->second.holds != 0) {
+		return;
 	}
+	if (name.OfRun()) {
+		EraseLocked(entry);
+		FileSystem::GetFileSystem(db).TryRemoveFile(PathOf(name));
+		return;
+	}
+	entry->second.unheld = unheld.insert(unheld.end(), name);
 }
 
 bool BlockCopyStore::TryWrite(QueryContext context, const BlockCopyName &name, FileBuffer &buffer, idx_t limit) {

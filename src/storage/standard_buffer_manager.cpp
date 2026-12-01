@@ -4,6 +4,7 @@
 #include "duckdb/common/enums/memory_tag.hpp"
 #include "duckdb/common/enums/storage_block_prefetch.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
@@ -80,7 +81,8 @@ void StandardBufferManager::SetTemporaryDirectory(const string &new_dir) {
 StandardBufferManager::StandardBufferManager(DatabaseInstance &db, string tmp)
     : BufferManager(), db(db), buffer_pool(db.GetBufferPool()), temporary_id(MAXIMUM_BLOCK),
       buffer_allocator(BufferAllocatorAllocate, BufferAllocatorFree, BufferAllocatorRealloc,
-                       make_uniq<BufferAllocatorData>(*this)) {
+                       make_uniq<BufferAllocatorData>(*this)),
+      run_copy_names(RandomEngine().NextRandomInteger64() & ~BlockCopyName::OF_RUN) {
 	temp_block_manager =
 	    make_uniq<InMemoryBlockManager>(*this, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_STORAGE_SIZE);
 	temporary_directory.path = std::move(tmp);
@@ -206,10 +208,14 @@ shared_ptr<BlockHandle> StandardBufferManager::RegisterUnloadedMemory(idx_t bloc
 	auto &memory = result->GetMemory();
 	memory.SetOwner(result);
 	// a copy outlives its block only unencrypted: the key of temporary files is the database's own
-	if (copy_name.IsSet() && memory.KeepsCopy() && !EncryptTemporaryFiles() && CopiesAllowed()) {
-		memory.SetCopyName(copy_name);
-		auto copies = FindCopies();
-		memory.SetHasTemporaryFile(copies && copies->Hold(copy_name));
+	if (memory.KeepsCopy() && !EncryptTemporaryFiles() && CopiesAllowed()) {
+		if (copy_name.IsSet()) {
+			memory.SetCopyName(copy_name);
+			auto copies = FindCopies();
+			memory.SetHasTemporaryFile(copies && copies->Hold(copy_name));
+		} else {
+			memory.SetCopyName({BlockCopyName::OF_RUN | run_copy_names, NumericCast<uint64_t>(result->BlockId())});
+		}
 	}
 	return result;
 }

@@ -232,6 +232,7 @@ protected:
 	array<atomic<idx_t>, MEMORY_TAG_COUNT> temporary_reads_per_tag {};
 	//! The bytes of the copies without a name that blocks keep in temporary files
 	atomic<idx_t> copy_bytes {0};
+	const uint64_t run_copy_names;
 	//! Set once the temporary directory was found without copies that have a name, before it was used
 	atomic<bool> no_copies {false};
 };

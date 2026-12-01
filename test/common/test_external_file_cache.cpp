@@ -3689,35 +3689,37 @@ TEST_CASE("External file cache copies that no block holds make room for new ones
 
 TEST_CASE("External file cache copies make room for blocks that spill when the temporary directory is full",
           "[external_file_cache]") {
-	const auto directory = EmptyTemporaryDirectory("external_file_cache_spill_room");
-	TestFile first_file("external_file_cache_spill_room_first.bin", 16 * BLOCK);
-	TestFile second_file("external_file_cache_spill_room_second.bin", 16 * BLOCK);
-	const auto forward = [](idx_t i) {
-		return i;
-	};
-	SmallDatabase db(directory);
-	db.Buffers().SetSwapLimit(24 * COPY_SIZE);
-	auto first_cached = first_file.Open(db.cache, db.fs);
-	PinBlocks(db.cache, *first_cached, 16, forward);
-	auto second_cached = second_file.Open(db.cache, db.fs);
-	PinBlocks(db.cache, *second_cached, 16, forward);
-	const auto copies = NamedCopies(directory).size();
-	REQUIRE(copies > 16);
+	for (const string version : {"v1", ""}) {
+		const auto directory = EmptyTemporaryDirectory("external_file_cache_spill_room");
+		TestFile first_file("external_file_cache_spill_room_first.bin", 16 * BLOCK);
+		TestFile second_file("external_file_cache_spill_room_second.bin", 16 * BLOCK);
+		const auto forward = [](idx_t i) {
+			return i;
+		};
+		SmallDatabase db(directory);
+		db.Buffers().SetSwapLimit(24 * COPY_SIZE);
+		auto first_cached = first_file.Open(db.cache, db.fs, version);
+		PinBlocks(db.cache, *first_cached, 16, forward);
+		auto second_cached = second_file.Open(db.cache, db.fs, version);
+		PinBlocks(db.cache, *second_cached, 16, forward);
+		const auto copies = NamedCopies(directory).size();
+		REQUIRE(copies > 16);
 
-	auto memory = db.cache.CreateUnbackedFile("memory://external_file_cache_spill_room.bin");
-	AppendBlocks(memory, 16, [](idx_t block) { return block + 1; });
-	REQUIRE(db.cache.GetStatistics().spilled > 0);
-	REQUIRE(db.Buffers().GetUsedSwap() <= 24 * COPY_SIZE);
-	REQUIRE(NamedCopies(directory).size() < copies);
-	for (idx_t block = 0; block < 16; block++) {
-		auto pin = db.cache.Pin(*memory, block);
-		REQUIRE(pin.Ptr()[0] == block + 1);
-		REQUIRE(pin.Ptr()[BLOCK - 1] == block + 1);
+		auto memory = db.cache.CreateUnbackedFile("memory://external_file_cache_spill_room.bin");
+		AppendBlocks(memory, 16, [](idx_t block) { return block + 1; });
+		REQUIRE(db.cache.GetStatistics().spilled > 0);
+		REQUIRE(db.Buffers().GetUsedSwap() <= 24 * COPY_SIZE);
+		REQUIRE(NamedCopies(directory).size() < copies);
+		for (idx_t block = 0; block < 16; block++) {
+			auto pin = db.cache.Pin(*memory, block);
+			REQUIRE(pin.Ptr()[0] == block + 1);
+			REQUIRE(pin.Ptr()[BLOCK - 1] == block + 1);
+		}
+		const auto reads = db.fs.ReadCount();
+		PinBlocks(db.cache, *first_cached, 16, forward);
+		PinBlocks(db.cache, *second_cached, 16, forward);
+		REQUIRE(db.fs.ReadCount() > reads);
 	}
-	const auto reads = db.fs.ReadCount();
-	PinBlocks(db.cache, *first_cached, 16, forward);
-	PinBlocks(db.cache, *second_cached, 16, forward);
-	REQUIRE(db.fs.ReadCount() > reads);
 }
 
 TEST_CASE("External file cache keeps the copies of blocks of a file without a version only while they live",
@@ -3729,10 +3731,32 @@ TEST_CASE("External file cache keeps the copies of blocks of a file without a ve
 		auto cached = file.Open(db.cache, db.fs, "");
 		PinBlocks(db.cache, *cached, 32, [](idx_t i) { return i; });
 		REQUIRE(db.cache.GetStatistics().spilled > 0);
-		REQUIRE(NamedCopies(directory).empty());
+		REQUIRE(!NamedCopies(directory).empty());
+		REQUIRE(CountFiles(directory, ".tmp") == 0);
 	}
 	REQUIRE(NamedCopies(directory).empty());
 	REQUIRE(CountFiles(directory, ".tmp") == 0);
+}
+
+TEST_CASE("External file cache removes the copies an earlier run left of blocks without a version",
+          "[external_file_cache]") {
+	const auto directory = EmptyTemporaryDirectory("external_file_cache_run_leftovers");
+	LocalFileSystem local;
+	const auto copies = local.JoinPath(directory, BlockCopyStore::DIRECTORY);
+	local.CreateDirectory(directory);
+	local.CreateDirectory(copies);
+	const BlockCopyName name {BlockCopyName::OF_RUN | 1, 2};
+	const auto leftover = local.JoinPath(copies, name.ToString());
+	{
+		const vector<data_t> bytes(COPY_SIZE, 1);
+		auto handle = local.OpenFile(leftover, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE);
+		handle->Write(QueryContext(), const_cast<data_ptr_t>(bytes.data()), bytes.size(), 0);
+	}
+	TestFile file("external_file_cache_run_leftovers.bin", 32 * BLOCK);
+	SmallDatabase db(directory);
+	auto cached = file.Open(db.cache, db.fs);
+	PinBlocks(db.cache, *cached, 32, [](idx_t i) { return i; });
+	REQUIRE(!local.FileExists(leftover));
 }
 
 TEST_CASE("External file cache keeps the copies of blocks of a written file under the version it published",

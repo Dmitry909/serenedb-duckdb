@@ -36,8 +36,14 @@ using BlockLock = unique_lock<mutex>;
 //! The name of the bytes a block holds, the same in every process that reads them: a copy of an evicted block that
 //! has a name outlives the block, and a later block with the same name reads it instead of fetching the bytes again
 struct BlockCopyName {
+	static constexpr uint64_t OF_RUN = uint64_t(1) << 63;
+
 	uint64_t high = 0;
 	uint64_t low = 0;
+
+	bool OfRun() const {
+		return (high & OF_RUN) != 0;
+	}
 
 	//! Whether the block has a name; a block without one keeps its copy only while it lives
 	bool IsSet() const {
