@@ -84,7 +84,7 @@ void LogicalSecureView::AnalyzeStatistics(LogicalOperator &plan) {
 }
 
 vector<ColumnBinding> LogicalSecureView::GetColumnBindings() {
-	return children[0]->GetColumnBindings();
+	return GetDerivedColumnBindings();
 }
 
 InsertionOrderPreservingMap<string> LogicalSecureView::ParamsToString() const {
