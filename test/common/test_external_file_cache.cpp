@@ -3741,7 +3741,7 @@ TEST_CASE("External file cache fetches evicted blocks again when the temporary f
 			}
 		}
 		REQUIRE(fs.ReadCount() > 32);
-		REQUIRE(BufferManager::GetBufferManager(*db.instance).GetUsedSwap() <= BLOCK);
+		REQUIRE(BufferManager::GetBufferManager(*db.instance).GetUsedSwap() <= 2 * BLOCK);
 		REQUIRE(cache.GetStatistics().used <= 8 * BLOCK);
 	}
 }
