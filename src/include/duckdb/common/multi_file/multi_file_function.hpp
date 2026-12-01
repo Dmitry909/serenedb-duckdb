@@ -249,6 +249,13 @@ public:
 
 		auto glob_input = multi_file_reader->GetGlobInput(*interface);
 
+		const auto compression = input.named_parameters.find("file_compression");
+		if (compression != input.named_parameters.end()) {
+			if (compression->second.IsNull()) {
+				throw BinderException("file_compression requires a codec name");
+			}
+			FileCompressionType::ParseReadOption(StringValue::Get(compression->second));
+		}
 		MultiFileOptions file_options;
 		interface->InitializeFileOptions(file_options);
 		for (auto &kv : input.named_parameters) {

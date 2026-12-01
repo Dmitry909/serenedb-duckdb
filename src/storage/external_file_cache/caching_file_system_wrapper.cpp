@@ -36,6 +36,10 @@ CachingFileHandleWrapper::CachingFileHandleWrapper(shared_ptr<CachingFileSystemW
 CachingFileHandleWrapper::~CachingFileHandleWrapper() {
 }
 
+bool CachingFileHandleWrapper::CanSeek() {
+	return caching_handle && caching_handle->CanSeek();
+}
+
 void CachingFileHandleWrapper::Close() {
 	if (caching_handle) {
 		caching_handle.reset();
@@ -171,12 +175,14 @@ void CachingFileSystemWrapper::Read(FileHandle &handle, void *buffer, int64_t nr
 }
 
 int64_t CachingFileSystemWrapper::Read(FileHandle &handle, void *buffer, int64_t nr_bytes) {
-	const idx_t current_position = SeekPosition(handle);
-	const idx_t max_read = NumericCast<idx_t>(GetFileSize(handle)) - current_position;
-	nr_bytes = MinValue<int64_t>(NumericCast<int64_t>(max_read), nr_bytes);
-	Read(handle, buffer, nr_bytes, current_position);
-	Seek(handle, current_position + NumericCast<idx_t>(nr_bytes));
-	return nr_bytes;
+	auto caching_handle = GetCachingHandleIfPossible(handle);
+	if (!caching_handle) {
+		return underlying_file_system.Read(handle, buffer, nr_bytes);
+	}
+	auto count = NumericCast<idx_t>(nr_bytes);
+	auto group = caching_handle->Read(count);
+	group.CopyTo(static_cast<data_ptr_t>(buffer), count);
+	return NumericCast<int64_t>(count);
 }
 
 //===----------------------------------------------------------------------===//

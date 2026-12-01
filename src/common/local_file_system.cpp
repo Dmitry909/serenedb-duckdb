@@ -241,7 +241,11 @@ static void ApplyLocalFileSystemDelay(optional_ptr<FileOpener> opener) {
 struct UnixFileHandle : public FileHandle {
 public:
 	UnixFileHandle(FileSystem &file_system, string path, int fd, FileOpenFlags flags, optional_ptr<DatabaseInstance> db)
-	    : FileHandle(file_system, std::move(path), std::move(flags)), fd(fd), db(db) {
+	    : FileHandle(file_system, std::move(path), std::move(flags)), fd(fd), db(db),
+	      seekable(lseek(fd, 0, SEEK_CUR) >= 0) {
+	}
+	bool CanSeek() override {
+		return seekable && file_system.CanSeek();
 	}
 	~UnixFileHandle() override {
 		UnixFileHandle::Close();
@@ -249,6 +253,7 @@ public:
 
 	int fd;
 	optional_ptr<DatabaseInstance> db;
+	const bool seekable;
 
 	// Kept for logging purposes
 	idx_t current_pos = 0;
@@ -1433,6 +1438,9 @@ public:
 	~WindowsFileHandle() override {
 		Close();
 	}
+	bool CanSeek() override {
+		return ::GetFileType(fd) == FILE_TYPE_DISK && file_system.CanSeek();
+	}
 
 	idx_t position;
 	HANDLE fd;
@@ -2436,14 +2444,14 @@ string LocalFileSystem::GetVersionTag(FileHandle &handle) {
 }
 
 void LocalFileSystem::Seek(FileHandle &handle, idx_t location) {
-	if (!CanSeek()) {
+	if (!handle.CanSeek()) {
 		throw IOException("Cannot seek in files of this type");
 	}
 	SetFilePointer(handle, location);
 }
 
 idx_t LocalFileSystem::SeekPosition(FileHandle &handle) {
-	if (!CanSeek()) {
+	if (!handle.CanSeek()) {
 		throw IOException("Cannot seek in files of this type");
 	}
 	return GetFilePointer(handle);

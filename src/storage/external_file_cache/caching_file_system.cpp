@@ -76,7 +76,7 @@ CachingFileHandle::CachingFileHandle(QueryContext context, CachingFileSystem &ca
 		annotated_lock_guard<annotated_mutex> guard(file_handle_mutex);
 		cache_valid_until = info.validation.cache_valid_until;
 	}
-	if (StripForceFullDownloadIfPresent()) {
+	if (StripForceFullDownloadIfPresent() && CanSeek()) {
 		Read(GetFileSize(), 0);
 	}
 }
@@ -108,7 +108,8 @@ bool CachingFileHandle::StripForceFullDownloadIfPresent() {
 }
 
 bool CachingFileHandle::CacheAllowed() const {
-	return CachingFileSystem::ShouldCacheFile(db, path.path) && ExternalFileCache::Get(db).IsEnabled();
+	return flags.Compression().IsUncompressed() && CachingFileSystem::ShouldCacheFile(db, path.path) &&
+	       ExternalFileCache::Get(db).IsEnabled();
 }
 
 shared_ptr<FileHandle> CachingFileHandle::GetFileHandle() {

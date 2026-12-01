@@ -124,7 +124,8 @@ void JSONScan::TableFunctionDefaults(TableFunction &table_function) {
 		options.Add("maximum_object_size", LogicalType::UINTEGER)
 		    .Add("ignore_errors", LogicalType::BOOLEAN)
 		    .Add("format", LogicalType::VARCHAR)
-		    .Add("compression", LogicalType::VARCHAR);
+		    .Add("compression", LogicalType::VARCHAR)
+		    .Add("file_compression", LogicalType::VARCHAR);
 	});
 
 	table_function.serialize = Serialize;
@@ -194,8 +195,12 @@ bool JSONScan::ParseOption(ClientContext &context, const Identifier &key, const 
 		options.format_specified = true;
 		return true;
 	}
-	if (key == "compression") {
-		options.compression = FileCompressionType(StringValue::Get(value));
+	if (key == "compression" || key == "file_compression") {
+		const auto &codec = StringValue::Get(value);
+		if (key == "file_compression") {
+			FileCompressionType::ParseReadOption(codec);
+		}
+		options.compression.SetReadOption(codec, options.compression_specified);
 		return true;
 	}
 	if (key == "array") {

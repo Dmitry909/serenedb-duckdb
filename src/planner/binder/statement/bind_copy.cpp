@@ -792,23 +792,6 @@ vector<Value> BindCopyOption(ClientContext &context, TableFunctionBinder &option
 	return result;
 }
 
-namespace {
-// Derive the COPY format from a file extension (after stripping a .gz/.zst suffix).
-string ExtractFormat(const string &file_path) {
-	auto format = StringUtil::Lower(file_path);
-	if (StringUtil::EndsWith(format, CompressionExtensionFromType(FileCompressionType::GZIP))) {
-		format = format.substr(0, format.size() - 3);
-	} else if (StringUtil::EndsWith(format, CompressionExtensionFromType(FileCompressionType::ZSTD))) {
-		format = format.substr(0, format.size() - 4);
-	}
-	size_t dot_pos = format.rfind('.');
-	if (dot_pos == string::npos || dot_pos == format.length() - 1) {
-		return "";
-	}
-	return format.substr(dot_pos + 1);
-}
-} // namespace
-
 void Binder::BindCopyOptions(CopyInfo &info) {
 	TableFunctionBinder option_binder(*this, context, "Copy", "Copy options", true);
 	bool resolved_path_expression = info.file_path_expression != nullptr;
@@ -876,7 +859,7 @@ void Binder::BindCopyOptions(CopyInfo &info) {
 	// parse, and a format plan re-binding its rewritten statement (e.g. JSON COPY routed
 	// through the CSV writer) relies on the format it set surviving this pass.
 	if (resolved_path_expression && info.is_format_auto_detected) {
-		auto derived = ExtractFormat(info.file_path);
+		auto derived = ParseFileNameExtensions(info.file_path).format;
 		if (!derived.empty()) {
 			info.format = derived;
 		}

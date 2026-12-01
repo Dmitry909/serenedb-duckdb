@@ -6,12 +6,16 @@
 #include "duckdb/common/optional.hpp"
 #include "duckdb/common/thread_annotation.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/common/virtual_file_system.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/external_file_cache/caching_file_system.hpp"
 #include "duckdb/storage/external_file_cache/caching_file_system_wrapper.hpp"
 
 #include <thread>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace duckdb {
 
@@ -22,6 +26,60 @@ namespace duckdb {
 using TestFileGuard = CachingTestFileGuard;
 
 constexpr idx_t TEST_BUFFER_SIZE = 200;
+
+#ifndef _WIN32
+TEST_CASE("Seekability follows the opened local file through the cache", "[file_system][caching]") {
+	auto db = MakeCacheLocalFilesDB();
+	auto local = FileSystem::CreateLocal();
+	auto cache = make_shared_ptr<CachingFileSystemWrapper>(*local, *db.instance, CachingMode::ALWAYS_CACHE);
+	TestFileGuard regular("seekable.txt", "abc");
+	TestFileGuard fifo("seekable.fifo", "");
+	local->RemoveFile(fifo.GetPath());
+	REQUIRE(mkfifo(fifo.GetPath().c_str(), 0600) == 0);
+	auto writer = local->OpenFile(fifo.GetPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_WRITE);
+	for (FileSystem *fs : {local.get(), static_cast<FileSystem *>(cache.get())}) {
+		auto file = fs->OpenFile(regular.GetPath(), FileFlags::FILE_FLAGS_READ);
+		REQUIRE(file->CanSeek());
+		char byte = 0;
+		file->Read(&byte, 1, 1);
+		REQUIRE(byte == 'b');
+		auto pipe = fs->OpenFile(fifo.GetPath(), FileFlags::FILE_FLAGS_READ);
+		REQUIRE_FALSE(pipe->CanSeek());
+		writer->Write(&byte, 1);
+		byte = 0;
+		REQUIRE(pipe->Read(&byte, 1) == 1);
+		REQUIRE(byte == 'b');
+	}
+}
+#endif
+
+TEST_CASE("Raw and decoded reads of the same file have independent cache views", "[file_system][caching]") {
+	auto db = MakeCacheLocalFilesDB();
+	VirtualFileSystem vfs;
+	CachingFileSystem cache(vfs, *db.instance);
+	TestFileGuard file("cache_views.txt.gz.tmp", "");
+	string payload(120000, 'a');
+	{
+		auto writer = vfs.OpenFile(file.GetPath(), FileFlags::FILE_FLAGS_WRITE | FileCompressionType::AUTO_DETECT);
+		writer->Write(&payload[0], payload.size());
+		writer->Close();
+	}
+	for (bool raw : {true, false, false, true}) {
+		auto flags =
+		    FileFlags::FILE_FLAGS_READ | (raw ? FileCompressionType::UNCOMPRESSED : FileCompressionType::AUTO_DETECT);
+		auto handle = cache.OpenFile(file.GetPath(), flags);
+		REQUIRE(handle->CanSeek() == raw);
+		idx_t count = payload.size() + 1;
+		auto group = handle->Read(count);
+		string bytes(count, '\0');
+		group.CopyTo(data_ptr_cast(&bytes[0]), count);
+		if (raw) {
+			REQUIRE(FileCompressionType::FromMagic(bytes) == FileCompressionType::GZIP);
+		} else {
+			REQUIRE(bytes == payload);
+		}
+	}
+}
 
 class FailingFileSystem : public LocalFileSystem {
 public:

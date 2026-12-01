@@ -25,10 +25,12 @@ struct ZstdStreamWrapper : public StreamWrapper {
 	duckdb_zstd::ZSTD_DStream *zstd_stream_ptr = nullptr;
 	duckdb_zstd::ZSTD_CStream *zstd_compress_ptr = nullptr;
 	bool writing = false;
+	bool frame_complete = false;
 
 public:
 	void Initialize(QueryContext context, CompressedFile &file, bool write) override;
 	bool Read(StreamData &stream_data) override;
+	void FinalizeRead(StreamData &stream_data) override;
 	void Write(CompressedFile &file, StreamData &stream_data, data_ptr_t buffer, int64_t nr_bytes) override;
 
 	void Close() override;
@@ -88,11 +90,18 @@ bool ZstdStreamWrapper::Read(StreamData &sd) {
 	if (duckdb_zstd::ZSTD_isError(res)) {
 		throw IOException(duckdb_zstd::ZSTD_getErrorName(res));
 	}
+	frame_complete = res == 0;
 
 	sd.in_buff_start = (data_ptr_t)in_buffer.src + in_buffer.pos;  // NOLINT
 	sd.in_buff_end = (data_ptr_t)in_buffer.src + in_buffer.size;   // NOLINT
 	sd.out_buff_end = (data_ptr_t)out_buffer.dst + out_buffer.pos; // NOLINT
 	return false;
+}
+
+void ZstdStreamWrapper::FinalizeRead(StreamData &) {
+	if (!frame_complete) {
+		throw IOException("Unexpected end of ZSTD stream: %s", file->path);
+	}
 }
 
 void ZstdStreamWrapper::Write(CompressedFile &file, StreamData &sd, data_ptr_t uncompressed_data,

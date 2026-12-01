@@ -32,6 +32,7 @@ public:
 
 	DUCKDB_API ~CachingFileHandleWrapper() override;
 
+	DUCKDB_API bool CanSeek() override;
 	DUCKDB_API void Close() override;
 
 private:

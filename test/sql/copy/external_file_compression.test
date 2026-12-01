@@ -1,0 +1,43 @@
+# name: test/sql/copy/external_file_compression.test
+# description: distinguish raw and decoded files across readers
+# group: [copy]
+
+require parquet
+
+statement ok
+COPY (SELECT repeat('abcdefgh', 20000)::BLOB) TO '{TEST_DIR}/payload.bin' (FORMAT BLOB)
+
+foreach suffix gz zst
+
+statement ok
+COPY (SELECT content FROM read_blob('{TEST_DIR}/payload.bin')) TO '{TEST_DIR}/payload.bin.{suffix}' (FORMAT BLOB)
+
+query II
+SELECT length(content), content = repeat('abcdefgh', 20000) FROM read_text('{TEST_DIR}/payload.bin.{suffix}')
+----
+160000	true
+
+query I
+SELECT octet_length(content) = size FROM read_blob('{TEST_DIR}/payload.bin.{suffix}', file_compression='none')
+----
+true
+
+query I
+SELECT octet_length(content) FROM read_blob('{TEST_DIR}/payload.bin.{suffix}', file_compression='auto')
+----
+160000
+
+endloop
+
+statement ok
+COPY (SELECT '7'::BLOB) TO '{TEST_DIR}/plain.txt.gz' (FORMAT BLOB, COMPRESSION 'none')
+
+query I
+SELECT content FROM read_text('{TEST_DIR}/plain.txt.gz')
+----
+7
+
+statement error
+SELECT content FROM read_blob('{TEST_DIR}/plain.txt.gz', file_compression='gzip')
+----
+GZIP

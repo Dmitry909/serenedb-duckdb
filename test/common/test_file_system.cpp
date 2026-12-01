@@ -19,6 +19,7 @@
 #include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/database_file_opener.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "test_helpers.hpp"
 #if (!defined(_WIN32) && !defined(WIN32))
 #define TEST_HAVE_SYMLINK
@@ -2091,6 +2092,28 @@ TEST_CASE("Test long paths on Windows", "[file_system]") {
 	fs->RemoveDirectory(work_dir);
 }
 #endif // _WIN32
+
+TEST_CASE("File format and compression come from the final path component", "[file_system]") {
+	for (const auto &path : {"orders.CSV.GZ", "file.csv/directory/orders.CSV.GZ",
+	                         "https://bucket/orders.CSV.GZ?sig=other.avro#fragment"}) {
+		const auto extensions = ParseFileNameExtensions(path);
+		REQUIRE(extensions.format == "csv");
+		REQUIRE(extensions.compression == FileCompressionType::GZIP);
+	}
+	REQUIRE(ParseFileNameExtensions("https://host.csv.gz").format.empty());
+	REQUIRE(ParseFileNameExtensions("http://x/data.JSON?download=other.gz").format == "json");
+	REQUIRE(ParseFileNameExtensions("folder.csv.gz/data").compression.IsUncompressed());
+	REQUIRE(ParseFileNameExtensions("local.csv?other.gz").format == "csv?other");
+	REQUIRE(ParseFileNameExtensions("data.avro.ZST").compression == FileCompressionType::ZSTD);
+}
+
+TEST_CASE("Compression signatures distinguish gzip and zstd frames", "[file_system]") {
+	REQUIRE(FileCompressionType::FromMagic("\x1f").IsUncompressed());
+	REQUIRE(FileCompressionType::FromMagic("\x1f\x8b") == FileCompressionType::GZIP);
+	REQUIRE(FileCompressionType::FromMagic("\x28\xb5\x2f\xfd") == FileCompressionType::ZSTD);
+	REQUIRE(FileCompressionType::FromMagic("\x5f\x2a\x4d\x18") == FileCompressionType::ZSTD);
+	REQUIRE(FileCompressionType::FromMagic("\x4f\x2a\x4d\x18").IsUncompressed());
+}
 
 TEST_CASE("compression filesystem registration and lookup", "[file_system]") {
 	// Create a local file which pretends to be fake-compressed.

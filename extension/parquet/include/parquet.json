@@ -148,6 +148,13 @@
         "type": "StringColumnReader::Utf8ValidationOption",
         "default": "StringColumnReader::Utf8ValidationOption::STRICT_UTF8",
         "property": "parquet_options.utf8_validation_option"
+      },
+      {
+        "id": 110,
+        "name": "file_compression",
+        "type": "string",
+        "default": "\"auto_detect\"",
+        "property": "parquet_options.file_compression"
       }
     ],
     "pointer_type": "none"

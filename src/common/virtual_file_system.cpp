@@ -1,5 +1,6 @@
 #include "duckdb/common/virtual_file_system.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/compressed_file_system.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/memory_mapped_file.hpp"
@@ -55,17 +56,21 @@ FileSystem &VirtualFileSystem::GetDefaultFileSystem() {
 	return fs;
 }
 
+static string CompressionLookupPath(const string &path) {
+	auto name = StringUtil::Lower(path);
+	if (StringUtil::EndsWith(name, ".tmp")) {
+		name.resize(name.size() - 4);
+	}
+	return name;
+}
+
 optional_ptr<FileSystem> VirtualFileSystem::FindCompressionFileSystem(const FileCompressionType &compression,
                                                                       const string &filepath) {
 	const idx_t count = compression_system_count;
 	auto resolved = compression;
 	// For auto-detection, check whether any registered compression filesystem can handle this file.
 	if (resolved.IsAutoDetect()) {
-		auto lower_path = StringUtil::Lower(filepath);
-		if (StringUtil::EndsWith(lower_path, ".tmp")) {
-			// strip .tmp
-			lower_path = lower_path.substr(0, lower_path.length() - 4);
-		}
+		const auto lower_path = CompressionLookupPath(filepath);
 		for (idx_t i = 0; i < count; i++) {
 			auto file_system = compression_systems[i].file_system.load();
 			if (file_system && file_system->CanHandleFile(lower_path)) {
@@ -103,7 +108,7 @@ optional_ptr<FileSystem> VirtualFileSystem::FindCompressionFileSystem(const File
 
 unique_ptr<FileHandle> VirtualFileSystem::OpenFileExtended(const OpenFileInfo &file, FileOpenFlags flags,
                                                            optional_ptr<FileOpener> opener) {
-	const FileCompressionType compression = flags.Compression();
+	auto compression = flags.Compression();
 	// open the base file handle in UNCOMPRESSED mode
 	flags.SetCompression(FileCompressionType::UNCOMPRESSED);
 
@@ -128,13 +133,40 @@ unique_ptr<FileHandle> VirtualFileSystem::OpenFileExtended(const OpenFileInfo &f
 	try {
 		// Evaluate and apply compression option then.
 		const auto context = !flags.MultiClientAccess() ? FileOpener::TryGetClientContext(opener) : QueryContext();
-		if (file_handle->GetType() == FileType::FILE_TYPE_FIFO) {
-			file_handle = PipeFileSystem::OpenPipe(context, std::move(file_handle));
-		} else {
-			auto compression_filesystem = FindCompressionFileSystem(compression, file.path);
-			if (compression_filesystem) {
-				file_handle =
-				    compression_filesystem->OpenCompressedFile(context, std::move(file_handle), flags.OpenForWriting());
+		const bool pipe = file_handle->GetType() == FileType::FILE_TYPE_FIFO;
+		string prefix;
+		if (!flags.OpenForWriting() && compression.IsAutoDetect()) {
+			const bool unnamed = file.path.empty() || file.path == "/dev/stdin";
+			const auto candidate = ParseFileNameExtensions(CompressionLookupPath(file.path)).compression;
+			if (unnamed || candidate.IsCompressed()) {
+				char header[FileCompressionType::MAGIC_SIZE];
+				idx_t size = 0;
+				if (!pipe && file_handle->CanSeek()) {
+					size = MinValue<idx_t>(sizeof(header), file_handle->GetFileSize());
+					file_handle->Read(context, header, size, 0);
+				} else {
+					while (size < sizeof(header)) {
+						const auto count = file_handle->Read(context, header + size, sizeof(header) - size);
+						if (count == 0) {
+							break;
+						}
+						size += NumericCast<idx_t>(count);
+					}
+					prefix.assign(header, size);
+				}
+				const auto detected = FileCompressionType::FromMagic({header, size});
+				compression = unnamed || candidate == detected ? detected : FileCompressionType::UNCOMPRESSED;
+			}
+		}
+		if (pipe || !prefix.empty()) {
+			file_handle = PipeFileSystem::OpenPipe(context, std::move(file_handle), std::move(prefix));
+		}
+		if (!flags.OpenForWriting() && compression == FileCompressionType::ZSTD && context.GetClientContext()) {
+			Catalog::TryAutoLoad(*context.GetClientContext(), "parquet");
+		}
+		if (!pipe || !flags.OpenForWriting()) {
+			if (auto codec = FindCompressionFileSystem(compression, file.path)) {
+				file_handle = codec->OpenCompressedFile(context, std::move(file_handle), flags.OpenForWriting());
 			}
 		}
 	} catch (...) {

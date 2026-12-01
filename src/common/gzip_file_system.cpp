@@ -56,16 +56,14 @@ namespace {
 
  */
 
-idx_t GZipConsumeString(QueryContext context, FileHandle &input) {
-	idx_t size = 1; // terminator
+void GZipConsumeString(QueryContext context, FileHandle &input) {
 	char buffer[1];
 	while (input.Read(context, buffer, 1) == 1) {
 		if (buffer[0] == '\0') {
-			break;
+			return;
 		}
-		size++;
 	}
-	return size;
+	throw IOException("Unexpected end of GZIP header: %s", input.path);
 }
 
 idx_t GZipReadExact(QueryContext context, FileHandle &input, data_ptr_t buffer, idx_t size) {
@@ -157,31 +155,36 @@ void MiniZStreamWrapper::Initialize(QueryContext context, CompressedFile &file, 
 			throw InternalException("Failed to initialize miniz");
 		}
 	} else {
-		idx_t data_start = GZIP_HEADER_MINSIZE;
 		auto read_count = GZipReadExact(context, *file.child_handle, gzip_hdr, GZIP_HEADER_MINSIZE);
 		GZipFileSystem::VerifyGZIPHeader(gzip_hdr, read_count, &file);
 		// Skip over the extra field if necessary
 		if (gzip_hdr[3] & GZIP_FLAG_EXTRA) {
 			uint8_t gzip_xlen[2];
-			file.child_handle->Seek(data_start);
 			if (GZipReadExact(context, *file.child_handle, gzip_xlen, 2) != 2) {
 				throw IOException("Input is not a GZIP stream: %s", file.path);
 			}
 			auto xlen = NumericCast<idx_t>((uint8_t)gzip_xlen[0] | (uint8_t)gzip_xlen[1] << 8);
-			data_start += xlen + 2;
+			uint8_t extra[256];
+			while (xlen > 0) {
+				const auto count = MinValue<idx_t>(xlen, sizeof(extra));
+				if (GZipReadExact(context, *file.child_handle, extra, count) != count) {
+					throw IOException("Unexpected end of GZIP header: %s", file.path);
+				}
+				xlen -= count;
+			}
 		}
 		// Skip over the file name if necessary
 		if (gzip_hdr[3] & GZIP_FLAG_NAME) {
-			file.child_handle->Seek(data_start);
-			data_start += GZipConsumeString(context, *file.child_handle);
+			GZipConsumeString(context, *file.child_handle);
 		}
-		file.child_handle->Seek(data_start);
 		// stream is now set to beginning of payload data
 		InitializeInflator();
 	}
 }
 
 void MiniZStreamWrapper::InitializeInflator() {
+	crc = 0;
+	total_size = 0;
 	auto ret = inflateInit2(mz_stream_ptr.get(), -MAX_WBITS);
 	if (ret != Z_OK) {
 		throw InternalException("Failed to initialize miniz");
@@ -194,10 +197,16 @@ bool MiniZStreamWrapper::ReadNextMemberHeader(StreamData &sd) {
 		switch (read_state) {
 		case GZipReadState::FOOTER: {
 			auto consume_count = MinValue<idx_t>(available, state_bytes_remaining);
+			memcpy(gzip_header + GZIP_FOOTER_SIZE - state_bytes_remaining, sd.in_buff_start, consume_count);
 			sd.in_buff_start += consume_count;
 			state_bytes_remaining -= consume_count;
 			if (state_bytes_remaining > 0) {
 				return false;
+			}
+			uint8_t expected[GZIP_FOOTER_SIZE];
+			MiniZStream::InitializeGZIPFooter(expected, crc, total_size);
+			if (memcmp(gzip_header, expected, sizeof(expected)) != 0) {
+				throw IOException("Invalid GZIP checksum or size: %s", file->path);
 			}
 			read_state = GZipReadState::HEADER;
 			gzip_header_size = GZIP_FOOTER_SIZE;
@@ -308,6 +317,9 @@ bool MiniZStreamWrapper::Read(StreamData &sd) {
 		throw IOException("Failed to decode gzip stream: %s", zError(ret));
 	}
 	// update pointers following inflate()
+	const auto produced = NumericCast<uint32_t>(mz_stream_ptr->next_out - sd.out_buff_end);
+	crc = crc32(crc, sd.out_buff_end, produced);
+	total_size += produced;
 	sd.in_buff_start = (data_ptr_t)mz_stream_ptr->next_in; // NOLINT
 	sd.in_buff_end = sd.in_buff_start + mz_stream_ptr->avail_in;
 	sd.out_buff_end = data_ptr_cast(mz_stream_ptr->next_out);

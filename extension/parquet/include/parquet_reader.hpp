@@ -294,6 +294,7 @@ struct ParquetOptions {
 	explicit ParquetOptions(ClientContext &context);
 
 	bool binary_as_string = false;
+	string file_compression = "auto_detect";
 	bool variant_legacy_encoding = false;
 	shared_ptr<ParquetEncryptionConfig> encryption_config;
 

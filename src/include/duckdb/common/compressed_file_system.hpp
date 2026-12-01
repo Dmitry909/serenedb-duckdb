@@ -51,6 +51,8 @@ public:
 	DUCKDB_API void Reset(FileHandle &handle) override;
 
 	DUCKDB_API int64_t GetFileSize(FileHandle &handle) override;
+	DUCKDB_API FileMetadata Stats(FileHandle &handle) override;
+	DUCKDB_API timestamp_t GetLastModifiedTime(FileHandle &handle) override;
 
 	DUCKDB_API bool OnDiskFile(FileHandle &handle) override;
 	DUCKDB_API bool CanSeek() override;
@@ -73,6 +75,9 @@ public:
 	DUCKDB_API ~CompressedFile() override;
 
 	DUCKDB_API idx_t GetProgress() override;
+	bool IsPipe() override {
+		return child_handle->IsPipe();
+	}
 
 	CompressedFileSystem &compressed_fs;
 	unique_ptr<FileHandle> child_handle;

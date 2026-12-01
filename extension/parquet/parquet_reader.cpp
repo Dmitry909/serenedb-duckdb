@@ -1280,11 +1280,15 @@ ParquetReader::ParquetReader(ClientContext &context_p, OpenFileInfo file_p, Parq
       allocator(BufferAllocator::Get(context_p)), parquet_options(std::move(parquet_options_p)),
       projection_expressions(std::move(projection_expressions_p)) {
 	auto flags = FileFlags::FILE_FLAGS_READ;
+	const FileCompressionType mode(parquet_options.file_compression);
+	if (!mode.IsAutoDetect() || ParseFileNameExtensions(file.path).compression.IsCompressed()) {
+		flags.SetCompression(mode);
+	}
 	file_handle = fs.OpenFile(context_p, file, flags);
 	if (!file_handle->CanSeek()) {
 		throw NotImplementedException(
-		    "Reading parquet files from a FIFO stream is not supported and cannot be efficiently supported since "
-		    "metadata is located at the end of the file. Write the stream to disk first and read from there instead.");
+		    "Reading parquet files requires a seekable input for the footer. FIFO and externally compressed streams "
+		    "support only sequential reads.");
 	}
 	// read the extended file open info (if any)
 	optional_idx footer_size;

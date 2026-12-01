@@ -72,6 +72,9 @@ AsyncResult DirectFileReader::Scan(ClientContext &context, GlobalTableFunctionSt
 			flags |= FileFlags::FILE_FLAGS_DIRECT_IO;
 		}
 		flags.SetCachingMode(CachingMode::CACHE_REMOTE_ONLY);
+		if (state.requires_file_open) {
+			flags.SetCompression(state.compression);
+		}
 		file_handle = fs.OpenFile(file, flags);
 	} else if (state.requires_file_metadata) {
 		file_metadata = fs.GetStatsIfExists(file);
@@ -110,20 +113,19 @@ AsyncResult DirectFileReader::Scan(ClientContext &context, GlobalTableFunctionSt
 			} break;
 			case ReadFileBindData::FILE_CONTENT_COLUMN: {
 				const auto file_size = file_handle->GetFileSize();
-				AssertMaxFileSize(file.path, file_size);
-				// Zero-sized files could be a special file, so read until EOF.
-				const bool read_until_eof = file_handle->IsPipe() || file_size == 0;
+				const bool read_until_eof = !file_handle->CanSeek() || file_size == 0;
+				constexpr idx_t UNKNOWN_FILE_READ_SIZE = 64LL * 1024;
+				const auto initial_size = read_until_eof ? UNKNOWN_FILE_READ_SIZE : file_size;
+				AssertMaxFileSize(file.path, initial_size);
 
 				// Initialize write stream if not yet done
 				auto &stream = local_state.Cast<ReadFileLocalState>().stream;
 				if (!stream) {
-					stream = make_uniq<MemoryStream>(BufferAllocator::Get(context), NextPowerOfTwo(file_size));
+					stream = make_uniq<MemoryStream>(BufferAllocator::Get(context), NextPowerOfTwo(initial_size));
 				}
 				stream->Rewind();
 
-				// Read in batches of 128mb
 				constexpr idx_t MAX_READ_SIZE = 128LL * 1024 * 1024;
-				constexpr idx_t UNKNOWN_FILE_READ_SIZE = 64LL * 1024;
 				const auto read_size = read_until_eof ? UNKNOWN_FILE_READ_SIZE : MAX_READ_SIZE;
 				auto remaining_bytes = read_until_eof ? read_size : file_size;
 				while (remaining_bytes > 0) {

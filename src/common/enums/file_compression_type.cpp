@@ -1,6 +1,8 @@
 #include "duckdb/common/enums/file_compression_type.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/path.hpp"
 
 namespace duckdb {
 
@@ -26,6 +28,35 @@ FileCompressionType::FileCompressionType(string compression_p) : compression(std
 
 bool FileCompressionType::operator==(const FileCompressionType &other) const {
 	return compression == other.compression;
+}
+
+FileCompressionType FileCompressionType::ParseReadOption(const string &value) {
+	FileCompressionType type(value);
+	if (type.IsCompressed() && type != GZIP && type != ZSTD) {
+		throw BinderException("Unsupported file_compression '%s' (expected auto, none, gzip or zstd)", value);
+	}
+	return type;
+}
+
+void FileCompressionType::SetReadOption(const string &value, bool &specified) {
+	FileCompressionType type(value);
+	if (specified && *this != type) {
+		throw BinderException("compression and file_compression must specify the same codec");
+	}
+	*this = std::move(type);
+	specified = true;
+}
+
+FileCompressionType FileCompressionType::FromMagic(std::string_view prefix) {
+	if (prefix.starts_with("\x1f\x8b")) {
+		return GZIP;
+	}
+	if (prefix.starts_with("\x28\xb5\x2f\xfd") ||
+	    (prefix.size() >= MAGIC_SIZE && (static_cast<uint8_t>(prefix[0]) & 0xf0) == 0x50 &&
+	     prefix.substr(1, 3) == "\x2a\x4d\x18")) {
+		return ZSTD;
+	}
+	return UNCOMPRESSED;
 }
 
 bool FileCompressionType::operator!=(const FileCompressionType &other) const {
@@ -58,17 +89,38 @@ string CompressionExtensionFromType(const FileCompressionType &type) {
 	throw NotImplementedException("Compression Extension of file compression type is not implemented");
 }
 
+FileNameExtensions ParseFileNameExtensions(const string &path) {
+	std::string_view name(path);
+	if (Path::IsRemote(name)) {
+		name = name.substr(0, name.find_first_of("?#"));
+		const auto start = name.find('/', name.find("://") + 3);
+		if (start == name.npos) {
+			return {};
+		}
+		name.remove_prefix(start + 1);
+	}
+#ifdef _WIN32
+	name.remove_prefix(name.find_last_of("/\\") + 1);
+#else
+	name.remove_prefix(name.rfind('/') + 1);
+#endif
+	auto dot = name.rfind('.');
+	if (dot == name.npos) {
+		return {};
+	}
+	FileNameExtensions result;
+	result.format = StringUtil::Lower(string(name.substr(dot + 1)));
+	if (result.format == "gz" || result.format == "zst") {
+		result.compression = result.format == "gz" ? FileCompressionType::GZIP : FileCompressionType::ZSTD;
+		name = name.substr(0, dot);
+		dot = name.rfind('.');
+		result.format = dot == name.npos ? string() : StringUtil::Lower(string(name.substr(dot + 1)));
+	}
+	return result;
+}
+
 bool IsFileCompressed(string path, const FileCompressionType &type) {
-	auto extension = CompressionExtensionFromType(type);
-	std::size_t question_mark_pos = std::string::npos;
-	if (!StringUtil::StartsWith(path, "\\\\?\\")) {
-		question_mark_pos = path.find('?');
-	}
-	path = path.substr(0, question_mark_pos);
-	if (StringUtil::EndsWith(path, extension)) {
-		return true;
-	}
-	return false;
+	return type.IsCompressed() && ParseFileNameExtensions(path).compression == type;
 }
 
 } // namespace duckdb

@@ -244,6 +244,15 @@ bool CompressedFileSystem::OnDiskFile(FileHandle &handle) {
 	return compressed_file.child_handle->OnDiskFile();
 }
 
+FileMetadata CompressedFileSystem::Stats(FileHandle &handle) {
+	return handle.Cast<CompressedFile>().child_handle->Stats();
+}
+
+timestamp_t CompressedFileSystem::GetLastModifiedTime(FileHandle &handle) {
+	auto &child = *handle.Cast<CompressedFile>().child_handle;
+	return child.file_system.GetLastModifiedTime(child);
+}
+
 bool CompressedFileSystem::CanSeek() {
 	return false;
 }

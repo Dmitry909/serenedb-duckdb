@@ -21,6 +21,10 @@ public:
 	DUCKDB_API FileCompressionType();
 	//! Creates a compression type from a string, normalizing known aliases (e.g. "infer" -> auto detection)
 	DUCKDB_API FileCompressionType(string compression); // NOLINT: allow implicit conversion from string
+	DUCKDB_API static FileCompressionType ParseReadOption(const string &value);
+	static constexpr idx_t MAGIC_SIZE = 4;
+	DUCKDB_API static FileCompressionType FromMagic(std::string_view prefix);
+	DUCKDB_API void SetReadOption(const string &value, bool &specified);
 
 	//! Detect the compression type based on the file name
 	DUCKDB_API static const FileCompressionType AUTO_DETECT;
@@ -45,6 +49,13 @@ private:
 };
 
 DUCKDB_API string CompressionExtensionFromType(const FileCompressionType &type);
+
+struct FileNameExtensions {
+	string format;
+	FileCompressionType compression;
+};
+
+DUCKDB_API FileNameExtensions ParseFileNameExtensions(const string &path);
 
 DUCKDB_API bool IsFileCompressed(string path, const FileCompressionType &type);
 

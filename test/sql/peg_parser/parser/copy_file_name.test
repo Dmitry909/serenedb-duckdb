@@ -59,7 +59,7 @@ SELECT * FROM copy_file_name_compressed ORDER BY a;
 2
 
 query I
-SELECT starts_with(hex(content), '1F8B') FROM read_blob('{TEST_DIR}/copy_file_name_auto.csv.gz');
+SELECT starts_with(hex(content), '1F8B') FROM read_blob('{TEST_DIR}/copy_file_name_auto.csv.gz', file_compression = 'none');
 ----
 true
 

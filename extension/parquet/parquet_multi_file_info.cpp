@@ -417,6 +417,7 @@ void ParquetScanFunction::AddNamedParameters(TableFunction &table_function) {
 		options.Add("binary_as_string", LogicalType::BOOLEAN)
 		    .Add("debug_use_openssl", LogicalType::BOOLEAN)
 		    .Add("compression", LogicalType::VARCHAR)
+		    .Add("file_compression", LogicalType::VARCHAR)
 		    .Add("explicit_cardinality", LogicalType::UBIGINT)
 		    .Add("encryption_config", LogicalTypeId::ANY)
 		    .Add("parquet_version", LogicalType::VARCHAR)
@@ -472,6 +473,13 @@ bool ParquetMultiFileInfo::ParseCopyOption(ClientContext &context, const Identif
 		// These options are determined from the file.
 		return true;
 	}
+	if (key == "file_compression") {
+		if (values.size() != 1) {
+			throw BinderException("file_compression requires one value");
+		}
+		options.file_compression = FileCompressionType::ParseReadOption(StringValue::Get(values[0])).ToString();
+		return true;
+	}
 	if (key == "binary_as_string") {
 		options.binary_as_string = GetBooleanArgument(key, values);
 		return true;
@@ -520,6 +528,10 @@ bool ParquetMultiFileInfo::ParseOption(ClientContext &context, const Identifier 
 	if (key == "compression") {
 		// COMPRESSION has no effect on parquet read.
 		// These options are determined from the file.
+		return true;
+	}
+	if (key == "file_compression") {
+		options.file_compression = FileCompressionType::ParseReadOption(StringValue::Get(val)).ToString();
 		return true;
 	}
 	if (key == "binary_as_string") {

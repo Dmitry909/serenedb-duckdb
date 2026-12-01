@@ -487,6 +487,12 @@ bool CSVReaderOptions::SetBaseOption(const Identifier &loption, const Value &val
 			throw BinderException("CSV Writer function option %s only accepts one nullstr value.", loption);
 		}
 
+	} else if (!write_option && (loption == "compression" || loption == "file_compression")) {
+		const auto codec = ParseString(value, loption);
+		if (loption == "file_compression") {
+			FileCompressionType::ParseReadOption(codec);
+		}
+		compression.SetReadOption(codec, compression_specified);
 	} else if (loption == "compression") {
 		SetCompression(ParseString(value, loption));
 	} else if (loption == "strict_mode") {
