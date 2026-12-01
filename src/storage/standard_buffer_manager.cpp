@@ -224,9 +224,8 @@ bool StandardBufferManager::CopiesAllowed() {
 
 idx_t StandardBufferManager::CopyLimit() {
 	const auto limit = DBConfig::GetConfig(db).options.external_file_cache_spill_size;
-	return limit != DConstants::INVALID_INDEX
-	           ? limit
-	           : temporary_directory.handle->GetTempFile().GetMaxSwapSpace().GetIndex() / 2;
+	return limit != DConstants::INVALID_INDEX ? limit
+	                                          : temporary_directory.handle->GetTempFile().GetMaxSwapSpace().GetIndex();
 }
 
 optional_ptr<BlockCopyStore> StandardBufferManager::FindCopies() {
