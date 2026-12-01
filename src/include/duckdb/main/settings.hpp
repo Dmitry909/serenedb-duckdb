@@ -1815,7 +1815,7 @@ struct ExternalFileCacheSpillSizeSetting {
 	static constexpr const char *Name = "external_file_cache_spill_size";
 	static constexpr const char *Description =
 	    "The disk space in the temporary directory that copies of evicted external file cache blocks of remote files "
-	    "may take (e.g. 50GB), by default half of max_temp_directory_size; 0 drops evicted blocks instead.";
+	    "may take (e.g. 50GB), by default all of max_temp_directory_size; 0 drops evicted blocks instead.";
 	static constexpr const char *InputType = "VARCHAR";
 	static constexpr bool IsDebug = false;
 	static constexpr bool IsDeprecated = false;
