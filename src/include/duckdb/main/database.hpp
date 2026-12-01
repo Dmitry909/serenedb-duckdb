@@ -138,6 +138,9 @@ private:
 	unique_ptr<LogManager> log_manager;
 	unique_ptr<MetricsManager> metrics_manager;
 	unique_ptr<ExternalFileCache> external_file_cache;
+	//! The memory:// filesystem registered with the default virtual filesystem, whose files live in the
+	//! external file cache
+	optional_ptr<MemoryFileSystem> memory_file_system;
 	unique_ptr<ResultSetManager> result_set_manager;
 	mutable mutex security_lock;
 	shared_ptr<const SecuritySnapshot> security;

@@ -98,6 +98,11 @@ static idx_t GetAvailableSystemMemory(DBConfig &config) {
 	return DBConfig::GetSystemAvailableMemory(*local_fs);
 }
 
+static idx_t ParseSizeOrZero(const Value &input) {
+	const auto size = input.ToString();
+	return size == "0" ? 0 : DBConfig::ParseMemoryLimit(size);
+}
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -753,6 +758,9 @@ Value ExternalFileCacheMinMemorySetting::GetSetting(const ClientContext &context
 static constexpr const char *MAX_TEMP_DIRECTORY_SIZE = "max_temp_directory_size";
 
 void ExternalFileCacheSpillSizeSetting::SetGlobal(DatabaseInstance *db, DBConfig &config, const Value &input) {
+	if (input.IsNull()) {
+		throw InvalidInputException("%s setting cannot be NULL", Name);
+	}
 	if (input == MAX_TEMP_DIRECTORY_SIZE) {
 		ResetGlobal(db, config);
 		return;

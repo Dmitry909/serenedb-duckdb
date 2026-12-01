@@ -33,6 +33,37 @@ struct EvictionQueue;
 
 using BlockLock = unique_lock<mutex>;
 
+//! The name of the bytes a block holds, the same in every process that reads them: a copy of an evicted block that
+//! has a name outlives the block, and a later block with the same name reads it instead of fetching the bytes again
+struct BlockCopyName {
+	static constexpr uint64_t OF_RUN = uint64_t(1) << 63;
+
+	uint64_t high = 0;
+	uint64_t low = 0;
+
+	bool OfRun() const {
+		return (high & OF_RUN) != 0;
+	}
+
+	//! Whether the block has a name; a block without one keeps its copy only while it lives
+	bool IsSet() const {
+		return high != 0 || low != 0;
+	}
+	bool operator==(const BlockCopyName &other) const {
+		return high == other.high && low == other.low;
+	}
+	//! 32 hex digits
+	DUCKDB_API string ToString() const;
+	//! Parses what ToString returns, and nothing else
+	DUCKDB_API static bool TryParse(const string &text, BlockCopyName &result);
+};
+
+struct BlockCopyNameHash {
+	size_t operator()(const BlockCopyName &name) const {
+		return name.low;
+	}
+};
+
 class ABSL_CACHELINE_ALIGNED BlockMemory : public enable_shared_from_this<BlockMemory> {
 	friend class BufferPool;
 	friend struct EvictionQueue;
@@ -187,6 +218,13 @@ public:
 	unique_ptr<FileBuffer> &GetBuffer() {
 		return buffer;
 	}
+	//! The buffer and its data, read on the reader word's cache line by a reader that pinned the loaded block.
+	FileBuffer *GetLoadedBuffer() const {
+		return loaded_buffer;
+	}
+	data_ptr_t GetLoadedData() const {
+		return loaded_data;
+	}
 	//! Sets the file buffer.
 	void SetBuffer(unique_ptr<FileBuffer> buffer_p) {
 		buffer = std::move(buffer_p);
@@ -218,8 +256,23 @@ public:
 	bool MustWriteToTemporaryFile() const {
 		return destroy_buffer_upon == DestroyBufferUpon::BLOCK;
 	}
+	//! Returns true, if eviction keeps a copy of the buffer in a temporary file when the copies have room for it.
+	bool KeepsCopy() const {
+		return destroy_buffer_upon == DestroyBufferUpon::KEEP_COPY;
+	}
 	void SetHasTemporaryFile(bool has_temporary_file_p) {
 		has_temporary_file = has_temporary_file_p;
+	}
+	//! Returns true, if the buffer is kept in a temporary file, which a block that keeps its copy has while loaded too.
+	bool HasTemporaryFile() const {
+		return has_temporary_file;
+	}
+	//! The name of the bytes of a block that keeps a copy, set before the block is shared
+	const BlockCopyName &GetCopyName() const {
+		return copy_name;
+	}
+	void SetCopyName(const BlockCopyName &name) {
+		copy_name = name;
 	}
 	//! Returns the memory usage.
 	idx_t GetMemoryUsage() const {
@@ -282,6 +335,13 @@ private:
 	atomic<uint8_t> loading {0};
 	//! The file buffer type.
 	const FileBufferType buffer_type;
+	//! When to destroy the data buffer.
+	atomic<DestroyBufferUpon> destroy_buffer_upon;
+	//! The buffer and its data while the block is loaded, set before the reader word says so.
+	FileBuffer *loaded_buffer = nullptr;
+	data_ptr_t loaded_data = nullptr;
+	//! The memory tag.
+	ABSL_CACHELINE_ALIGNED const MemoryTag tag;
 	//! A pointer to the loaded data, if any.
 	unique_ptr<FileBuffer> buffer;
 	//! The eviction queue the loaded block is in, its stripe and slot there, and the memory it counts there; guarded
@@ -295,6 +355,7 @@ private:
 	//! Set when the block handle went away while readers remained; the last reader releases it.
 	shared_ptr<BlockMemory> orphan_owner;
 	atomic<bool> has_temporary_file {false};
+	BlockCopyName copy_name;
 	//! The memory usage of the block when loaded.
 	//! Determines the memory to reserve when pinning/loading an unloaded block.
 	atomic<idx_t> memory_usage;
