@@ -755,10 +755,10 @@ Value ExternalFileCacheMinMemorySetting::GetSetting(const ClientContext &context
 //===----------------------------------------------------------------------===//
 // External File Cache Spill Size
 //===----------------------------------------------------------------------===//
-static constexpr const char *HALF_OF_MAX_TEMP_DIRECTORY_SIZE = "half of max_temp_directory_size";
+static constexpr const char *MAX_TEMP_DIRECTORY_SIZE = "max_temp_directory_size";
 
 void ExternalFileCacheSpillSizeSetting::SetGlobal(DatabaseInstance *db, DBConfig &config, const Value &input) {
-	if (input == HALF_OF_MAX_TEMP_DIRECTORY_SIZE) {
+	if (input == MAX_TEMP_DIRECTORY_SIZE) {
 		ResetGlobal(db, config);
 		return;
 	}
@@ -774,9 +774,9 @@ Value ExternalFileCacheSpillSizeSetting::GetSetting(const ClientContext &context
 	if (size == DConstants::INVALID_INDEX) {
 		const auto swap = BufferManager::GetBufferManager(context).GetMaxSwap();
 		if (!swap.IsValid()) {
-			return Value(HALF_OF_MAX_TEMP_DIRECTORY_SIZE);
+			return Value(MAX_TEMP_DIRECTORY_SIZE);
 		}
-		size = swap.GetIndex() / 2;
+		size = swap.GetIndex();
 	}
 	return Value(StringUtil::BytesToHumanReadableString(size));
 }
