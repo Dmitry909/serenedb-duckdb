@@ -15,7 +15,7 @@ DropEntries <-
 DropTrigger <- 'TRIGGER' IfExists? TriggerName 'ON' BaseTableName
 
 DropTable <- TableOrView IfExists? List(BaseTableName)
-DropTableFunction <- CommentMacroTable IfExists? List(TableFunctionName)
+DropTableFunction <- CommentMacroTable IfExists? List(QualifiedName)
 DropFunction <- FunctionTypeMacro IfExists? List(DropFunctionItem)
 DropFunctionItem <- FunctionIdentifier DropFunctionArgs?
 DropFunctionArgs <- '(' List(Type)? ')'

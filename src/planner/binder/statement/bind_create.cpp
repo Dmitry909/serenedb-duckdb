@@ -1,3 +1,5 @@
+#include <absl/cleanup/cleanup.h>
+
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -256,6 +258,9 @@ QualifiedName Binder::BindTableName(CatalogEntryRetriever &retriever, const Qual
 	if (name.Path().empty()) {
 		throw ParserException("invalid name syntax");
 	}
+	if (name.Path().size() == 1) {
+		return name;
+	}
 	auto resolved = ResolveCatalog(retriever, name, false);
 	auto &path = resolved.Path();
 	vector<Identifier> schema_path(path.begin() + 1, path.end() - 1);
@@ -285,6 +290,9 @@ QualifiedName Binder::BindTableName(const QualifiedName &name) {
 }
 
 void Binder::RegisterEntryRead(optional_ptr<Binder> binder, ClientContext &context, CatalogEntry &entry) {
+	if (!binder || !binder->InViewBody()) {
+		context.CheckEntryReference(entry);
+	}
 	if (!binder) {
 		// no binder available (e.g. when re-binding a deserialized plan) - nothing is cached in that case
 		return;
@@ -463,6 +471,11 @@ SchemaCatalogEntry &Binder::BindCreateFunctionInfo(CreateInfo &info) {
 	// try to bind each of the included functions
 	vector_of_logical_type_set_t type_overloads;
 	auto &base = info.Cast<CreateMacroInfo>();
+	const auto creator = principal;
+	principal = nullptr;
+	absl::Cleanup restore_principal = [&] {
+		principal = creator;
+	};
 	for (auto &function : base.macros) {
 		if (!store_types) {
 			for (const auto &type : function->types) {
@@ -759,6 +772,7 @@ SchemaCatalogEntry &Binder::BindCreateFunctionInfo(CreateInfo &info) {
 			error.Throw();
 		}
 	}
+	std::move(restore_principal).Invoke();
 
 	return BindCreateSchema(info);
 }

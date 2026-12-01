@@ -6079,6 +6079,17 @@ public:
 	                                                            vector<unique_ptr<ParsedExpression>> set_assignment);
 	static unique_ptr<SetStatement> TransformSetTimeZone(PEGTransformer &transformer,
 	                                                     unique_ptr<ParsedExpression> zone_value);
+	static unique_ptr<SetStatement> TransformSetTransactionIsolation(PEGTransformer &transformer,
+	                                                                 const TransactionIsolationLevel &isolation_level);
+	static unique_ptr<SetStatement>
+	TransformSetSessionCharacteristics(PEGTransformer &transformer, const TransactionIsolationLevel &isolation_level);
+	static unique_ptr<SetStatement> TransformSetRole(PEGTransformer &transformer, const optional<SetScope> &role_scope,
+	                                                 unique_ptr<ParsedExpression> role_spec);
+	static unique_ptr<SetStatement> TransformSetSessionAuthorization(PEGTransformer &transformer,
+	                                                                 unique_ptr<ParsedExpression> role_spec);
+	static unique_ptr<ParsedExpression> TransformZoneNumber(PEGTransformer &transformer,
+	                                                        const optional<string> &zone_sign,
+	                                                        unique_ptr<ParsedExpression> number_literal);
 	static unique_ptr<ParsedExpression> TransformZoneLocal(PEGTransformer &transformer);
 	static unique_ptr<ParsedExpression> TransformZoneDefault(PEGTransformer &transformer);
 	static unique_ptr<ParsedExpression> TransformZoneStringLiteral(PEGTransformer &transformer,
