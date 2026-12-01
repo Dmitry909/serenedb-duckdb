@@ -336,8 +336,10 @@ public:
 	idx_t GetTotalUsedSpaceInBytes() const;
 	//! Register temporary file size growth
 	void IncreaseSizeOnDisk(idx_t amount);
+	void ReserveSizeOnDisk(idx_t amount);
 	//! Register temporary file size decrease
 	void DecreaseSizeOnDisk(idx_t amount);
+	void SetCopies(optional_ptr<BlockCopyStore> copies);
 
 private:
 	//! Compress buffer, write it in compressed_buffer and return the size/level
@@ -376,6 +378,7 @@ private:
 	atomic<idx_t> &size_on_disk;
 	//! The max amount of disk space that can be used
 	idx_t max_swap_space;
+	optional_ptr<BlockCopyStore> copies;
 	//! How many compression adaptivities we have so that threads don't all share the same one
 	static constexpr idx_t COMPRESSION_ADAPTIVITIES = 64;
 	//! Class that oversees when/how much to compress

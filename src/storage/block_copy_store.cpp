@@ -77,7 +77,7 @@ void BlockCopyStore::Load(idx_t limit) {
 	for (auto &path : strays) {
 		fs.TryRemoveFile(path);
 	}
-	files.IncreaseSizeOnDisk(total);
+	files.ReserveSizeOnDisk(total);
 	lock_guard<mutex> guard(lock);
 	has_directory = true;
 	for (; kept < found.size(); kept++) {
@@ -110,6 +110,25 @@ void BlockCopyStore::MakeRoomLocked(FITS &&fits) {
 		const auto name = unheld.front();
 		EraseLocked(entries.find(name));
 		fs.TryRemoveFile(PathOf(name));
+	}
+}
+
+void BlockCopyStore::MakeRoom(idx_t needed) {
+	auto &fs = FileSystem::GetFileSystem(db);
+	lock_guard<mutex> guard(lock);
+	const auto max_swap = files.GetMaxSwapSpace().GetIndex();
+	const auto fits = [&] {
+		return files.GetTotalUsedSpaceInBytes() + needed <= max_swap;
+	};
+	MakeRoomLocked(fits);
+	for (auto entry = entries.begin(); entry != entries.end() && !fits();) {
+		const auto current = entry++;
+		if (current->second.write != 0) {
+			continue;
+		}
+		const auto path = PathOf(current->first);
+		EraseLocked(current);
+		fs.TryRemoveFile(path);
 	}
 }
 
@@ -158,7 +177,7 @@ bool BlockCopyStore::TryWrite(QueryContext context, const BlockCopyName &name, F
 			fs.CreateDirectory(directory);
 			has_directory = true;
 		}
-		files.IncreaseSizeOnDisk(size);
+		files.ReserveSizeOnDisk(size);
 		bytes += size;
 		write = ++writes;
 		entries.emplace(name, Entry {size, 1, write, unheld.end()});

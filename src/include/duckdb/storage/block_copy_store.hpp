@@ -52,6 +52,7 @@ public:
 	                            unique_ptr<FileBuffer> reusable_buffer);
 	//! Removes the copy [name]: its bytes are no longer those of the file they were read from
 	void Remove(const BlockCopyName &name);
+	void MakeRoom(idx_t bytes);
 	//! The disk space the copies take
 	idx_t Bytes() const;
 

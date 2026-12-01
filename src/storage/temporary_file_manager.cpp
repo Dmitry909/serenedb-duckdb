@@ -647,6 +647,13 @@ To get usage information of the temp_directory, use 'CALL %s();'
 }
 
 void TemporaryFileManager::IncreaseSizeOnDisk(idx_t bytes) {
+	if (copies && GetTotalUsedSpaceInBytes() + bytes > max_swap_space) {
+		copies->MakeRoom(bytes);
+	}
+	ReserveSizeOnDisk(bytes);
+}
+
+void TemporaryFileManager::ReserveSizeOnDisk(idx_t bytes) {
 	auto current_size_on_disk = GetTotalUsedSpaceInBytes();
 	if (current_size_on_disk + bytes > max_swap_space) {
 		auto used = StringUtil::BytesToHumanReadableString(current_size_on_disk);
@@ -663,6 +670,10 @@ You can adjust this setting, by using (for example) PRAGMA max_temp_directory_si
 
 void TemporaryFileManager::DecreaseSizeOnDisk(idx_t bytes) {
 	size_on_disk -= bytes;
+}
+
+void TemporaryFileManager::SetCopies(optional_ptr<BlockCopyStore> copies_p) {
+	copies = copies_p;
 }
 
 bool TemporaryFileManager::IsEncrypted() const {
@@ -844,6 +855,7 @@ TemporaryDirectoryHandle::TemporaryDirectoryHandle(DatabaseInstance &db, string 
 	temp_file = make_uniq<TemporaryFileManager>(db, temp_directory, size_on_disk, file_prefix);
 	temp_file->SetMaxSwapSpace(max_swap_space);
 	copies = make_uniq<BlockCopyStore>(db, temp_directory, *temp_file, file_prefix);
+	temp_file->SetCopies(copies.get());
 }
 
 void TemporaryDirectoryHandle::ClaimOwner() {
@@ -915,6 +927,7 @@ void TemporaryDirectoryHandle::SweepAbandonedInstances() {
 
 TemporaryDirectoryHandle::~TemporaryDirectoryHandle() {
 	// the copies that have a name stay for a later database; their count of the disk space goes first
+	temp_file->SetCopies(nullptr);
 	copies.reset();
 	// first release any temporary files
 	temp_file.reset();
