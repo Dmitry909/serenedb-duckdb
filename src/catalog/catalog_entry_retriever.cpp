@@ -11,6 +11,8 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 
+#include <absl/algorithm/container.h>
+
 namespace duckdb {
 
 static bool SameBinding(const NameBinding &binding, const EntryLookupInfo &lookup_info) {
@@ -19,16 +21,16 @@ static bool SameBinding(const NameBinding &binding, const EntryLookupInfo &looku
 }
 
 optional_ptr<CatalogEntry> CatalogEntryRetriever::GetBoundEntry(const EntryLookupInfo &lookup_info) {
-	for (auto &binding : *bindings) {
-		if (SameBinding(binding, lookup_info)) {
-			auto &catalog = binding.catalog.empty() ? bindings_catalog : binding.catalog;
-			return Catalog::GetEntry(*this,
-			                         EntryLookupInfo(lookup_info, QualifiedName::FromCatalogSchema(
-			                                                          catalog, binding.schema_path, binding.name)),
-			                         OnEntryNotFound::RETURN_NULL);
-		}
+	auto binding =
+	    absl::c_find_if(*bindings, [&](const NameBinding &candidate) { return SameBinding(candidate, lookup_info); });
+	if (binding == bindings->end()) {
+		return nullptr;
 	}
-	return nullptr;
+	auto &catalog = binding->catalog.empty() ? bindings_catalog : binding->catalog;
+	return Catalog::GetEntry(
+	    *this,
+	    EntryLookupInfo(lookup_info, QualifiedName::FromCatalogSchema(catalog, binding->schema_path, binding->name)),
+	    OnEntryNotFound::RETURN_NULL);
 }
 
 void CatalogEntryRetriever::RecordBinding(const EntryLookupInfo &lookup_info, CatalogEntry &entry) {
@@ -36,10 +38,9 @@ void CatalogEntryRetriever::RecordBinding(const EntryLookupInfo &lookup_info, Ca
 	if (catalog.IsSystemCatalog() || catalog.IsTemporaryCatalog()) {
 		return;
 	}
-	for (auto &binding : *recorded_bindings) {
-		if (SameBinding(binding, lookup_info)) {
-			return;
-		}
+	if (absl::c_any_of(*recorded_bindings,
+	                   [&](const NameBinding &binding) { return SameBinding(binding, lookup_info); })) {
+		return;
 	}
 	recorded_bindings->push_back(
 	    NameBinding {lookup_info.GetCatalogType(), lookup_info.GetEntryIdentifier(), lookup_info.GetArgumentCount(),
@@ -49,18 +50,23 @@ void CatalogEntryRetriever::RecordBinding(const EntryLookupInfo &lookup_info, Ca
 
 optional_ptr<CatalogEntry> CatalogEntryRetriever::GetEntry(const EntryLookupInfo &lookup_info,
                                                            OnEntryNotFound on_entry_not_found) {
+	optional_ptr<CatalogEntry> entry;
 	if ((bindings || recorded_bindings) && IsInvalidCatalog(lookup_info.GetCatalog()) &&
 	    IsInvalidSchema(lookup_info.GetSchema())) {
-		auto entry = bindings ? GetBoundEntry(lookup_info) : nullptr;
+		entry = bindings ? GetBoundEntry(lookup_info) : nullptr;
 		if (!entry) {
 			entry = Catalog::GetEntry(*this, lookup_info, on_entry_not_found);
 		}
 		if (entry && recorded_bindings) {
 			RecordBinding(lookup_info, *entry);
 		}
-		return ReturnAndCallback(entry);
+	} else {
+		entry = Catalog::GetEntry(*this, lookup_info, on_entry_not_found);
 	}
-	return ReturnAndCallback(Catalog::GetEntry(*this, lookup_info, on_entry_not_found));
+	if (entry) {
+		CheckUse(*entry, lookup_info.GetUse());
+	}
+	return ReturnAndCallback(entry);
 }
 
 LogicalType CatalogEntryRetriever::GetType(const QualifiedName &name, OnEntryNotFound on_entry_not_found) {
@@ -80,8 +86,23 @@ optional_ptr<SchemaCatalogEntry> CatalogEntryRetriever::GetSchema(const EntryLoo
 	if (!result) {
 		return result;
 	}
+	CheckUse(*result, schema_lookup.GetUse());
 	if (callback) {
 		// Call the callback if it's set
+		callback(*result);
+	}
+	return result;
+}
+
+optional_ptr<SchemaCatalogEntry> CatalogEntryRetriever::GetSchema(const Identifier &catalog,
+                                                                  const vector<Identifier> &schema_path, AclMode use,
+                                                                  OnEntryNotFound on_entry_not_found) {
+	auto result = Catalog::GetSchema(*this, catalog, schema_path, on_entry_not_found);
+	if (!result) {
+		return result;
+	}
+	CheckUse(*result, use);
+	if (callback) {
 		callback(*result);
 	}
 	return result;
@@ -121,14 +142,13 @@ optional_ptr<SchemaCatalogEntry> CatalogEntryRetriever::GetSchema(const Identifi
 }
 
 const RoleAccess &CatalogEntryRetriever::CheckAs() const {
-	return check_as ? *check_as : context.CurrentRole();
+	return acting && acting->lookups ? *acting->lookups : context.CurrentRole();
 }
 
 optional_ptr<CatalogEntry> CatalogEntryRetriever::ReturnAndCallback(optional_ptr<CatalogEntry> result) {
 	if (!result) {
 		return result;
 	}
-	context.CheckDatabaseReference(CheckAs(), result->ParentCatalog());
 	if (callback) {
 		// Call the callback if it's set
 		callback(*result);
@@ -139,8 +159,8 @@ optional_ptr<CatalogEntry> CatalogEntryRetriever::ReturnAndCallback(optional_ptr
 void CatalogEntryRetriever::Inherit(const CatalogEntryRetriever &parent) {
 	this->callback = parent.callback;
 	this->search_path = parent.search_path;
+	this->function_search_path = parent.function_search_path;
 	this->at_clause = parent.at_clause;
-	this->check_as = parent.check_as;
 	this->bindings = parent.bindings;
 	this->recorded_bindings = parent.recorded_bindings;
 	this->bindings_catalog = parent.bindings_catalog;
@@ -176,12 +196,14 @@ void CatalogEntryRetriever::SetSearchPath(vector<CatalogSearchEntry> entries, co
 
 void CatalogEntryRetriever::ReplaceSearchPath(vector<CatalogSearchEntry> entries) {
 	search_path = make_shared_ptr<CatalogSearchPath>(context, std::move(entries));
+	function_search_path = search_path;
 	bindings = nullptr;
 	recorded_bindings = nullptr;
 }
 
 void CatalogEntryRetriever::SwapSearchPath(CatalogEntryRetriever &other) {
 	std::swap(search_path, other.search_path);
+	std::swap(function_search_path, other.function_search_path);
 	std::swap(bindings, other.bindings);
 	std::swap(recorded_bindings, other.recorded_bindings);
 	std::swap(bindings_catalog, other.bindings_catalog);

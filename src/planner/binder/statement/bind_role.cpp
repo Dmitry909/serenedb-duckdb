@@ -1,79 +1,41 @@
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/role_entry.hpp"
+#include "duckdb/catalog/permissions.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
-#include "duckdb/parser/parsed_data/create_database_info.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_db_role_setting_info.hpp"
+#include "duckdb/parser/parsed_data/create_role_info.hpp"
 #include "duckdb/planner/binder.hpp"
 
 namespace duckdb {
 
-[[noreturn]] static void DenyRoleAction(const string &verb, const string &detail) {
-	throw PermissionException({{"detail", detail}}, StringUtil::Format("permission denied to %s role", verb));
-}
-
-static void RequireAttributes(const RoleAccess &caller, const string &verb, const string &action, RoleOption options) {
-	for (auto &[option, attribute] : {std::pair<RoleOption, const char *> {RoleOption::CreateDb, "CREATEDB"},
-	                                  std::pair<RoleOption, const char *> {RoleOption::Replication, "REPLICATION"},
-	                                  std::pair<RoleOption, const char *> {RoleOption::BypassRls, "BYPASSRLS"}}) {
-		if (HasOption(options, option) && !caller.Has(option)) {
-			DenyRoleAction(verb, StringUtil::Format("Only roles with the %s attribute may %s%s attribute.", attribute,
-			                                        action, attribute));
-		}
-	}
-}
-
-static void RequireNotSuperuser(const RoleEntry &role, const string &verb) {
-	if (role.IsSuperuser()) {
-		DenyRoleAction(verb,
-		               StringUtil::Format(
-		                   "Only roles with the SUPERUSER attribute may %s roles with the SUPERUSER attribute.", verb));
-	}
-}
-
-[[noreturn]] static void DenyRoleAdmin(const RoleEntry &role, const string &verb) {
-	DenyRoleAction(
-	    verb, StringUtil::Format("Only roles with the CREATEROLE attribute and the ADMIN option on role \"%s\" may "
-	                             "%s this role.",
-	                             role.name.GetIdentifierName(), verb));
-}
-
-static bool IsAdminOf(ClientContext &context, const RoleAccess &caller, idx_t role) {
-	return context.security && context.security->MembershipsOf(caller.role).IsAdminOf(role);
-}
-
-static bool AdministersRole(ClientContext &context, const RoleAccess &caller, const RoleEntry &role) {
-	return caller.Has(RoleOption::CreateRole) && IsAdminOf(context, caller, role.oid);
-}
-
-static void RequireRoleAdmin(ClientContext &context, const RoleAccess &caller, const RoleEntry &role,
-                             const string &verb) {
-	RequireNotSuperuser(role, verb);
-	if (!AdministersRole(context, caller, role)) {
-		DenyRoleAdmin(role, verb);
-	}
-}
-
-static SettingAccess AccessOf(ClientContext &context, std::string_view key) {
-	auto access = Settings::GetAccess(context, Identifier(string(key)));
+static SettingAccess AccessOf(ClientContext &context, const Identifier &name) {
+	auto access = Settings::GetAccess(context, name);
 	return access ? *access : SettingAccess();
 }
 
-static void CheckConfigNames(const vector<string> &set_config, const vector<string> &reset_config) {
+static void CheckConfig(ClientContext &context, const vector<string> &set_config, const vector<string> &reset_config) {
 	for (auto &entry : set_config) {
-		Settings::CheckCustomName(Identifier(string(Settings::ConfigKey(entry))));
+		Settings::CheckValue(context, Identifier(string(Settings::ConfigKey(entry))),
+		                     entry.find('=') == string::npos ? Value() : Value(string(Settings::ConfigValue(entry))));
 	}
 	for (auto &key : reset_config) {
 		Settings::CheckCustomName(Identifier(key));
 	}
 }
 
-static void CheckConfigChange(ClientContext &context, const vector<string> &set_config, vector<string> &reset_config,
-                              bool &reset_all_config, const vector<string> &current) {
+static void CheckConfigChange(ClientContext &context, const RoleAccess &caller, const vector<string> &set_config,
+                              vector<string> &reset_config, bool &reset_all_config, const vector<string> &current) {
 	for (auto &entry : set_config) {
-		const auto key = Settings::ConfigKey(entry);
-		Settings::CheckChange(context, Identifier(string(key)), AccessOf(context, key), SetScope::SESSION);
+		const Identifier name(string(Settings::ConfigKey(entry)));
+		Settings::CheckChange(context, caller, name, AccessOf(context, name), SetScope::SESSION);
 	}
 	for (auto &key : reset_config) {
-		Settings::CheckChange(context, Identifier(key), AccessOf(context, key), SetScope::SESSION);
+		const Identifier name(key);
+		Settings::CheckChange(context, caller, name, AccessOf(context, name), SetScope::SESSION);
 	}
 	if (!reset_all_config) {
 		return;
@@ -81,81 +43,74 @@ static void CheckConfigChange(ClientContext &context, const vector<string> &set_
 	reset_all_config = false;
 	for (auto &entry : current) {
 		const auto key = Settings::ConfigKey(entry);
-		if (Settings::MayChange(context, Identifier(string(key)), AccessOf(context, key), SetScope::SESSION)) {
+		const Identifier name {string(key)};
+		if (Settings::MayChange(context, caller, name, AccessOf(context, name), SetScope::SESSION)) {
 			reset_config.emplace_back(key);
 		}
 	}
 }
 
-static optional_ptr<RoleEntry> FindRole(Binder &binder, const string &name) {
-	auto entry = binder.ClusterEntry(CatalogType::ROLE_ENTRY, Identifier(name));
-	return entry ? &entry->Cast<RoleEntry>() : nullptr;
-}
-
-static void CheckDatabaseOwnerMembership(Binder &binder, const string &member, const string &granted) {
-	const auto database_owner = DBConfig::GetConfig(binder.context).database_owner_role;
-	if (database_owner == 0) {
-		return;
+static void CheckMembershipAuthorization(ClientContext &context, const RoleAccess &caller, const RoleEntry &granted,
+                                         bool revoke) {
+	auto &name = granted.name.GetIdentifierName();
+	if (!revoke && granted.oid == DBConfig::GetConfig(context).database_owner_role) {
+		throw NotImplementedException("role \"%s\" cannot have explicit members", name);
 	}
-	if (auto role = FindRole(binder, granted); role && role->oid == database_owner) {
-		throw Exception({{"error_subtype", "INVALID_GRANT_OPERATION"}}, ExceptionType::INVALID_INPUT,
-		                StringUtil::Format("role \"%s\" cannot have explicit members", role->name.GetIdentifierName()));
-	}
-	if (auto role = FindRole(binder, member); role && role->oid == database_owner) {
-		throw Exception(
-		    {{"error_subtype", "INVALID_GRANT_OPERATION"}}, ExceptionType::INVALID_INPUT,
-		    StringUtil::Format("role \"%s\" cannot be a member of any role", role->name.GetIdentifierName()));
-	}
-}
-
-static void RequireGrantableRole(Binder &binder, const string &name, bool revoke) {
-	auto role = FindRole(binder, name);
-	if (!role) {
+	if (caller.is_superuser) {
 		return;
 	}
 	const string verb = revoke ? "revoke" : "grant";
-	auto &role_name = role->name.GetIdentifierName();
-	if (role->IsSuperuser()) {
+	if (granted.IsSuperuser()) {
 		throw PermissionException(
-		    {{"detail", StringUtil::Format("Only roles with the SUPERUSER attribute may %s roles with the SUPERUSER "
-		                                   "attribute.",
-		                                   verb)}},
-		    StringUtil::Format("permission denied to %s role \"%s\"", verb, role_name));
+		    {{"detail",
+		      StringUtil::Format("Only roles with the SUPERUSER attribute may %s roles with the SUPERUSER attribute.",
+		                         verb)}},
+		    StringUtil::Format("permission denied to %s role \"%s\"", verb, name));
 	}
-	if (!IsAdminOf(binder.context, binder.CheckAs(), role->oid)) {
+	if (!caller.AdminOf(granted.oid)) {
 		throw PermissionException(
-		    {{"detail", StringUtil::Format("Only roles with the ADMIN option on role \"%s\" may %s this role.",
-		                                   role_name, verb)}},
-		    StringUtil::Format("permission denied to %s role \"%s\"", verb, role_name));
+		    {{"detail",
+		      StringUtil::Format("Only roles with the ADMIN option on role \"%s\" may %s this role.", name, verb)}},
+		    StringUtil::Format("permission denied to %s role \"%s\"", verb, name));
 	}
 }
 
-static void ResolveMembershipGrantor(Binder &binder, AlterRoleInfo &info) {
-	auto granted = FindRole(binder, info.grant_role);
-	if (!granted) {
-		return;
+optional_ptr<RoleEntry> Binder::BindRole(const RoleSpec &role, OnEntryNotFound if_not_found) {
+	if (role.type == RoleSpecType::NAME) {
+		auto entry =
+		    entry_retriever.GetEntry(EntryLookupInfo(CatalogType::ROLE_ENTRY, QualifiedName(role.name)), if_not_found);
+		return entry ? &entry->Cast<RoleEntry>() : nullptr;
 	}
-	auto &caller = binder.CheckAs();
-	auto &security = binder.context.security;
-	const auto bootstrap = DBConfig::GetConfig(binder.context).bootstrap_role;
+	auto &system = Catalog::GetSystemCatalog(context);
+	auto entry =
+	    system.LookupOwner(system.GetCatalogTransaction(context),
+	                       role.type == RoleSpecType::SESSION_USER ? context.session_role : context.current_role_id);
+	if (entry && entry->type == CatalogType::ROLE_ENTRY) {
+		return &entry->Cast<RoleEntry>();
+	}
+	throw CatalogException::MissingObject(CatalogType::ROLE_ENTRY, Identifier(role.ToString()));
+}
+
+static idx_t ResolveMembershipGrantor(Binder &binder, const RoleAccess &caller, const RoleEntry &granted,
+                                      const AlterRoleInfo &info) {
+	auto &context = binder.context;
+	const auto bootstrap = DBConfig::GetConfig(context).bootstrap_role;
 	const auto best_admin = [&](idx_t member) {
-		return security ? security->BestAdmin(member, granted->oid) : optional_idx();
+		return context.security ? context.security->BestAdmin(member, granted.oid) : optional_idx();
 	};
 	if (info.granted_by.empty()) {
 		if (caller.is_superuser) {
-			info.grantor_id = bootstrap;
-			return;
+			return bootstrap;
 		}
 		auto grantor = best_admin(caller.role);
 		if (!grantor.IsValid()) {
 			throw InvalidInputException("no possible grantors");
 		}
-		info.grantor_id = grantor.GetIndex();
-		return;
+		return grantor.GetIndex();
 	}
-	const auto grantor = binder.RoleSpecId(info.granted_by);
-	const auto grantor_name = binder.RoleName(grantor);
-	if (!caller.is_superuser && caller.role != grantor && !caller.Uses(grantor)) {
+	auto &grantor = *binder.BindRole(info.granted_by);
+	auto &grantor_name = grantor.name.GetIdentifierName();
+	if (!caller.is_superuser && caller.role != grantor.oid && !caller.Uses(grantor.oid)) {
 		if (info.revoke) {
 			throw PermissionException(
 			    {{"detail", StringUtil::Format("Only roles with privileges of role \"%s\" may revoke privileges "
@@ -169,194 +124,292 @@ static void ResolveMembershipGrantor(Binder &binder, AlterRoleInfo &info) {
 		                         grantor_name)}},
 		    StringUtil::Format("permission denied to grant privileges as role \"%s\"", grantor_name));
 	}
-	if (!info.revoke && grantor != bootstrap) {
-		auto admin = best_admin(grantor);
-		if (!admin.IsValid() || admin.GetIndex() != grantor) {
+	if (!info.revoke && grantor.oid != bootstrap) {
+		auto admin = best_admin(grantor.oid);
+		if (!admin.IsValid() || admin.GetIndex() != grantor.oid) {
 			throw PermissionException(
 			    {{"detail", StringUtil::Format("The grantor must have the ADMIN option on role \"%s\".",
-			                                   granted->name.GetIdentifierName())}},
+			                                   granted.name.GetIdentifierName())}},
 			    StringUtil::Format("permission denied to grant privileges as role \"%s\"", grantor_name));
 		}
 	}
-	info.grantor_id = grantor;
+	return grantor.oid;
 }
 
-void Binder::CheckCreateRole(const CreateRoleInfo &info) {
-	auto &name = info.GetQualifiedName().Name().GetIdentifierName();
-	for (auto &granted : info.in_roles) {
-		CheckDatabaseOwnerMembership(*this, name, granted.GetIdentifierName());
+static void BindMemberships(Binder &binder, const RoleAccess &caller, AlterRoleInfo &info) {
+	auto &context = binder.context;
+	vector<reference<RoleEntry>> members;
+	for (auto &spec : info.members) {
+		if (auto member = binder.BindRole(spec, OnEntryNotFound::RETURN_NULL)) {
+			spec = RoleSpec(member->name);
+			members.push_back(*member);
+		}
 	}
-	for (auto &member : info.role_members) {
-		CheckDatabaseOwnerMembership(*this, member.GetIdentifierName(), name);
+	for (auto &spec : info.granted_roles) {
+		optional_ptr<RoleEntry> granted;
+		if (!members.empty() && !caller.IsSystem()) {
+			granted = binder.BindRole(spec, OnEntryNotFound::RETURN_NULL);
+		}
+		if (!granted) {
+			info.grantor_ids.push_back(0);
+			continue;
+		}
+		if (spec.type != RoleSpecType::NAME) {
+			spec = RoleSpec(granted->name);
+		}
+		if (info.alter_group) {
+			auto &name = granted->name.GetIdentifierName();
+			if (granted->IsPredefined()) {
+				throw Exception({{"error_subtype", "RESERVED_NAME"}, {"detail", "Cannot alter reserved roles."}},
+				                ExceptionType::INVALID_INPUT, StringUtil::Format("role name \"%s\" is reserved", name));
+			}
+			if (!caller.is_superuser && granted->IsSuperuser()) {
+				throw PermissionException(
+				    {{"detail",
+				      "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."}},
+				    "permission denied to alter role");
+			}
+			if (!caller.is_superuser && !caller.AdminOf(granted->oid)) {
+				throw PermissionException(
+				    {{"detail", StringUtil::Format(
+				                    "Only roles with the ADMIN option on role \"%s\" may add or drop members.", name)}},
+				    "permission denied to alter role");
+			}
+		} else {
+			CheckMembershipAuthorization(context, caller, *granted, info.revoke);
+		}
+		info.grantor_ids.push_back(ResolveMembershipGrantor(binder, caller, *granted, info));
+		for (auto &member : members) {
+			if (!info.revoke && member.get().oid == DBConfig::GetConfig(context).database_owner_role) {
+				throw NotImplementedException("role \"%s\" cannot be a member of any role",
+				                              member.get().name.GetIdentifierName());
+			}
+		}
 	}
-	for (auto &member : info.admin_members) {
-		CheckDatabaseOwnerMembership(*this, member.GetIdentifierName(), name);
+}
+
+static void CheckAlterRole(ClientContext &context, const RoleAccess &caller, const RoleEntry &role,
+                           const AlterRoleInfo &info) {
+	auto &name = role.name.GetIdentifierName();
+	const bool rename = !info.new_name.empty();
+	if (role.IsPredefined()) {
+		throw Exception(
+		    {{"error_subtype", "RESERVED_NAME"},
+		     {"detail", rename ? "Role names starting with \"pg_\" are reserved." : "Cannot alter reserved roles."}},
+		    ExceptionType::INVALID_INPUT, StringUtil::Format("role name \"%s\" is reserved", name));
 	}
-	auto &caller = CheckAs();
 	if (caller.is_superuser) {
 		return;
 	}
-	if (!caller.Has(RoleOption::CreateRole)) {
-		DenyRoleAction("create", "Only roles with the CREATEROLE attribute may create roles.");
+	const bool admin = caller.Has(RoleOption::CreateRole) && caller.AdminOf(role.oid);
+	if (rename && role.IsSuperuser()) {
+		throw PermissionException(
+		    {{"detail", "Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute."}},
+		    "permission denied to rename role");
 	}
-	if (HasOption(info.options, RoleOption::Superuser)) {
-		DenyRoleAction("create",
-		               "Only roles with the SUPERUSER attribute may create roles with the SUPERUSER attribute.");
+	if (rename && !admin) {
+		throw PermissionException(
+		    {{"detail", StringUtil::Format("Only roles with the CREATEROLE attribute and the ADMIN option on role "
+		                                   "\"%s\" may rename this role.",
+		                                   name)}},
+		    "permission denied to rename role");
 	}
-	RequireAttributes(caller, "create", "create roles with the ", info.options);
-	for (auto &name : info.in_roles) {
-		RequireGrantableRole(*this, name.GetIdentifierName(), false);
+	if (rename) {
+		return;
+	}
+	if (role.IsSuperuser()) {
+		throw PermissionException(
+		    {{"detail", "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."}},
+		    "permission denied to alter role");
+	}
+	const auto changed = info.set_options | info.clear_options;
+	if (HasOption(changed, RoleOption::Superuser)) {
+		throw PermissionException(
+		    {{"detail", "Only roles with the SUPERUSER attribute may change the SUPERUSER attribute."}},
+		    "permission denied to alter role");
+	}
+	const bool other = role.oid != caller.role;
+	if (!admin && (changed != RoleOption::None || info.set_conn_limit || info.set_valid_until)) {
+		throw PermissionException(
+		    {{"detail", StringUtil::Format("Only roles with the CREATEROLE attribute and the ADMIN option on role "
+		                                   "\"%s\" may alter this role.",
+		                                   name)}},
+		    "permission denied to alter role");
+	}
+	if (!admin && other && (info.set_password || info.null_password)) {
+		throw PermissionException(
+		    {{"detail", "To change another role's password, the current user must have the CREATEROLE attribute and "
+		                "the ADMIN option on the role."}},
+		    "permission denied to alter role");
+	}
+	if (!admin && other) {
+		throw PermissionException(
+		    {{"detail", StringUtil::Format("Only roles with the CREATEROLE attribute and the ADMIN option on role "
+		                                   "\"%s\" may alter this role.",
+		                                   name)}},
+		    "permission denied to alter role");
+	}
+	const auto attributes = changed & (RoleOption::CreateDb | RoleOption::Replication | RoleOption::BypassRls);
+	for (auto &named : ROLE_OPTIONS) {
+		if (HasOption(attributes, named.option) && !caller.Has(named.option)) {
+			throw PermissionException(
+			    {{"detail", StringUtil::Format("Only roles with the %s attribute may change the %s attribute.",
+			                                   named.keyword, named.keyword)}},
+			    "permission denied to alter role");
+		}
 	}
 }
 
-void Binder::CheckAlterRole(AlterRoleInfo &info) {
+void Binder::BindCreateRole(CreateRoleInfo &info) {
 	auto &caller = CheckAs();
-	if (caller.IsSystem()) {
+	if (!caller.is_superuser && !caller.Has(RoleOption::CreateRole)) {
+		throw PermissionException({{"detail", "Only roles with the CREATEROLE attribute may create roles."}},
+		                          "permission denied to create role");
+	}
+	const auto attributes =
+	    info.options & (RoleOption::Superuser | RoleOption::CreateDb | RoleOption::Replication | RoleOption::BypassRls);
+	for (auto &named : ROLE_OPTIONS) {
+		if (!caller.is_superuser && HasOption(attributes, named.option) && !caller.Has(named.option)) {
+			throw PermissionException(
+			    {{"detail",
+			      StringUtil::Format("Only roles with the %s attribute may create roles with the %s attribute.",
+			                         named.keyword, named.keyword)}},
+			    "permission denied to create role");
+		}
+	}
+	const auto resolve = [&](RoleSpec &spec) {
+		auto role = BindRole(spec, OnEntryNotFound::RETURN_NULL);
+		if (role && spec.type != RoleSpecType::NAME) {
+			spec = RoleSpec(role->name);
+		}
+		return role;
+	};
+	for (auto &spec : info.in_roles) {
+		if (auto granted = resolve(spec)) {
+			CheckMembershipAuthorization(context, caller, *granted, false);
+		}
+	}
+	const auto database_owner = DBConfig::GetConfig(context).database_owner_role;
+	for (auto members : {&info.role_members, &info.admin_members}) {
+		for (auto &spec : *members) {
+			auto member = resolve(spec);
+			if (member && member->oid == database_owner) {
+				throw NotImplementedException("role \"%s\" cannot be a member of any role",
+				                              member->name.GetIdentifierName());
+			}
+		}
+	}
+}
+
+void Binder::BindAlterRole(AlterRoleInfo &info) {
+	auto &caller = CheckAs();
+	if (!info.granted_roles.empty()) {
+		BindMemberships(*this, caller, info);
 		return;
 	}
-	CheckConfigNames(info.set_config, info.reset_config);
-	auto role = FindRole(*this, info.GetQualifiedName().Name().GetIdentifierName());
-	if (!role) {
-		return;
+	auto role = BindRole(info.Target(), OnEntryNotFound::RETURN_NULL);
+	if (role) {
+		info.SetQualifiedName(Identifier(), Identifier(), role->name);
+		info.role_type = RoleSpecType::NAME;
 	}
-	if (info.grant_role.empty() && role->IsPredefined()) {
+	if (role && !caller.IsSystem()) {
+		CheckAlterRole(context, caller, *role, info);
+	}
+	const bool settings = !info.set_config.empty() || !info.reset_config.empty() || info.reset_all_config;
+	if (settings && !caller.IsSystem()) {
+		CheckConfig(context, info.set_config, info.reset_config);
+	}
+	if (settings && role && !caller.IsSystem() && !caller.is_superuser) {
+		CheckConfigChange(context, caller, info.set_config, info.reset_config, info.reset_all_config,
+		                  role->GetInfo()->Cast<CreateRoleInfo>().config);
+	}
+	Settings::ResolveCurrentValues(context, info.set_config);
+}
+
+static void CheckDatabaseSettings(ClientContext &context, const RoleAccess &caller, optional_ptr<RoleEntry> role,
+                                  optional_ptr<CatalogEntry> database, AlterDatabaseSettingsInfo &info) {
+	if (role && role->IsPredefined()) {
 		throw Exception({{"error_subtype", "RESERVED_NAME"}, {"detail", "Cannot alter reserved roles."}},
 		                ExceptionType::INVALID_INPUT,
 		                StringUtil::Format("role name \"%s\" is reserved", role->name.GetIdentifierName()));
 	}
-	if (!info.grant_role.empty() && !info.revoke) {
-		CheckDatabaseOwnerMembership(*this, role->name.GetIdentifierName(), info.grant_role);
+	if (role && !caller.is_superuser && role->IsSuperuser()) {
+		throw PermissionException(
+		    {{"detail", "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."}},
+		    "permission denied to alter role");
 	}
-	if (!info.grant_role.empty()) {
-		if (!caller.is_superuser) {
-			RequireGrantableRole(*this, info.grant_role, info.revoke);
-		}
-		ResolveMembershipGrantor(*this, info);
-		return;
+	if (role && !caller.is_superuser && role->oid != caller.role &&
+	    (!caller.Has(RoleOption::CreateRole) || !caller.AdminOf(role->oid))) {
+		throw PermissionException(
+		    {{"detail", StringUtil::Format("Only roles with the CREATEROLE attribute and the ADMIN option on role "
+		                                   "\"%s\" may alter this role.",
+		                                   role->name.GetIdentifierName())}},
+		    "permission denied to alter role");
 	}
+	if (!role && database) {
+		Require(context, caller, *database, AclMode::Own);
+	}
+	CheckConfig(context, info.set_config, info.reset_config);
 	if (caller.is_superuser) {
 		return;
 	}
-	if (!info.new_name.empty()) {
-		RequireRoleAdmin(context, caller, *role, "rename");
-		return;
+	auto &system = Catalog::GetSystemCatalog(context);
+	vector<string> current;
+	if (auto setting = system.LookupEntry(system.GetCatalogTransaction(context), CatalogType::DB_ROLE_SETTING_ENTRY,
+	                                      CreateDbRoleSettingInfo::NameOf(info.database_id, info.role_id))) {
+		current = setting->GetInfo()->Cast<CreateDbRoleSettingInfo>().config;
 	}
-	const auto changed = info.set_options | info.clear_options;
-	const bool attributes = changed != RoleOption::None || info.set_conn_limit || info.set_valid_until;
-	const bool other = role->oid != caller.role;
-	RequireNotSuperuser(*role, "alter");
-	if (HasOption(changed, RoleOption::Superuser)) {
-		DenyRoleAction("alter", "Only roles with the SUPERUSER attribute may change the SUPERUSER attribute.");
-	}
-	if (AdministersRole(context, caller, *role)) {
-		RequireAttributes(caller, "alter", "change the ", changed);
-	} else if (attributes) {
-		DenyRoleAdmin(*role, "alter");
-	} else if (other && (info.set_password || info.null_password)) {
-		DenyRoleAction("alter", "To change another role's password, the current user must have the CREATEROLE "
-		                        "attribute and the ADMIN option on the role.");
-	} else if (other) {
-		DenyRoleAdmin(*role, "alter");
-	}
-	CheckConfigChange(context, info.set_config, info.reset_config, info.reset_all_config,
-	                  role->GetInfo()->Cast<CreateRoleInfo>().config);
+	CheckConfigChange(context, caller, info.set_config, info.reset_config, info.reset_all_config, current);
 }
 
-void Binder::CheckDropRole(const DropInfo &info) {
+void Binder::BindAlterDatabaseSettings(AlterDatabaseSettingsInfo &info) {
 	auto &caller = CheckAs();
-	if (caller.IsSystem()) {
-		return;
+	optional_ptr<RoleEntry> role;
+	if (!info.role.empty()) {
+		role = BindRole(info.role);
+		info.role_id = role->oid;
 	}
-	const bool enforce = !caller.is_superuser;
-	if (enforce && !caller.Has(RoleOption::CreateRole)) {
-		DenyRoleAction(
-		    "drop",
-		    "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.");
+	optional_ptr<CatalogEntry> database;
+	if (!info.GetQualifiedName().Name().empty()) {
+		database = entry_retriever.GetEntry(EntryLookupInfo(CatalogType::DATABASE_ENTRY, info.GetQualifiedName()));
+		info.database_id = database->oid;
+	} else if (!caller.is_superuser) {
+		throw PermissionException({{"detail", "Only roles with the SUPERUSER attribute may alter settings globally."}},
+		                          "permission denied to alter setting");
 	}
-	auto role = FindRole(*this, info.GetQualifiedName().Name().GetIdentifierName());
-	if (!role) {
-		return;
+	if (!caller.IsSystem()) {
+		CheckDatabaseSettings(context, caller, role, database, info);
 	}
-	if (role->IsPredefined()) {
+	Settings::ResolveCurrentValues(context, info.set_config);
+}
+
+void Binder::BindDropRole(const Identifier &name) {
+	auto &caller = CheckAs();
+	if (!caller.IsSystem() && !caller.is_superuser && !caller.Has(RoleOption::CreateRole)) {
+		throw PermissionException({{"detail", "Only roles with the CREATEROLE attribute and the ADMIN option on the "
+		                                      "target roles may drop roles."}},
+		                          "permission denied to drop role");
+	}
+	optional_ptr<RoleEntry> role;
+	if (!caller.IsSystem()) {
+		role = BindRole(RoleSpec(name), OnEntryNotFound::RETURN_NULL);
+	}
+	if (role && !caller.is_superuser && role->IsSuperuser()) {
+		throw PermissionException(
+		    {{"detail", "Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute."}},
+		    "permission denied to drop role");
+	}
+	if (role && !caller.is_superuser && !caller.AdminOf(role->oid)) {
+		throw PermissionException(
+		    {{"detail", StringUtil::Format("Only roles with the CREATEROLE attribute and the ADMIN option on role "
+		                                   "\"%s\" may drop this role.",
+		                                   role->name.GetIdentifierName())}},
+		    "permission denied to drop role");
+	}
+	if (role && role->IsPredefined()) {
 		throw DependencyException("cannot drop role %s because it is required by the database system",
 		                          role->name.GetIdentifierName());
 	}
-	if (enforce) {
-		RequireRoleAdmin(context, caller, *role, "drop");
-	}
-}
-
-void Binder::CheckSharedObjectComment(AlterInfo &info) {
-	auto &caller = CheckAs();
-	if (caller.IsSystem()) {
-		return;
-	}
-	auto &name = info.GetQualifiedName().Name();
-	if (info.GetCatalogType() == CatalogType::DATABASE_ENTRY) {
-		auto database = ClusterEntry(CatalogType::DATABASE_ENTRY, name);
-		if (!database) {
-			context.WarnUser(StringUtil::Format("database \"%s\" does not exist", name.GetIdentifierName()));
-			info.if_not_found = OnEntryNotFound::RETURN_NULL;
-			return;
-		}
-		if (!caller.is_superuser && !caller.MemberOf(database->permissions.owner)) {
-			throw PermissionException("must be owner of database %s", name.GetIdentifierName());
-		}
-		return;
-	}
-	auto role = FindRole(*this, name.GetIdentifierName());
-	if (!role) {
-		throw CatalogException(unordered_map<string, string> {{"type", "Role"}},
-		                       StringUtil::Format("role \"%s\" does not exist", name.GetIdentifierName()));
-	}
-	if (caller.is_superuser) {
-		return;
-	}
-	string detail;
-	if (role->IsSuperuser()) {
-		detail = "The current user must have the SUPERUSER attribute.";
-	} else if (!caller.Has(RoleOption::CreateRole)) {
-		detail = "The current user must have the CREATEROLE attribute.";
-	} else if (!IsAdminOf(context, caller, role->oid)) {
-		detail = StringUtil::Format("The current user must have the ADMIN option on role \"%s\".",
-		                            role->name.GetIdentifierName());
-	} else {
-		return;
-	}
-	throw PermissionException({{"detail", detail}}, "permission denied");
-}
-
-void Binder::CheckAlterDatabaseSettings(AlterDatabaseSettingsInfo &info) {
-	auto &caller = CheckAs();
-	if (caller.IsSystem()) {
-		return;
-	}
-	CheckConfigNames(info.set_config, info.reset_config);
-	auto &name = info.GetQualifiedName().Name();
-	auto database = ClusterEntry(CatalogType::DATABASE_ENTRY, name);
-	if (!database) {
-		throw CatalogException(unordered_map<string, string> {{"type", "Database"}},
-		                       StringUtil::Format("database \"%s\" does not exist", name.GetIdentifierName()));
-	}
-	if (caller.is_superuser) {
-		return;
-	}
-	if (info.role_id == 0) {
-		if (!caller.MemberOf(database->permissions.owner)) {
-			throw PermissionException("must be owner of database %s", name.GetIdentifierName());
-		}
-	} else if (info.role_id != caller.role) {
-		if (auto role = FindRole(*this, RoleName(info.role_id))) {
-			RequireRoleAdmin(context, caller, *role, "alter");
-		}
-	}
-	vector<string> current;
-	for (auto &setting : database->GetInfo()->Cast<CreateDatabaseInfo>().settings) {
-		if (setting.role == info.role_id) {
-			current = setting.config;
-		}
-	}
-	CheckConfigChange(context, info.set_config, info.reset_config, info.reset_all_config, current);
 }
 
 } // namespace duckdb

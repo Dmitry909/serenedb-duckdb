@@ -9,7 +9,6 @@
 #pragma once
 
 #include "duckdb/storage/storage_info.hpp"
-#include "duckdb/common/enums/role_capability.hpp"
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/cgroups.hpp"
@@ -93,17 +92,6 @@ typedef unique_ptr<SecretStorage> (*create_secret_storage_t)(DatabaseInstance &d
 typedef LogicalType (*copy_to_written_type_t)(const LogicalType &type);
 class ValueDecoder;
 typedef unique_ptr<ValueDecoder> (*create_postgres_decoder_t)(ClientContext &context, const LogicalType &type);
-
-struct ForeignDataWrapper {
-	idx_t oid = 0;
-	idx_t owner = 0;
-};
-
-struct Language {
-	idx_t oid = 0;
-	idx_t owner = 0;
-	bool trusted = false;
-};
 
 //! NOTE: DBConfigOptions is mostly deprecated.
 //! If you want to add a setting that can be set by the user, add it as a generic setting to `settings.json`.
@@ -256,9 +244,6 @@ public:
 	//! Database configuration variables as controlled by SET
 	GlobalUserSettings user_settings;
 	identifier_set_t hidden_settings;
-	unordered_map<string, ForeignDataWrapper> foreign_data_wrappers;
-	case_insensitive_map_t<Language> languages;
-	Identifier cluster_catalog;
 	idx_t bootstrap_role = 0;
 	idx_t database_owner_role = 0;
 
@@ -275,8 +260,6 @@ public:
 	DUCKDB_API static vector<Identifier> GetOptionNames();
 	DUCKDB_API static bool IsInMemoryDatabase(const char *database_path);
 	DUCKDB_API string SystemObjectName(std::string_view name) const;
-	DUCKDB_API const ForeignDataWrapper &GetForeignDataWrapper(const string &name) const;
-	DUCKDB_API const Language &GetLanguage(const string &name) const;
 
 	DUCKDB_API void AddExtensionOption(const Identifier &name, string description, LogicalType parameter,
 	                                   const Value &default_value = Value(), set_option_callback_t function = nullptr,

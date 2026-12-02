@@ -1,5 +1,6 @@
 #include "duckdb/main/client_context.hpp"
 
+#include <absl/algorithm/container.h>
 #include <absl/cleanup/cleanup.h>
 
 #include "duckdb/catalog/catalog.hpp"
@@ -1062,29 +1063,6 @@ static absl::Duration TimeLeft(const optional_idx &deadline) {
 	return absl::Nanoseconds(TimePoint::ToNanos(left));
 }
 
-bool ClientContext::CanSee(CatalogEntry &entry) {
-	auto &role = CurrentRole();
-	return role.is_superuser || EntryVisible(*this, role, entry);
-}
-
-bool ClientContext::CanSeeDatabase(AttachedDatabase &database) {
-	auto &role = CurrentRole();
-	return role.is_superuser || DatabaseVisible(*this, role, database);
-}
-
-void ClientContext::CheckEntryReference(const RoleAccess &role, CatalogEntry &entry) {
-	if (!role.is_superuser) {
-		CheckReference(*this, role, entry);
-	}
-}
-
-void ClientContext::CheckDatabaseReference(const RoleAccess &role, Catalog &catalog) {
-	if (!role.is_superuser && !catalog.IsSystemCatalog() && !catalog.IsTemporaryCatalog() &&
-	    catalog.GetName() != client_data->default_database) {
-		CheckReference(*this, role, catalog.GetAttached());
-	}
-}
-
 void ClientContext::ResolveCurrentRole() {
 	if (current_role_id == DConstants::INVALID_INDEX) {
 		current_role = &RoleAccess::System();
@@ -1092,19 +1070,17 @@ void ClientContext::ResolveCurrentRole() {
 	}
 	current_role = security ? security->Access(current_role_id) : nullptr;
 	if (!current_role) {
-		unknown_role = RoleAccess();
-		unknown_role.role = current_role_id;
+		unknown_role = RoleAccess {.role = current_role_id};
 		current_role = &unknown_role;
 	}
 }
 
 RoleAccess ClientContext::AccessOf(idx_t role) const {
-	if (auto access = security ? security->Access(role) : nullptr) {
-		return *access;
-	}
-	RoleAccess missing;
-	missing.role = role;
-	return missing;
+	return security ? security->AccessOf(role) : RoleAccess {.role = role};
+}
+
+RoleAccess ClientContext::CallerAccess(optional_idx caller) const {
+	return caller.IsValid() ? AccessOf(caller.GetIndex()) : CurrentRole();
 }
 
 void ClientContext::SetCurrentRole(idx_t role) {
@@ -1175,14 +1151,13 @@ void ClientContext::CheckFileAccess(const string &requested, RoleCapability suff
 		return (grant.capability & sufficient) != RoleCapability::None && covers(grant.path);
 	};
 	const auto stored = [&](const StatementProperties &properties) {
-		return std::any_of(properties.storage_locations.begin(), properties.storage_locations.end(), covers);
+		return absl::c_any_of(properties.storage_locations, covers);
 	};
 	bool allowed;
 	if (access_scope) {
 		auto properties = access_scope->properties.get_mutable();
 		auto &role = access_scope->role ? *access_scope->role : CurrentRole();
-		allowed = access_scope->catalog ||
-		          std::any_of(access_scope->storage_locations.begin(), access_scope->storage_locations.end(), covers);
+		allowed = access_scope->catalog || absl::c_any_of(access_scope->storage_locations, covers);
 		if (!allowed && holds(role)) {
 			allowed = true;
 			if (properties) {
@@ -1190,15 +1165,14 @@ void ClientContext::CheckFileAccess(const string &requested, RoleCapability suff
 				if (!role.is_superuser && !properties->hide_secrets) {
 					properties->hide_secrets = true;
 				}
-				if (std::none_of(properties->file_grants.begin(), properties->file_grants.end(), granted)) {
+				if (&role != &security.CurrentRole() && absl::c_none_of(properties->file_grants, granted)) {
 					properties->file_grants.push_back(FileGrant {path, sufficient});
 				}
 			}
 		}
 	} else {
 		auto properties = ActiveStatementProperties();
-		allowed = properties && (stored(*properties) ||
-		                         std::any_of(properties->file_grants.begin(), properties->file_grants.end(), granted));
+		allowed = properties && (stored(*properties) || absl::c_any_of(properties->file_grants, granted));
 	}
 	if (!allowed) {
 		throw PermissionException(

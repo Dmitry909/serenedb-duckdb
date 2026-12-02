@@ -49,7 +49,7 @@ BoundStatement Binder::BindWithReplacementScan(ClientContext &context, BaseTable
 	if (!context.config.use_replacement_scans) {
 		return BoundStatement();
 	}
-	ReplacementScanInput input(ref.GetQualifiedName());
+	ReplacementScanInput input(ref.GetQualifiedName(), entry_retriever);
 	unique_ptr<TableRef> replacement_function;
 
 	// Connection-scoped replacement scans are consulted first
@@ -151,7 +151,7 @@ void Binder::SetSearchPath(Catalog &catalog, const Identifier &schema, const vec
 	entry_retriever.SetSearchPath(GetBodySearchPath(catalog, schema), catalog.GetName(), bindings);
 }
 
-BoundStatement Binder::Bind(BaseTableRef &ref) {
+BoundStatement Binder::Bind(BaseTableRef &ref, TableRefUse use) {
 	QueryErrorContext error_context(ref.query_location);
 	// CTEs and views are also referred to using BaseTableRefs, hence need to distinguish here
 	// check if the table name refers to a CTE
@@ -235,7 +235,7 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		}
 		auto &config = DBConfig::GetConfig(context);
 		if (context.config.use_replacement_scans && Settings::Get<EnableExternalAccessSetting>(config) &&
-		    ExtensionHelper::IsFullPath(full_path)) {
+		    ExtensionHelper::IsFullPath(full_path) && CheckAs().Has(RoleCapability::ReadServerFiles)) {
 			auto &fs = FileSystem::GetFileSystem(context);
 			if (!fs.IsDisabledForPath(full_path) && fs.FileExists(full_path)) {
 				throw BinderException(
@@ -302,14 +302,15 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		if (entry_at_clause) {
 			logical_get->at_clause = make_uniq<BoundAtClause>(entry_at_clause->Unit(), entry_at_clause->GetValue());
 		}
+		logical_get->caller_role = CallerRole();
 		auto &col_ids = logical_get->GetMutableColumnIds();
 		// The binding carries this entry, and column binding reads the table's
 		// column model from it (star-expansion, generated-column expansion,
 		// column validation). A facade catalog delegates the scan to a storage
 		// table in another catalog, so bind the alias to the catalog-resolved
 		// entry the user named -- not the storage table inside the LogicalGet.
-		CheckTableRead(bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, table),
-		               table);
+		bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, table).checks =
+		    ReadChecks(table, use);
 		BoundStatement result;
 		result.types = table_types;
 		result.names = table_names;
@@ -319,18 +320,11 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 	case CatalogType::VIEW_ENTRY: {
 		// the node is a view: get the query that the view represents
 		auto &view_catalog_entry = table_or_view->Cast<ViewCatalogEntry>();
-		shared_ptr<ColumnReadCheck> column_read;
 		auto &role = CheckAs();
-		auto &view_permissions = EffectivePermissions(context, view_catalog_entry);
-		if (table_ref_use != TableRefUse::UTILITY_TARGET &&
-		    (!IsUnowned(view_catalog_entry) || view_catalog_entry.ParentCatalog().IsSystemCatalog()) &&
-		    !role.Can(CatalogType::TABLE_ENTRY, view_permissions, AclMode::Select)) {
-			column_read = make_shared_ptr<ColumnReadCheck>(view_catalog_entry, view_permissions, role, true,
-			                                               EffectiveColumnAcls(context, view_catalog_entry));
-			if (!column_read->CanReadAny()) {
-				ThrowPermissionDenied(view_catalog_entry);
-			}
-			global_binder_state->column_reads.push_back(column_read);
+		auto checks = use == TableRefUse::UTILITY_TARGET ? RelationChecks()
+		                                                 : ReadChecks(view_catalog_entry, ChecksOf(view_catalog_entry));
+		if (checks.role && !role.CanColumns(view_catalog_entry, AclMode::Select, {})) {
+			ThrowPermissionDenied(view_catalog_entry);
 		}
 		// We need to use a new binder for the view that doesn't reference any CTEs
 		// defined for this binder so there are no collisions between the CTEs defined
@@ -338,9 +332,9 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		auto view_binder = Binder::CreateBinder(context, this, BinderType::VIEW_BINDER);
 		view_binder->SetCanContainNulls(true);
 		if (!role.IsSystem() && view_catalog_entry.security_invoker) {
-			view_binder->check_as = &CurrentRole();
+			view_binder->acting.privileges = &CurrentRole();
 		} else if (!role.IsSystem() && !IsUnowned(view_catalog_entry)) {
-			view_binder->check_as = &AccessOf(view_catalog_entry.permissions.owner);
+			view_binder->acting.privileges = &AccessOf(view_catalog_entry.permissions.owner);
 		}
 
 		// The view may contain CTEs, but maybe only in the cte_map, so we need create CTE nodes for them
@@ -386,8 +380,7 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 			    view_catalog_entry.ParentSchema(context).GetQualifiedName(view_catalog_entry.name), bound_child.types,
 			    entry_at_clause, std::move(bound_child.plan));
 		}
-		bind_context.AddView(root_index, subquery.alias, subquery, bound_child, view_catalog_entry).column_read =
-		    std::move(column_read);
+		bind_context.AddView(root_index, subquery.alias, subquery, bound_child, view_catalog_entry).checks = checks;
 		return bound_child;
 	}
 	default:

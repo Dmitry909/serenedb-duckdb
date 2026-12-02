@@ -1,12 +1,10 @@
 #include "duckdb/parser/parsed_data/alter_scalar_function_info.hpp"
 #include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/function/macro_function.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
 namespace duckdb {
-
-static string ParameterTypesToSQL(const vector<LogicalType> &types) {
-	return "(" + StringUtil::Join(types, ", ", [](const LogicalType &type) { return type.ToString(); }) + ")";
-}
 
 //===--------------------------------------------------------------------===//
 // AlterScalarFunctionInfo
@@ -26,10 +24,6 @@ CatalogType AlterScalarFunctionInfo::GetCatalogType() const {
 	return CatalogType::SCALAR_FUNCTION_ENTRY;
 }
 
-string AlterScalarFunctionInfo::RoutineKeyword() const {
-	return !include_procedures ? "FUNCTION" : !include_functions ? "PROCEDURE" : "ROUTINE";
-}
-
 unique_ptr<AlterInfo> RenameScalarFunctionInfo::Copy() const {
 	auto result = make_uniq<RenameScalarFunctionInfo>(GetAlterEntryData(), new_name);
 	result->include_functions = include_functions;
@@ -41,13 +35,13 @@ unique_ptr<AlterInfo> RenameScalarFunctionInfo::Copy() const {
 }
 
 string RenameScalarFunctionInfo::ToString() const {
-	string result = "ALTER " + RoutineKeyword() + " ";
+	string result = "ALTER " + ParseInfo::RoutineKeyword(include_functions, include_procedures) + " ";
 	if (if_not_found == OnEntryNotFound::RETURN_NULL) {
 		result += "IF EXISTS ";
 	}
 	result += GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
 	if (has_func_args) {
-		result += ParameterTypesToSQL(func_parameters);
+		result += "(" + MacroFunction::ParameterTypesToString(func_parameters) + ")";
 	}
 	return result + " RENAME TO " + SQLIdentifier(new_name) + ";";
 }
@@ -64,8 +58,8 @@ unique_ptr<AlterInfo> AlterFunctionAttributesInfo::Copy() const {
 	auto result = make_uniq<AlterFunctionAttributesInfo>(GetAlterEntryData());
 	result->include_functions = include_functions;
 	result->include_procedures = include_procedures;
-	result->parameter_types = parameter_types;
-	result->has_parameter_types = has_parameter_types;
+	result->func_parameters = func_parameters;
+	result->has_func_args = has_func_args;
 	result->set_security = set_security;
 	result->security_definer = security_definer;
 	result->set_stability = set_stability;
@@ -78,10 +72,10 @@ unique_ptr<AlterInfo> AlterFunctionAttributesInfo::Copy() const {
 }
 
 string AlterFunctionAttributesInfo::ToString() const {
-	string result =
-	    "ALTER " + RoutineKeyword() + " " + GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
-	if (has_parameter_types) {
-		result += ParameterTypesToSQL(parameter_types);
+	string result = "ALTER " + ParseInfo::RoutineKeyword(include_functions, include_procedures) + " " +
+	                GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
+	if (has_func_args) {
+		result += "(" + MacroFunction::ParameterTypesToString(func_parameters) + ")";
 	}
 	if (set_security) {
 		result += security_definer ? " SECURITY DEFINER" : " SECURITY INVOKER";
@@ -98,10 +92,7 @@ string AlterFunctionAttributesInfo::ToString() const {
 		result += " RESET ALL";
 	}
 	for (auto &entry : config) {
-		auto separator = entry.find('=');
-		result += separator == string::npos
-		              ? " SET " + entry + " FROM CURRENT"
-		              : " SET " + entry.substr(0, separator) + " TO " + entry.substr(separator + 1);
+		result += " SET " + Settings::ConfigToSQL(entry);
 	}
 	return result + ";";
 }

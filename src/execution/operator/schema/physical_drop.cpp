@@ -1,5 +1,7 @@
 #include "duckdb/execution/operator/schema/physical_drop.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/privileges.hpp"
+#include "duckdb/common/reference_map.hpp"
 #include "duckdb/execution/operator/helper/physical_reset.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -88,65 +90,63 @@ static Catalog &DropCatalog(ClientContext &context, const DropInfo &target) {
 }
 
 static optional_ptr<CatalogEntry> DropTarget(ClientContext &context, const DropInfo &target) {
-	switch (target.type) {
-	case CatalogType::SCHEMA_ENTRY: {
+	if (target.type == CatalogType::SCHEMA_ENTRY) {
 		auto &path = target.GetQualifiedName().Path();
 		return Catalog::GetSchema(context, path.front(), vector<Identifier>(path.begin() + 1, path.end()),
 		                          OnEntryNotFound::RETURN_NULL)
 		    .get();
 	}
-	case CatalogType::FOREIGN_SERVER_ENTRY:
+	if (IsCatalogLevel(target.type)) {
 		return nullptr;
-	default:
-		return Catalog::GetEntry(context, EntryLookupInfo(target.type, target.GetQualifiedName()),
-		                         OnEntryNotFound::RETURN_NULL);
 	}
+	return Catalog::GetEntry(context, EntryLookupInfo(target.type, target.GetQualifiedName()),
+	                         OnEntryNotFound::RETURN_NULL);
 }
 
-static void DropTogether(ClientContext &context, DropInfo &info) {
-	if (info.additional_drops.empty()) {
-		DropCatalog(context, info).DropEntry(context, info);
-		return;
-	}
-	vector<reference<DropInfo>> unresolved;
-	catalog_entry_vector_t entries;
-	catalog_entry_map_t<vector<reference<DropInfo>>> targets;
-	auto resolve = [&](DropInfo &target) {
-		auto entry = DropTarget(context, target);
-		if (!entry || (!entries.empty() && &entries[0].get().ParentCatalog() != &entry->ParentCatalog())) {
-			unresolved.push_back(target);
-			return;
+static void DropTogether(ClientContext &context, const DropInfo &info) {
+	DropInfo drop(info);
+	const auto target = [&](const ObjectReference &object) {
+		drop.type = object.type;
+		drop.SetQualifiedName(object.name);
+		drop.func_parameters = object.func_parameters;
+		drop.has_func_args = object.has_func_args;
+	};
+	vector<reference<Catalog>> catalogs;
+	reference_map_t<Catalog, catalog_entry_vector_t> entries;
+	catalog_entry_map_t<vector<reference<const ObjectReference>>> targets;
+	for (auto &object : info.objects) {
+		target(object);
+		auto entry = DropTarget(context, drop);
+		if (!entry) {
+			DropCatalog(context, drop).DropEntry(context, drop);
+			continue;
 		}
 		auto &listed = targets[*entry];
 		if (listed.empty()) {
-			entries.push_back(*entry);
+			auto &catalog_entries = entries[entry->ParentCatalog()];
+			if (catalog_entries.empty()) {
+				catalogs.push_back(entry->ParentCatalog());
+			}
+			catalog_entries.push_back(*entry);
 		}
-		listed.push_back(target);
-	};
-	resolve(info);
-	for (auto &target : info.additional_drops) {
-		resolve(*target);
+		listed.push_back(object);
 	}
-	for (auto &target : unresolved) {
-		DropCatalog(context, target).DropEntry(context, target);
-	}
-	if (entries.empty()) {
-		return;
-	}
-	auto &catalog = entries[0].get().ParentCatalog();
-	if (!info.cascade && entries.size() > 1) {
-		catalog.RefuseDroppingTogether(catalog.GetCatalogTransaction(context), entries);
-	}
-	vector<idx_t> together;
-	for (auto &entry : entries) {
-		together.push_back(entry.get().oid);
-	}
-	for (auto &entry : catalog.DropOrder(catalog.GetCatalogTransaction(context), entries)) {
-		for (auto &target : targets[entry]) {
-			auto drop = target.get().Copy();
-			drop->if_not_found = OnEntryNotFound::RETURN_NULL;
-			drop->dropped_together = together;
-			DropCatalog(context, *drop).DropEntry(context, *drop);
+	drop.if_not_found = OnEntryNotFound::RETURN_NULL;
+	for (auto &catalog : catalogs) {
+		auto &catalog_entries = entries[catalog];
+		auto transaction = catalog.get().GetCatalogTransaction(context);
+		if (!info.cascade && catalog_entries.size() > 1) {
+			catalog.get().RefuseDroppingTogether(transaction, catalog_entries);
+		}
+		drop.dropped_together.clear();
+		for (auto &entry : catalog_entries) {
+			drop.dropped_together.push_back(entry.get().oid);
+		}
+		for (auto &entry : catalog.get().DropOrder(transaction, catalog_entries)) {
+			for (auto &object : targets[entry]) {
+				target(object);
+				DropCatalog(context, drop).DropEntry(context, drop);
+			}
 		}
 	}
 }
@@ -174,7 +174,7 @@ SourceResultType PhysicalDrop::GetDataInternal(ExecutionContext &context, DataCh
 		D_ASSERT(info->extra_drop_info);
 		auto &extra_info = info->extra_drop_info->Cast<ExtraDropSecretInfo>();
 		SecretManager::Get(context.client)
-		    .DropSecretByName(context.client, info->GetQualifiedName().Name(), info->if_not_found,
+		    .DropSecretByName(context.client, info->objects.front().name.Name(), info->if_not_found,
 		                      extra_info.persist_mode, Identifier(extra_info.secret_storage));
 		break;
 	}
@@ -190,21 +190,21 @@ SourceResultType PhysicalDrop::GetDataInternal(ExecutionContext &context, DataCh
 		auto &base_table_ref = trigger_extra.base_table->Cast<BaseTableRef>();
 		auto &table_entry = Catalog::GetEntry<TableCatalogEntry>(context.client, base_table_ref.GetQualifiedName());
 		auto transaction = table_entry.ParentCatalog().GetCatalogTransaction(context.client);
-		if (info->if_not_found != OnEntryNotFound::THROW_EXCEPTION &&
-		    !table_entry.GetTrigger(transaction, info->GetQualifiedName().Name())) {
+		auto &trigger = info->objects.front().name.Name();
+		if (info->if_not_found != OnEntryNotFound::THROW_EXCEPTION && !table_entry.GetTrigger(transaction, trigger)) {
 			break;
 		}
-		if (!table_entry.DropTrigger(transaction, info->GetQualifiedName().Name(), info->cascade)) {
+		if (!table_entry.DropTrigger(transaction, trigger, info->cascade)) {
 			if (info->if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
-				throw CatalogException("Trigger with name %s does not exist on table %s",
-				                       info->GetQualifiedName().Name(), base_table_ref.Table());
+				throw CatalogException("Trigger with name %s does not exist on table %s", trigger,
+				                       base_table_ref.Table());
 			}
 		}
 		break;
 	}
 	case CatalogType::ROLE_ENTRY: {
-		auto &catalog = Catalog::GetDDLCatalog(context.client, info->type, info->GetQualifiedName().Catalog());
-		catalog.DropEntry(context.client, *info);
+		auto &catalog = Catalog::GetSystemCatalog(context.client);
+		catalog.DropRole(catalog.GetCatalogTransaction(context.client), *info);
 		break;
 	}
 	default:

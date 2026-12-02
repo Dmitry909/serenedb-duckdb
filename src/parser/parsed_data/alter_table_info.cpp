@@ -2,12 +2,51 @@
 
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/parser/parsed_data/create_role_info.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/logical_type_info.hpp"
+#include "duckdb/function/macro_function.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/constraint.hpp"
-#include "duckdb/parser/keyword_helper.hpp"
 
 namespace duckdb {
+
+static string DottedNameToSQL(const string &name) {
+	return StringUtil::Join(StringUtil::Split(name, '.'), ".",
+	                        [](const string &part) { return SQLIdentifier::ToString(part); });
+}
+
+static string PrivilegesToSQL(AclMode privileges, const vector<ColumnPrivilege> &columns) {
+	vector<string> items;
+	for (auto &named : ACL_PRIVILEGES) {
+		if ((privileges & named.mode) != AclMode::NoRights) {
+			items.emplace_back(named.keyword);
+		}
+		vector<string> names;
+		for (auto &column : columns) {
+			if ((column.privileges & named.mode) != AclMode::NoRights) {
+				names.push_back(SQLIdentifier::ToString(column.column));
+			}
+		}
+		if (!names.empty()) {
+			items.push_back(string(named.keyword) + " (" + StringUtil::Join(names, ", ") + ")");
+		}
+	}
+	return StringUtil::Join(items, ", ");
+}
+
+static string ConfigClauseToSQL(const vector<string> &set_config, const vector<string> &reset_config,
+                                bool reset_all_config) {
+	if (reset_all_config) {
+		return " RESET ALL";
+	}
+	if (!reset_config.empty()) {
+		return " RESET " + Settings::ConfigNameToSQL(reset_config[0]);
+	}
+	if (set_config.empty()) {
+		return string();
+	}
+	return " SET " + Settings::ConfigToSQL(set_config[0]);
+}
 
 //===--------------------------------------------------------------------===//
 // ChangeOwnershipInfo
@@ -76,18 +115,29 @@ CatalogType SetCommentInfo::GetCatalogType() const {
 }
 
 unique_ptr<AlterInfo> SetCommentInfo::Copy() const {
-	return make_uniq_base<AlterInfo, SetCommentInfo>(entry_catalog_type, GetQualifiedName().Catalog(),
-	                                                 GetQualifiedName().Schema(), GetQualifiedName().Name(),
-	                                                 comment_value, if_not_found);
+	auto result =
+	    make_uniq<SetCommentInfo>(entry_catalog_type, GetQualifiedName().Catalog(), GetQualifiedName().Schema(),
+	                              GetQualifiedName().Name(), comment_value, if_not_found);
+	result->overload_oid = overload_oid;
+	result->func_parameters = func_parameters;
+	result->has_func_args = has_func_args;
+	result->include_functions = include_functions;
+	result->include_procedures = include_procedures;
+	return std::move(result);
 }
 
 string SetCommentInfo::ToString() const {
 	string result = "";
 
 	result += "COMMENT ON ";
-	result += ParseInfo::TypeToString(entry_catalog_type);
+	result += entry_catalog_type == CatalogType::MACRO_ENTRY
+	              ? ParseInfo::RoutineKeyword(include_functions, include_procedures)
+	              : ParseInfo::TypeToString(entry_catalog_type);
 	result += " ";
 	result += GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
+	if (has_func_args) {
+		result += "(" + MacroFunction::ParameterTypesToString(func_parameters) + ")";
+	}
 	result += " IS ";
 	result += comment_value.ToSQLString();
 
@@ -111,17 +161,28 @@ CatalogType SetSchemaInfo::GetCatalogType() const {
 }
 
 unique_ptr<AlterInfo> SetSchemaInfo::Copy() const {
-	return make_uniq_base<AlterInfo, SetSchemaInfo>(entry_catalog_type, GetAlterEntryData(), new_schema);
+	auto result = make_uniq<SetSchemaInfo>(entry_catalog_type, GetAlterEntryData(), new_schema);
+	result->overload_oid = overload_oid;
+	result->func_parameters = func_parameters;
+	result->has_func_args = has_func_args;
+	result->include_functions = include_functions;
+	result->include_procedures = include_procedures;
+	return std::move(result);
 }
 
 string SetSchemaInfo::ToString() const {
 	string result = "ALTER ";
-	result += ParseInfo::TypeToString(entry_catalog_type);
+	result += entry_catalog_type == CatalogType::MACRO_ENTRY
+	              ? ParseInfo::RoutineKeyword(include_functions, include_procedures)
+	              : ParseInfo::TypeToString(entry_catalog_type);
 	result += " ";
 	if (if_not_found == OnEntryNotFound::RETURN_NULL) {
 		result += "IF EXISTS ";
 	}
 	result += GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
+	if (has_func_args) {
+		result += "(" + MacroFunction::ParameterTypesToString(func_parameters) + ")";
+	}
 	result += " SET SCHEMA ";
 	result += SQLIdentifier(new_schema);
 	result += ";";
@@ -154,51 +215,127 @@ unique_ptr<AlterInfo> AlterPermissionsInfo::Copy() const {
 	result->grantee_id = grantee_id;
 	result->granted_by = granted_by;
 	result->grantors = grantors;
+	result->best_grantor = best_grantor;
 	result->revoke = revoke;
 	result->with_grant_option = with_grant_option;
 	result->option_only = option_only;
 	result->cascade = cascade;
 	result->default_objtype = default_objtype;
-	result->for_role = for_role;
-	result->default_schema = default_schema;
 	result->target_role = target_role;
 	result->default_scope = default_scope;
+	result->default_acl_oid = default_acl_oid;
 	result->all_in_schema = all_in_schema;
 	result->include_functions = include_functions;
 	result->include_procedures = include_procedures;
-	result->foreign_data_wrapper_id = foreign_data_wrapper_id;
-	result->object_owner_id = object_owner_id;
-	result->parameter = parameter;
 	result->drop_owned_role_id = drop_owned_role_id;
-	result->language_id = language_id;
-	result->relation_id = relation_id;
-	result->relation_acl = relation_acl;
+	result->overload_oid = overload_oid;
+	result->func_parameters = func_parameters;
+	result->has_func_args = has_func_args;
+	result->objects = objects;
+	result->grantees = grantees;
+	result->grantee_ids = grantee_ids;
+	result->for_roles = for_roles;
+	result->target_roles = target_roles;
+	result->default_schemas = default_schemas;
+	result->default_scopes = default_scopes;
 	return std::move(result);
 }
 
+static string TargetKeywordToSQL(const AlterPermissionsInfo &info) {
+	if (info.entry_catalog_type == CatalogType::MACRO_ENTRY) {
+		return ParseInfo::RoutineKeyword(info.include_functions, info.include_procedures);
+	}
+	return ParseInfo::TypeToString(info.entry_catalog_type);
+}
+
+static string GrantTargetToSQL(const AlterPermissionsInfo &info) {
+	switch (info.entry_catalog_type) {
+	case CatalogType::VIEW_ENTRY:
+		return "TABLE";
+	case CatalogType::FOREIGN_SERVER_ENTRY:
+		return "FOREIGN SERVER";
+	default:
+		return TargetKeywordToSQL(info);
+	}
+}
+
+static string GrantObjectsToSQL(CatalogType type, bool include_functions, bool include_procedures) {
+	if (type == CatalogType::MACRO_ENTRY) {
+		return ParseInfo::RoutineKeyword(include_functions, include_procedures) + "S";
+	}
+	return ParseInfo::TypeToString(type) + "S";
+}
+
+static string PermissionsTargetToSQL(const AlterPermissionsInfo &info, const QualifiedName &name,
+                                     const vector<LogicalType> &func_parameters, bool has_func_args) {
+	if (info.entry_catalog_type == CatalogType::PARAMETER_ENTRY) {
+		return Settings::ConfigNameToSQL(name.Name().GetIdentifierName());
+	}
+	if (info.all_in_schema) {
+		return name.ToString();
+	}
+	auto target = name.ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
+	if (has_func_args) {
+		target += "(" + MacroFunction::ParameterTypesToString(func_parameters) + ")";
+	}
+	return target;
+}
+
+template <class T>
+static vector<T> ListedOr(const vector<T> &listed, const T &single) {
+	if (listed.empty() && !single.empty()) {
+		return {single};
+	}
+	return listed;
+}
+
 string AlterPermissionsInfo::ToString() const {
-	auto object = StringUtil::Upper(PermissionKindName(entry_catalog_type)) + " " +
-	              GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
+	vector<string> objects_sql;
+	for (auto &object : objects) {
+		objects_sql.push_back(PermissionsTargetToSQL(*this, object.name, object.func_parameters, object.has_func_args));
+	}
+	if (objects.empty()) {
+		objects_sql.push_back(PermissionsTargetToSQL(*this, GetQualifiedName(), func_parameters, has_func_args));
+	}
+	auto targets = StringUtil::Join(objects_sql, ", ");
 	if (!new_owner.empty()) {
-		if (entry_catalog_type == CatalogType::MACRO_ENTRY) {
-			const auto kind = !include_procedures ? "FUNCTION " : !include_functions ? "PROCEDURE " : "ROUTINE ";
-			object = kind + GetQualifiedName().ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
-		}
-		return "ALTER " + object + " OWNER TO " + new_owner + ";";
+		return "ALTER " + TargetKeywordToSQL(*this) + " " + targets + " OWNER TO " + new_owner.ToString() + ";";
 	}
-	vector<string> names;
-	for (auto bit = static_cast<uint64_t>(AclMode::Insert); bit <= static_cast<uint64_t>(AclMode::Maintain);
-	     bit <<= 1) {
-		if ((privileges & static_cast<AclMode>(bit)) != AclMode::NoRights) {
-			names.push_back(StringUtil::Upper(EnumUtil::ToString(static_cast<AclMode>(bit))));
-		}
-	}
-	auto grant = string(revoke ? "REVOKE " : "GRANT ") + StringUtil::Join(names, ", ") + " ON ";
-	auto to = string(revoke ? " FROM " : " TO ") + grantee + ";";
+	string result;
 	if (default_objtype != CatalogType::INVALID) {
-		return "ALTER DEFAULT PRIVILEGES " + grant + StringUtil::Upper(PermissionKindName(default_objtype)) + "S" + to;
+		result = "ALTER DEFAULT PRIVILEGES ";
+		if (!for_roles.empty()) {
+			result += "FOR ROLE " + RoleSpec::ToString(for_roles) + " ";
+		}
+		if (!default_schemas.empty()) {
+			result += "IN SCHEMA " + StringUtil::Join(default_schemas, ", ", DottedNameToSQL) + " ";
+		}
 	}
-	return grant + object + to;
+	result += revoke ? "REVOKE " : "GRANT ";
+	if (revoke && option_only) {
+		result += "GRANT OPTION FOR ";
+	}
+	result += PrivilegesToSQL(privileges, column_privileges) + " ON ";
+	if (default_objtype != CatalogType::INVALID) {
+		result += GrantObjectsToSQL(default_objtype, true, false);
+	} else if (all_in_schema) {
+		result += "ALL " + GrantObjectsToSQL(entry_catalog_type, include_functions, include_procedures) +
+		          " IN SCHEMA " + targets;
+	} else {
+		result += GrantTargetToSQL(*this) + " " + targets;
+	}
+	result += revoke ? " FROM " : " TO ";
+	result += RoleSpec::ToString(ListedOr(grantees, grantee));
+	if (!revoke && with_grant_option) {
+		result += " WITH GRANT OPTION";
+	}
+	if (!granted_by.empty()) {
+		result += " GRANTED BY " + granted_by.ToString();
+	}
+	if (revoke && cascade) {
+		result += " CASCADE";
+	}
+	return result + ";";
 }
 
 ReplaceDefinitionInfo::ReplaceDefinitionInfo(unique_ptr<CreateInfo> definition_p)
@@ -260,6 +397,9 @@ unique_ptr<AlterInfo> AlterRoleInfo::Copy() const {
 	result->reset_config = reset_config;
 	result->set_config = set_config;
 	result->grant_role = grant_role;
+	result->granted_roles = granted_roles;
+	result->grantor_ids = grantor_ids;
+	result->members = members;
 	result->revoke = revoke;
 	result->option_only = option_only;
 	result->admin_option = admin_option;
@@ -267,58 +407,77 @@ unique_ptr<AlterInfo> AlterRoleInfo::Copy() const {
 	result->set_option = set_option;
 	result->grant_role_id = grant_role_id;
 	result->grantor_id = grantor_id;
+	result->granted_by = granted_by;
+	result->cascade = cascade;
 	result->alter_group = alter_group;
+	result->role_type = role_type;
 	return std::move(result);
 }
 
-string AlterRoleInfo::ToString() const {
-	auto role = SQLIdentifier::ToString(GetQualifiedName().Name());
-	if (!grant_role.empty()) {
-		auto granted = SQLIdentifier::ToString(grant_role);
-		if (revoke) {
-			return string("REVOKE ") + (option_only ? "ADMIN OPTION FOR " : "") + granted + " FROM " + role + ";";
-		}
-		vector<string> options;
-		for (auto [keyword, value] : {std::pair<const char *, int8_t> {"ADMIN", admin_option},
-		                              std::pair<const char *, int8_t> {"INHERIT", inherit_option},
-		                              std::pair<const char *, int8_t> {"SET", set_option}}) {
-			if (value != -1) {
-				options.push_back(keyword + string(value ? " TRUE" : " FALSE"));
-			}
-		}
-		return "GRANT " + granted + " TO " + role +
-		       (options.empty() ? "" : " WITH " + StringUtil::Join(options, ", ")) + ";";
+RoleSpec AlterRoleInfo::Target() const {
+	RoleSpec target(GetQualifiedName().Name());
+	target.type = role_type;
+	return target;
+}
+
+static string MembershipToSQL(const AlterRoleInfo &info) {
+	auto roles = info.granted_roles.empty() ? info.grant_role.ToString() : RoleSpec::ToString(info.granted_roles);
+	auto members = info.members.empty() ? info.Target().ToString() : RoleSpec::ToString(info.members);
+	if (info.alter_group) {
+		return "ALTER GROUP " + roles + (info.revoke ? " DROP USER " : " ADD USER ") + members + ";";
 	}
-	auto result = "ALTER ROLE " + role;
+	string result = info.revoke ? "REVOKE " : "GRANT ";
+	if (info.revoke && info.option_only) {
+		result += info.admin_option == 0 ? "ADMIN" : info.inherit_option == 0 ? "INHERIT" : "SET";
+		result += " OPTION FOR ";
+	}
+	result += roles + (info.revoke ? " FROM " : " TO ") + members;
+	if (!info.revoke) {
+		vector<string> options;
+		auto option = [&](const char *name, int8_t value) {
+			if (value >= 0) {
+				options.push_back(string(name) + (value ? " TRUE" : " FALSE"));
+			}
+		};
+		option("ADMIN", info.admin_option);
+		option("INHERIT", info.inherit_option);
+		option("SET", info.set_option);
+		if (!options.empty()) {
+			result += " WITH " + StringUtil::Join(options, ", ");
+		}
+	}
+	if (!info.granted_by.empty()) {
+		result += " GRANTED BY " + info.granted_by.ToString();
+	}
+	if (info.revoke && info.cascade) {
+		result += " CASCADE";
+	}
+	return result + ";";
+}
+
+string AlterRoleInfo::ToString() const {
+	if (!grant_role.empty() || !granted_roles.empty()) {
+		return MembershipToSQL(*this);
+	}
+	string result = "ALTER ROLE " + Target().ToString();
 	if (!new_name.empty()) {
 		return result + " RENAME TO " + SQLIdentifier::ToString(new_name) + ";";
 	}
-	if (reset_all_config) {
-		return result + " RESET ALL;";
+	auto config = ConfigClauseToSQL(set_config, reset_config, reset_all_config);
+	if (!config.empty()) {
+		return result + config + ";";
 	}
-	if (!reset_config.empty()) {
-		D_ASSERT(reset_config.size() == 1);
-		return result + " RESET " + SQLIdentifier::ToString(reset_config[0]) + ";";
-	}
-	if (!set_config.empty()) {
-		D_ASSERT(set_config.size() == 1);
-		auto &setting = set_config[0];
-		auto separator = setting.find('=');
-		return result + " SET " + SQLIdentifier::ToString(setting.substr(0, separator)) + " = " +
-		       SQLString::ToString(setting.substr(separator + 1)) + ";";
-	}
-	vector<string> options;
-	AppendRoleOptions(options, set_options, clear_options);
+	result += " WITH" + RoleOptionsToSQL(set_options, clear_options);
 	if (set_conn_limit) {
-		options.push_back("CONNECTION LIMIT " + std::to_string(conn_limit));
+		result += " CONNECTION LIMIT " + std::to_string(conn_limit);
 	}
 	if (set_valid_until) {
-		options.push_back("VALID UNTIL " + RoleValidUntilToString(valid_until));
+		result += " VALID UNTIL " + SQLString::ToString(Value::TIMESTAMPTZ(timestamp_tz_t(valid_until)).ToString());
 	}
 	if (set_password) {
-		options.push_back(null_password ? "PASSWORD NULL" : "PASSWORD " + SQLString::ToString(password));
+		result += null_password ? " PASSWORD NULL" : " PASSWORD " + SQLString::ToString(password);
 	}
-	return result + " WITH " + StringUtil::Join(options, " ") + ";";
+	return result + ";";
 }
 
 AlterDatabaseSettingsInfo::AlterDatabaseSettingsInfo(Identifier database)
@@ -330,7 +489,8 @@ AlterDatabaseSettingsInfo::AlterDatabaseSettingsInfo() : AlterInfo(AlterType::AL
 }
 
 CatalogType AlterDatabaseSettingsInfo::GetCatalogType() const {
-	return CatalogType::DATABASE_ENTRY;
+	return set_connection_limit || set_allow_connections ? CatalogType::DATABASE_ENTRY
+	                                                     : CatalogType::DB_ROLE_SETTING_ENTRY;
 }
 
 unique_ptr<AlterInfo> AlterDatabaseSettingsInfo::Copy() const {
@@ -339,6 +499,7 @@ unique_ptr<AlterInfo> AlterDatabaseSettingsInfo::Copy() const {
 	result->if_not_found = if_not_found;
 	result->role = role;
 	result->role_id = role_id;
+	result->database_id = database_id;
 	result->all_roles = all_roles;
 	result->reset_all_config = reset_all_config;
 	result->reset_config = reset_config;
@@ -351,21 +512,28 @@ unique_ptr<AlterInfo> AlterDatabaseSettingsInfo::Copy() const {
 }
 
 string AlterDatabaseSettingsInfo::ToString() const {
-	auto &database = GetQualifiedName().Name().GetIdentifierName();
+	auto database = SQLIdentifier::ToString(GetQualifiedName().Name());
+	auto config = ConfigClauseToSQL(set_config, reset_config, reset_all_config);
+	if (all_roles && GetQualifiedName().Name().empty()) {
+		return "ALTER ROLE ALL" + config + ";";
+	}
 	if (all_roles) {
-		return "ALTER ROLE ALL IN DATABASE " + database + ";";
+		return "ALTER ROLE ALL IN DATABASE " + database + config + ";";
 	}
-	if (role.empty()) {
-		string options;
-		if (set_allow_connections) {
-			options += allow_connections ? " ALLOW_CONNECTIONS TRUE" : " ALLOW_CONNECTIONS FALSE";
-		}
-		if (set_connection_limit) {
-			options += " CONNECTION LIMIT " + std::to_string(connection_limit);
-		}
-		return "ALTER DATABASE " + database + options + ";";
+	if (!role.empty()) {
+		return "ALTER ROLE " + role.ToString() + " IN DATABASE " + database + config + ";";
 	}
-	return "ALTER ROLE " + role + " IN DATABASE " + database + ";";
+	if (!config.empty()) {
+		return "ALTER DATABASE " + database + config + ";";
+	}
+	string options;
+	if (set_allow_connections) {
+		options += allow_connections ? " ALLOW_CONNECTIONS TRUE" : " ALLOW_CONNECTIONS FALSE";
+	}
+	if (set_connection_limit) {
+		options += " CONNECTION LIMIT " + std::to_string(connection_limit);
+	}
+	return "ALTER DATABASE " + database + options + ";";
 }
 
 ReassignOwnedInfo::ReassignOwnedInfo() : AlterInfo(AlterType::REASSIGN_OWNED) {
@@ -386,7 +554,7 @@ unique_ptr<AlterInfo> ReassignOwnedInfo::Copy() const {
 }
 
 string ReassignOwnedInfo::ToString() const {
-	return "REASSIGN OWNED BY " + StringUtil::Join(roles, ", ") + " TO " + new_owner + ";";
+	return "REASSIGN OWNED BY " + RoleSpec::ToString(roles) + " TO " + new_owner.ToString() + ";";
 }
 
 DropOwnedInfo::DropOwnedInfo() : AlterInfo(AlterType::DROP_OWNED) {
@@ -407,7 +575,7 @@ unique_ptr<AlterInfo> DropOwnedInfo::Copy() const {
 }
 
 string DropOwnedInfo::ToString() const {
-	return "DROP OWNED BY " + StringUtil::Join(roles, ", ") + (cascade ? " CASCADE;" : ";");
+	return "DROP OWNED BY " + RoleSpec::ToString(roles) + (cascade ? " CASCADE;" : ";");
 }
 
 //===--------------------------------------------------------------------===//

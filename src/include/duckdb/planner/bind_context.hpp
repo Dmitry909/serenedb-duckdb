@@ -56,8 +56,6 @@ public:
 	//! Like GetMatchingBindings, but returns the top 3 most similar bindings (in levenshtein distance) instead of the
 	//! matching ones
 	vector<Identifier> GetSimilarBindings(const Identifier &column_name);
-	void CheckColumnsVisible();
-	void CheckColumnsVisible(Binding &binding);
 
 	optional_ptr<CTEBinding> GetCTEBinding(const BindingAlias &ctename);
 	//! Binds a column expression to the base table. Returns the bound expression
@@ -105,10 +103,10 @@ public:
 	                           const vector<LogicalType> &types, vector<ColumnIndex> &bound_column_ids,
 	                           TableCatalogEntry &entry, virtual_column_map_t virtual_columns);
 	//! Adds a call to a table function with the given alias to the BindContext.
-	TableBinding &AddTableFunction(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
-	                               const vector<LogicalType> &types, vector<ColumnIndex> &bound_column_ids,
-	                               optional_ptr<StandardEntry> entry, virtual_column_map_t virtual_columns,
-	                               vector<column_t> row_id_columns = {});
+	void AddTableFunction(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
+	                      const vector<LogicalType> &types, vector<ColumnIndex> &bound_column_ids,
+	                      optional_ptr<StandardEntry> entry, virtual_column_map_t virtual_columns,
+	                      vector<column_t> row_id_columns = {});
 	//! Adds a table view with a given alias to the BindContext.
 	EntryBinding &AddView(TableIndex index, const Identifier &alias, SubqueryRef &ref, BoundStatement &subquery,
 	                      ViewCatalogEntry &view);

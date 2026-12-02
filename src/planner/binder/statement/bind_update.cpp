@@ -1,5 +1,4 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -19,7 +18,6 @@
 #include "duckdb/storage/data_table.hpp"
 
 #include <absl/algorithm/container.h>
-#include <absl/cleanup/cleanup.h>
 
 namespace duckdb {
 
@@ -110,7 +108,6 @@ void Binder::BindUpdateSet(TableIndex proj_index, unique_ptr<LogicalOperator> &r
 		auto &colname = set_info.columns[i];
 		auto &expr = set_info.expressions[i];
 		if (!table.ColumnExists(colname)) {
-			context.CheckEntryReference(CheckAs(), table);
 			vector<string> column_names;
 			for (auto &col : all_columns.Physical()) {
 				column_names.emplace_back(col.Name().GetIdentifierName());
@@ -133,12 +130,8 @@ void Binder::BindUpdateSet(TableIndex proj_index, unique_ptr<LogicalOperator> &r
 	if (!has_stored_generated) {
 		return;
 	}
-	auto &retriever = expr_binder_ptr->entry_retriever;
-	const auto lookup_role = retriever.GetCheckAs();
+	BinderScope definition(*expr_binder_ptr);
 	expr_binder_ptr->BindStoredDefinition();
-	absl::Cleanup restore_role = [&] {
-		retriever.SetCheckAs(lookup_role);
-	};
 	// Recompute each stored generated column whose value depends on an assigned
 	// column. Generated-column references are expanded inline -- the same
 	// recursion the binder uses for INSERT defaults and SELECT -- and assigned
@@ -274,6 +267,7 @@ BoundStatement Binder::BindNode(UpdateQueryNode &node) {
 			return std::move(*expanded);
 		}
 	}
+	const auto target = ChecksOf(table);
 	optional_ptr<LogicalGet> get;
 	if (node.from_table) {
 		auto from_binder = Binder::CreateBinder(context, this);
@@ -297,7 +291,8 @@ BoundStatement Binder::BindNode(UpdateQueryNode &node) {
 
 	// Trigger expansion flags its generated base UPDATE for OLD capture via scoped binder state (keyed by node
 	// identity), so the parsed AST carries no trigger-internal state.
-	bool capture_old_rows = global_binder_state->trigger_old_capture.count(node) > 0;
+	auto trigger_base = global_binder_state->trigger_bases.find(node);
+	bool capture_old_rows = trigger_base != global_binder_state->trigger_bases.end() && !trigger_base->second.empty();
 
 	// set return_chunk boolean early because it needs uses update_is_del_and_insert logic
 	if (!node.returning_list.empty() || capture_old_rows) {
@@ -329,11 +324,8 @@ BoundStatement Binder::BindNode(UpdateQueryNode &node) {
 	                              update->columns, node.prioritize_table_when_binding);
 	D_ASSERT(proj_tmp->type == LogicalOperatorType::LOGICAL_PROJECTION);
 	auto proj = unique_ptr_cast<LogicalOperator, LogicalProjection>(std::move(proj_tmp));
-	vector<LogicalIndex> updated;
-	for (auto index : update->columns) {
-		updated.push_back(table.GetColumns().GetColumn(index).Logical());
-	}
-	RequirePrivilege(table, AclMode::Update, std::move(updated), false);
+	RequireColumns(table, target, AclMode::Update, node.set_info->columns);
+	RequireIndexCalls(table, update->columns);
 
 	// bind any extra columns necessary for CHECK constraints or indexes;
 	// storage-derived decisions (index updates force delete+insert) come
@@ -362,14 +354,14 @@ BoundStatement Binder::BindNode(UpdateQueryNode &node) {
 		bool capture_old = update->capture_old_rows;
 		unique_ptr<LogicalOperator> update_as_logicaloperator = std::move(update);
 
-		auto returning_result = BindReturning(node, std::move(node.returning_list), table, node.table->alias,
+		auto returning_result = BindReturning(node, std::move(node.returning_list), table, target, node.table->alias,
 		                                      update_table_index, std::move(update_as_logicaloperator));
 		if (capture_old) {
 			// Expose the captured OLD physical columns as extra output columns of the base CTE, under the reserved
 			// names computed once by trigger expansion (threaded via binder state), so the trigger's OLD transition
 			// alias can rename them. Public RETURNING (bound above) references only the NEW image, so its semantics
 			// are unchanged.
-			auto &old_capture_names = global_binder_state->trigger_old_capture_cte_names.at(node);
+			auto &old_capture_names = global_binder_state->trigger_bases.at(node);
 			auto &proj = returning_result.plan->Cast<LogicalProjection>();
 			auto new_column_count = table.GetTypes().size();
 			idx_t physical_index = 0;

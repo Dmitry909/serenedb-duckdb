@@ -1,5 +1,9 @@
 #include "duckdb/main/settings.hpp"
-#include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/catalog/permissions.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 
@@ -54,10 +58,35 @@ void Settings::ResolveCurrentValues(ClientContext &context, vector<string> &conf
 		}
 		Value value;
 		if (!context.TryGetCurrentSetting(Identifier(entry), value)) {
-			throw InvalidInputException("unrecognized configuration parameter \"%s\"", entry);
+			throw Catalog::UnrecognizedConfigurationError(context, Identifier(entry));
 		}
 		entry += "=" + FormatDisplayValue(context, value).ToString();
 	}
+}
+
+string Settings::ConfigNameToSQL(std::string_view name) {
+	return StringUtil::Join(StringUtil::Split(string(name), '.'), ".",
+	                        [](const string &part) { return SQLIdentifier::ToString(part); });
+}
+
+string Settings::ConfigToSQL(std::string_view entry) {
+	const auto key = ConfigKey(entry);
+	auto result = ConfigNameToSQL(key);
+	if (key.size() == entry.size()) {
+		return result + " FROM CURRENT";
+	}
+	const string value(ConfigValue(entry));
+	if (!StringUtil::CIEquals(key, "search_path")) {
+		return result + " TO " + SQLString::ToString(value);
+	}
+	auto paths = CatalogSearchEntry::ParseList(value);
+	if (paths.empty()) {
+		return result + " TO ''";
+	}
+	return result + " TO " + StringUtil::Join(paths, paths.size(), ", ", [](const CatalogSearchEntry &path) {
+		       return path.GetCatalog().empty() ? SQLString::ToString(path.GetSchema().GetIdentifierName())
+		                                        : path.ToString();
+	       });
 }
 
 bool Settings::IsValidCustomName(std::string_view name) {
@@ -108,36 +137,52 @@ optional<SettingAccess> Settings::GetAccess(ClientContext &context, const Identi
 	return optional<SettingAccess>();
 }
 
-static AclMode HeldParameterPrivileges(ClientContext &context, const Identifier &name) {
+void Settings::CheckValue(ClientContext &context, const Identifier &name, const Value &value) {
+	if (auto option = DBConfig::GetOptionByName(name)) {
+		value.CastAs(context, DBConfig::ParseLogicalType(option->parameter_type));
+		return;
+	}
 	auto &config = DBConfig::GetConfig(context);
-	if (config.cluster_catalog.empty()) {
-		return AclMode::NoRights;
+	ExtensionOption extension_option;
+	if (!config.TryGetExtensionOption(name, extension_option)) {
+		if (IsCustomName(name)) {
+			return;
+		}
+		Catalog::AutoloadExtensionByConfigName(context, name);
+		if (!config.TryGetExtensionOption(name, extension_option)) {
+			throw InvalidInputException("Extension parameter %s was not found after autoloading", name);
+		}
 	}
-	auto &cluster = Catalog::GetCatalog(context, config.cluster_catalog).Cast<DuckCatalog>();
-	auto holder = cluster.GetOidIndex().GetVisible(config.bootstrap_role, cluster.GetCatalogTransaction(context).view);
-	if (!holder) {
-		return AclMode::NoRights;
-	}
-	return context.CurrentRole().HeldModes(holder->permissions.ParameterAcl(name.GetIdentifierName()));
+	value.CastAs(context, extension_option.type);
 }
 
-bool Settings::MayChange(ClientContext &context, const Identifier &name, const SettingAccess &access, SetScope scope) {
+static AclMode HeldParameterPrivileges(ClientContext &context, const RoleAccess &role, const Identifier &name) {
+	auto parameter = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::PARAMETER_ENTRY, QualifiedName(name)),
+	                                   OnEntryNotFound::RETURN_NULL);
+	if (!parameter) {
+		return AclMode::NoRights;
+	}
+	return role.HeldModes(parameter->permissions.acl);
+}
+
+bool Settings::MayChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
+                         const SettingAccess &access, SetScope scope) {
 	if (access.context == SettingContext::INTERNAL) {
 		return false;
 	}
-	if (context.CurrentRole().is_superuser) {
+	if (role.is_superuser) {
 		return true;
 	}
 	if (scope == SetScope::GLOBAL) {
-		return (HeldParameterPrivileges(context, name) & AclMode::AlterSystem) != AclMode::NoRights;
+		return (HeldParameterPrivileges(context, role, name) & AclMode::AlterSystem) != AclMode::NoRights;
 	}
 	return access.context != SettingContext::SUPERUSER ||
-	       (HeldParameterPrivileges(context, name) & AclMode::Set) != AclMode::NoRights;
+	       (HeldParameterPrivileges(context, role, name) & AclMode::Set) != AclMode::NoRights;
 }
 
-void Settings::CheckChange(ClientContext &context, const Identifier &name, const SettingAccess &access,
-                           SetScope scope) {
-	if (MayChange(context, name, access, scope)) {
+void Settings::CheckChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
+                           const SettingAccess &access, SetScope scope) {
+	if (MayChange(context, role, name, access, scope)) {
 		return;
 	}
 	if (access.context == SettingContext::INTERNAL) {
@@ -168,12 +213,12 @@ void Settings::CheckRead(ClientContext &context, const Identifier &name, const R
 	}
 }
 
-bool Settings::IsVisible(ClientContext &context, const Identifier &name) {
+bool Settings::IsVisible(ClientContext &context, const RoleAccess &role, const Identifier &name) {
 	if (DBConfig::GetConfig(context).hidden_settings.count(name)) {
 		return false;
 	}
 	auto access = GetAccess(context, name);
-	return !access || (!access->no_show_all && CanRead(context.CurrentRole(), *access));
+	return !access || (!access->no_show_all && CanRead(role, *access));
 }
 
 } // namespace duckdb

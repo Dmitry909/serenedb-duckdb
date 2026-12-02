@@ -8,6 +8,7 @@
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
@@ -29,6 +30,7 @@
 #include "duckdb/planner/table_binding.hpp"
 #include "duckdb/common/string_util.hpp"
 
+#include <absl/algorithm/container.h>
 #include <charconv>
 
 namespace duckdb {
@@ -213,16 +215,16 @@ static void ApplyFunctionDecorators(PEGTransformer &transformer, RepeatParseResu
 			PEGTransformerFactory::CollectConfigClause(transformer, decorator_choice, set_config, reset_config,
 			                                           reset_all_config);
 			for (auto &entry : set_config) {
-				const auto key = entry.substr(0, entry.find('='));
+				const auto key = Settings::ConfigKey(entry);
 				if (!StringUtil::CIEquals(key, "search_path")) {
 					throw NotImplementedException({{"detail", "A function can set only search_path."}},
 					                              "SET of parameter \"%s\" on a function is not supported",
-					                              StringUtil::Lower(key));
+					                              StringUtil::Lower(string(key)));
 				}
 				macro_function.config = {"search_path" + entry.substr(key.size())};
 				info.has_config = true;
 			}
-			if (reset_all_config || std::any_of(reset_config.begin(), reset_config.end(), [](const string &key) {
+			if (reset_all_config || absl::c_any_of(reset_config, [](const string &key) {
 				    return StringUtil::CIEquals(key, "search_path");
 			    })) {
 				macro_function.config.clear();
@@ -611,36 +613,42 @@ MacroParameter PEGTransformerFactory::TransformSimpleParameter(PEGTransformer &t
 	return result;
 }
 
+void PEGTransformerFactory::TransformRoutineKind(ParseResult &kind, bool &include_functions, bool &include_procedures) {
+	const auto keyword = StringUtil::Upper(
+	    kind.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult().Cast<KeywordParseResult>().keyword);
+	include_functions = keyword != "PROCEDURE";
+	include_procedures = keyword != "FUNCTION";
+}
+
+bool PEGTransformerFactory::TransformFunctionArgumentTypes(PEGTransformer &transformer, OptionalParseResult &signature,
+                                                           vector<LogicalType> &types) {
+	if (!signature.HasResult()) {
+		return false;
+	}
+	auto &arguments =
+	    ExtractResultFromParens(signature.GetResult().Cast<ListParseResult>().GetChild(0)).Cast<OptionalParseResult>();
+	if (arguments.HasResult()) {
+		for (auto &argument : ExtractParseResultsFromList(arguments.GetResult())) {
+			auto &parts =
+			    argument.get().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult().Cast<ListParseResult>();
+			auto &mode = parts.Child<OptionalParseResult>(0);
+			if (mode.HasResult() && transformer.Transform<char>(mode.GetResult()) == 'o') {
+				continue;
+			}
+			types.push_back(transformer.Transform<LogicalType>(parts.GetChild(parts.GetChildren().size() - 1)));
+		}
+	}
+	return true;
+}
+
 unique_ptr<AlterInfo> PEGTransformerFactory::TransformAlterFunctionAttributesStmt(PEGTransformer &transformer,
                                                                                   ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
 	auto result = make_uniq<AlterFunctionAttributesInfo>(
 	    AlterEntryData(transformer.Transform<QualifiedName>(list_pr.GetChild(1)), OnEntryNotFound::THROW_EXCEPTION));
-	const auto kind = StringUtil::Upper(
-	    list_pr.Child<ListParseResult>(0).Child<ChoiceParseResult>(0).GetResult().Cast<KeywordParseResult>().keyword);
-	result->include_functions = kind != "PROCEDURE";
-	result->include_procedures = kind != "FUNCTION";
-	auto &signature = list_pr.Child<OptionalParseResult>(2);
-	if (signature.HasResult()) {
-		result->has_parameter_types = true;
-		auto &arguments = ExtractResultFromParens(signature.GetResult().Cast<ListParseResult>().GetChild(0))
-		                      .Cast<OptionalParseResult>();
-		if (arguments.HasResult()) {
-			for (auto &argument : ExtractParseResultsFromList(arguments.GetResult())) {
-				auto &parts = argument.get()
-				                  .Cast<ListParseResult>()
-				                  .Child<ChoiceParseResult>(0)
-				                  .GetResult()
-				                  .Cast<ListParseResult>();
-				auto &mode = parts.Child<OptionalParseResult>(0);
-				if (mode.HasResult() && transformer.Transform<char>(mode.GetResult()) == 'o') {
-					continue;
-				}
-				result->parameter_types.push_back(
-				    transformer.Transform<LogicalType>(parts.GetChild(parts.GetChildren().size() - 1)));
-			}
-		}
-	}
+	TransformRoutineKind(list_pr.GetChild(0), result->include_functions, result->include_procedures);
+	result->has_func_args =
+	    TransformFunctionArgumentTypes(transformer, list_pr.Child<OptionalParseResult>(2), result->func_parameters);
 	ScalarMacroFunction attributes;
 	FunctionDecoratorInfo info;
 	ApplyFunctionDecorators(transformer, list_pr.Child<RepeatParseResult>(3), attributes, info);

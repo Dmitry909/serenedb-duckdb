@@ -1,6 +1,5 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
-#include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -359,9 +358,6 @@ void Binder::BindInsertColumnList(TableCatalogEntry &table, vector<Identifier> &
 			auto entry = column_name_map.insert(make_pair(columns[i], i));
 			if (!entry.second) {
 				throw BinderException("Duplicate column name %s in INSERT", columns[i]);
-			}
-			if (!table.ColumnExists(columns[i])) {
-				context.CheckEntryReference(CheckAs(), table);
 			}
 			auto column_index = table.GetColumnIndex(columns[i]);
 			if (column_index.index == COLUMN_IDENTIFIER_ROW_ID) {
@@ -759,27 +755,7 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		return std::move(*expanded);
 	}
 
-	if (node.on_conflict_info) {
-		vector<LogicalIndex> inserted;
-		if (!node.columns.empty()) {
-			for (auto &name : node.columns) {
-				if (table.ColumnExists(name)) {
-					inserted.push_back(table.GetColumn(name).Logical());
-				}
-			}
-		} else {
-			auto values_list = node.GetValuesList();
-			const auto count = values_list && !values_list->values.empty() ? values_list->values[0].size()
-			                                                               : table.GetColumns().LogicalColumnCount();
-			for (auto &column : table.GetColumns().Logical()) {
-				if (inserted.size() == count) {
-					break;
-				}
-				inserted.push_back(column.Logical());
-			}
-		}
-		RequirePrivilege(table, AclMode::Insert, std::move(inserted), node.default_values);
-	}
+	const auto target = ChecksOf(table);
 
 	auto values_list = node.GetValuesList();
 	BoundStatement root_select;
@@ -813,6 +789,9 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 			auto arbiters = ConflictArbiters(on_conflict_info, table, table.GetStorageInfo(context));
 			if (on_conflict_info.action_type == OnConflictAction::NOTHING) {
 				merge = false;
+				if (!on_conflict_info.indexed_columns.empty()) {
+					RequireColumns(table, target, AclMode::Select, on_conflict_info.indexed_columns);
+				}
 				if (!arbiters.empty()) {
 					action_type = OnConflictAction::NOTHING;
 					if (!on_conflict_info.indexed_columns.empty()) {
@@ -836,11 +815,21 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 				    absl::c_all_of(node.returning_list, [&](const unique_ptr<ParsedExpression> &expr) {
 					    return ReadsOnly(*expr, table, stored);
 				    })) {
-					vector<LogicalIndex> updated;
-					for (auto &column : replaced.columns) {
-						updated.push_back(table.GetColumns().GetColumn(column).Logical());
+					for (auto index : key) {
+						RequireColumn(table, target, AclMode::Select,
+						              table.GetColumns().GetColumn(PhysicalIndex(index)));
 					}
-					RequirePrivilege(table, AclMode::Update, std::move(updated), false);
+					bool updates = false;
+					for (auto &index : replaced.columns) {
+						auto &column = table.GetColumns().GetColumn(index);
+						if (column.Category() != TableColumnType::GENERATED_STORED) {
+							RequireColumn(table, target, AclMode::Update, column);
+							updates = true;
+						}
+					}
+					if (!updates) {
+						RequireColumns(table, target, AclMode::Update, std::span<const LogicalIndex>());
+					}
 					merge = false;
 					action_type = OnConflictAction::REPLACE;
 					on_conflict_filter = std::move(key);
@@ -851,9 +840,12 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		}
 		if (merge) {
 			// generate a MERGE INTO statement and bind it instead
+			const bool inserts_named = !node.columns.empty() || node.default_values;
+			if (inserts_named) {
+				RequireColumns(table, target, AclMode::Insert, node.columns);
+			}
 			auto merge_into = GenerateMergeInto(node, table);
-			on_conflict_merge = merge_into->node.get();
-			return Bind(*merge_into);
+			return BindNode(*merge_into->node, inserts_named);
 		}
 	}
 	if (!table.temporary) {
@@ -879,12 +871,9 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 	BindInsertColumnList(table, node.columns, node.default_values, named_column_map, insert->expected_types,
 	                     column_index_map);
 	const auto check_insert = [&](idx_t source_columns) {
-		vector<LogicalIndex> inserted;
-		for (idx_t i = 0; i < source_columns && i < named_column_map.size(); i++) {
-			inserted.push_back(named_column_map[i]);
-		}
-		const bool any_column = inserted.empty();
-		RequirePrivilege(table, AclMode::Insert, std::move(inserted), any_column);
+		RequireColumns(table, target, AclMode::Insert,
+		               std::span<const LogicalIndex>(named_column_map)
+		                   .first(MinValue<idx_t>(source_columns, named_column_map.size())));
 	};
 
 	// An INSERT ... SELECT supplies a value for every targeted column, so naming a
@@ -905,6 +894,7 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		return column_index_map.empty() || column_index_map[column.Physical()] == DConstants::INVALID_INDEX;
 	});
 	insert->bound_constraints = BindConstraints(table);
+	RequireIndexCalls(table, nullptr);
 	if (!node.select_statement && !node.default_values) {
 		check_insert(named_column_map.size());
 		result.plan = std::move(insert);
@@ -953,7 +943,7 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		insert->table_index = insert_table_index;
 		unique_ptr<LogicalOperator> index_as_logicaloperator = std::move(insert);
 
-		return BindReturning(node, std::move(node.returning_list), table,
+		return BindReturning(node, std::move(node.returning_list), table, target,
 		                     node.table_ref ? node.table_ref->alias : Identifier(), insert_table_index,
 		                     std::move(index_as_logicaloperator));
 	}

@@ -38,7 +38,6 @@
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
 #include "duckdb/planner/logical_operator.hpp"
-#include "duckdb/catalog/catalog_entry/function_entry.hpp"
 #include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
 #include "duckdb/common/enums/copy_option_mode.hpp"
 #include "duckdb/common/enums/trigger_type.hpp"
@@ -115,6 +114,21 @@ enum class BindingMode : uint8_t {
 };
 enum class BinderType : uint8_t { REGULAR_BINDER, VIEW_BINDER };
 enum class TableRefUse : uint8_t { READ, DML_TARGET, UTILITY_TARGET };
+
+struct RoutineReference {
+	const QualifiedName &name;
+	vector<LogicalType> &func_parameters;
+	bool has_func_args = false;
+	bool include_functions = true;
+	bool include_procedures = true;
+	CatalogType type = CatalogType::MACRO_ENTRY;
+	bool every_overload = false;
+};
+
+struct BoundRoutine {
+	optional_ptr<CatalogEntry> entry;
+	optional_ptr<MacroFunction> overload;
+};
 
 struct CorrelatedColumnInfo {
 	ColumnBinding binding;
@@ -256,12 +270,9 @@ struct MacroFunctionLookup {
 	optional_ptr<ScalarMacroCatalogEntry> macro;
 };
 
-struct RequiredPrivilege {
-	reference<TableCatalogEntry> table;
-	RoleAccess role;
-	AclMode mode;
-	vector<LogicalIndex> columns;
-	bool any_column;
+struct RecordedCalls {
+	Catalog &catalog;
+	vector<idx_t> overloads;
 };
 
 struct GlobalBinderState {
@@ -275,10 +286,14 @@ struct GlobalBinderState {
 	vector<MacroParameterReference> macro_parameters;
 	idx_t macro_type_probing = 0;
 	unordered_map<idx_t, RoleAccess> role_access;
-	vector<RequiredPrivilege> required_privileges;
+	optional_ptr<RecordedCalls> recorded_calls;
+	idx_t relation_references = 0;
+	optional_ptr<const StandardEntry> denied_relation;
+	idx_t denied_reference = 0;
+	optional_ptr<const CatalogEntry> denied_function;
+	optional_ptr<const MacroFunction> denied_overload;
 	//! Statement properties
 	StatementProperties prop;
-	vector<shared_ptr<ColumnReadCheck>> column_reads;
 	//! Binding mode
 	BindingMode mode = BindingMode::STANDARD_BINDING;
 	bool ignore_expression_errors = false;
@@ -292,14 +307,7 @@ struct GlobalBinderState {
 	optional_ptr<BoundParameterMap> parameters;
 	//! Tables whose triggers have already been expanded in this query (recursion detection)
 	reference_set_t<TableCatalogEntry> trigger_expanded_tables;
-	//! Generated base-UPDATE nodes that must capture the pre-update (OLD) row image (the capture request),
-	//! keyed by node identity. Internal trigger-expansion state; never set by SQL parsing and never serialized.
-	reference_set_t<QueryNode> trigger_old_capture;
-	//! Optional presentation detail for the statement-trigger CTE consumer: the reserved column names, in physical
-	//! table order, under which the captured OLD image is exposed via SQL aliases. Only populated for capture
-	//! requests presented through a CTE; a consumer that reads the OLD image directly leaves it absent.
-	reference_map_t<QueryNode, vector<Identifier>> trigger_old_capture_cte_names;
-	reference_set_t<QueryNode> trigger_base_nodes;
+	reference_map_t<QueryNode, vector<Identifier>> trigger_bases;
 	//! Set during CREATE TRIGGER body validation to detect self-recursive writes
 	optional_ptr<TableCatalogEntry> trigger_creation_table;
 	//! Name of the trigger being created (for error messages)
@@ -417,7 +425,6 @@ public:
 	//! default) the default catalog is filled in when the name does not specify one; when false the catalog element is
 	//! left empty (the caller applies its own default), which lets it distinguish "no catalog given" from an explicit
 	//! catalog.
-	QualifiedName ResolveCatalog(ClientContext &context, const QualifiedName &name, bool default_catalog = true);
 	static QualifiedName ResolveCatalog(CatalogEntryRetriever &retriever, const QualifiedName &name,
 	                                    bool default_catalog = true);
 	//! Resolve the (possibly nested) name of a table into a name that can be looked up in the catalog. Unqualified
@@ -426,11 +433,10 @@ public:
 	static QualifiedName BindTableName(CatalogEntryRetriever &retriever, const QualifiedName &name);
 	//! Register a read of the catalog owning the entry - required when bind data holds a reference to the entry,
 	//! so that cached prepared statement plans are invalidated when the catalog changes
-	static void RegisterEntryRead(optional_ptr<Binder> binder, ClientContext &context, CatalogEntry &entry);
 	QualifiedName BindTableName(const QualifiedName &name);
 	//! Resolve the (possibly nested) name of a CREATE SCHEMA statement into a canonical [catalog, parents..., schema]
 	void BindCreateSchema(CreateSchemaInfo &info);
-	SchemaCatalogEntry &BindSchema(CreateInfo &info);
+	SchemaCatalogEntry &BindSchema(CreateInfo &info, AclMode use);
 	SchemaCatalogEntry &BindCreateFunctionInfo(CreateInfo &info);
 	SchemaCatalogEntry &BindCreateTriggerInfo(CreateTriggerInfo &info);
 	SchemaCatalogEntry &BindCreateJobInfo(CreateJobInfo &info);
@@ -454,53 +460,46 @@ public:
 
 	//! Add the view to the set of currently bound views - used for detecting recursive view definitions
 	void AddBoundView(ViewCatalogEntry &view);
-	bool InViewBody() const;
 
-	optional_ptr<const RoleAccess> check_as;
-	optional_ptr<const RoleAccess> current_role;
-	bool security_definer_body = false;
+	ActingRoles acting;
 	const RoleAccess &CheckAs() const;
 	const RoleAccess &CurrentRole() const;
+	optional_idx CallerRole() const;
 	const RoleAccess &AccessOf(idx_t role);
 	const RoleAccess &FunctionBodyRole(optional_idx owner);
 	void BindAsFunctionBody(const RoleAccess &role);
-	void InheritRoles(Binder &other);
 	void BindUnchecked();
 	void BindStoredDefinition();
 	void BindSharedDefinition();
+	void RecordCalls(optional_ptr<RecordedCalls> calls);
+	void Execute(const CatalogEntry &function, optional_ptr<const MacroFunction> overload = nullptr);
+	void RequireIndexCalls(TableCatalogEntry &table, optional_ptr<const vector<PhysicalIndex>> changed);
+	void RequirePlacement(Catalog &catalog, const CreateInfo &info, optional_ptr<const CatalogEntry> indexed);
+	bool ActsOnVisibleTarget(CatalogType type, const QualifiedName &name, OnEntryNotFound if_not_found);
 	void BindAsFunctionBody(const SelectStatement &statement);
 	void UseFunctionSearchPath(const vector<string> &config);
-	TableRefUse table_ref_use = TableRefUse::READ;
-	optional_ptr<const MergeQueryNode> on_conflict_merge;
 	BoundStatement BindTarget(TableRef &ref, TableRefUse use);
-	void CheckTableRead(TableBinding &binding, TableCatalogEntry &table);
-	void RequirePrivilege(TableCatalogEntry &table, AclMode mode, vector<LogicalIndex> columns, bool any_column);
+	RelationChecks ChecksOf(const StandardEntry &relation);
+	RelationChecks ReadChecks(const StandardEntry &relation, RelationChecks checks);
+	RelationChecks ReadChecks(const StandardEntry &relation, TableRefUse use);
+	void Deny(const StandardEntry &relation, const RelationChecks &checks);
+	void RequireColumns(const TableCatalogEntry &table, const RelationChecks &checks, AclMode use,
+	                    std::span<const LogicalIndex> columns);
+	void RequireColumns(const TableCatalogEntry &table, const RelationChecks &checks, AclMode use,
+	                    std::span<const Identifier> columns);
+	void RequireColumn(const TableCatalogEntry &table, const RelationChecks &checks, AclMode use,
+	                   const ColumnDefinition &column);
+	void CheckColumnRead(Binding &binding, const Identifier &column);
 	void AdoptPrivilegeChecks(Binder &other);
 	void CheckPrivileges();
-	void CheckCall(FunctionEntry &function);
-	void CheckStatementKind(SQLStatement &statement);
-	void RequireSuperuser();
-	void RequireOwner(CatalogEntry &entry);
-	void RequireReplaceOwner(SchemaCatalogEntry &schema, const CreateInfo &info, const Identifier &name);
-	optional_ptr<CatalogEntry> ClusterEntry(CatalogType type, const Identifier &name);
-	QualifiedName ClusterName(const QualifiedName &name);
-	Catalog &SubscriptionCatalog(const Identifier &catalog_name);
-	idx_t RoleId(const Identifier &name);
-	optional_idx RoleSpecKeyword(const string &name);
-	idx_t RoleSpecId(const string &name);
-	string RoleName(idx_t role);
-	void RequireDatabasePrivilege(const Identifier &database, AclMode need);
-	void RequireForeignDataWrapperUsage(const RoleAccess &role, const Identifier &database, const string &wrapper);
-	void RequireLanguageUsage(const RoleAccess &role, const Identifier &database, const string &language);
-	void RequireSchemaCreate(SchemaCatalogEntry &schema);
-	void RequireTypeUsage(optional_ptr<const LogicalDependencyList> dependencies);
-	void AssignOwner(Permissions &permissions, Catalog &catalog, CatalogType objtype,
-	                 optional_ptr<SchemaCatalogEntry> schema, idx_t owner);
-	void CheckCreateRole(const CreateRoleInfo &info);
-	void CheckAlterRole(AlterRoleInfo &info);
-	void CheckDropRole(const DropInfo &info);
-	void CheckAlterDatabaseSettings(AlterDatabaseSettingsInfo &info);
-	void CheckSharedObjectComment(AlterInfo &info);
+	BoundRoutine BindRoutine(const RoutineReference &routine, AclMode use, OnEntryNotFound if_not_found,
+	                         bool named_by_statement = false);
+	optional_ptr<RoleEntry> BindRole(const RoleSpec &role,
+	                                 OnEntryNotFound if_not_found = OnEntryNotFound::THROW_EXCEPTION);
+	void BindCreateRole(CreateRoleInfo &info);
+	void BindAlterRole(AlterRoleInfo &info);
+	void BindDropRole(const Identifier &name);
+	void BindAlterDatabaseSettings(AlterDatabaseSettingsInfo &info);
 
 	void BeginSubqueryBind(Binder &parent, ExpressionBinder &binder);
 	//! The innermost enclosing scope
@@ -653,6 +652,7 @@ private:
 	BoundStatement Bind(CreateStatement &stmt);
 	BoundStatement Bind(DropStatement &stmt);
 	BoundStatement Bind(AlterStatement &stmt);
+	unique_ptr<LogicalOperator> BindAlter(unique_ptr<AlterInfo> &info);
 	BoundStatement Bind(PrepareStatement &stmt);
 	BoundStatement Bind(ExecuteStatement &stmt);
 	BoundStatement Bind(TransactionStatement &stmt);
@@ -686,7 +686,9 @@ private:
 	//! Resolves the base table for DROP TRIGGER, stamps catalog/schema onto stmt.info,
 	//! and registers the catalog modification. IF EXISTS only guards the trigger, not the table.
 	void BindDropTrigger(DropInfo &info, StatementProperties &properties);
-	void BindDrop(DropInfo &info, StatementProperties &properties);
+	void BindDrop(const DropInfo &info, ObjectReference &object, StatementProperties &properties);
+	void BindAlterPermissions(AlterPermissionsInfo &info, StatementProperties &properties);
+	void ResolveOwned(AlterInfo &info);
 	void BindRowIdColumns(TableCatalogEntry &table, LogicalGet &get, vector<unique_ptr<Expression>> &expressions);
 	//! Append references to the scanned pre-update (OLD) value of every physical column, in table order, to the
 	//! UPDATE child projection (before rowid). Records the input-chunk offset of the OLD block on the update.
@@ -708,8 +710,8 @@ private:
 	                            vector<unique_ptr<Expression>> &projection_expressions,
 	                            LogicalOperator &target_binding);
 	BoundStatement BindReturning(QueryNode &node, vector<unique_ptr<ParsedExpression>> returning_list,
-	                             TableCatalogEntry &table, const Identifier &alias, TableIndex update_table_index,
-	                             unique_ptr<LogicalOperator> child_operator,
+	                             TableCatalogEntry &table, const RelationChecks &target, const Identifier &alias,
+	                             TableIndex update_table_index, unique_ptr<LogicalOperator> child_operator,
 	                             virtual_column_map_t virtual_columns = virtual_column_map_t(),
 	                             optional_ptr<vector<column_t>> bound_virtual_columns = nullptr);
 
@@ -738,6 +740,7 @@ private:
 	                                 const TableCatalogEntry &table,
 	                                 const vector<const_reference<TriggerCatalogEntry>> &triggers,
 	                                 TriggerEventType event_type);
+	BoundStatement BindTriggerChain(QueryNode &chain, QueryNode &base, vector<Identifier> old_capture_names);
 	//! Registers a row scope binding (named "new" for INSERT, "old" for DELETE) so child binders resolve
 	//! NEW.col / OLD.col at depth=1. The returned binder is pushed as an enclosing scope.
 	//! The caller must keep it alive until the matching pop_back().
@@ -746,7 +749,7 @@ private:
 	BoundStatement BindNode(UpdateQueryNode &node);
 	BoundStatement BindNode(DeleteQueryNode &node);
 	vector<idx_t> BindTruncateGroup(DeleteQueryNode &node, TableCatalogEntry &table);
-	BoundStatement BindNode(MergeQueryNode &node);
+	BoundStatement BindNode(MergeQueryNode &node, bool inserts_checked = false);
 	BoundStatement BindNode(CopyQueryNode &node);
 
 	unique_ptr<LogicalOperator> VisitQueryNode(BoundQueryNode &node, unique_ptr<LogicalOperator> root);
@@ -758,7 +761,7 @@ private:
 	void BuildUnionByNameInfo(BoundSetOperationNode &result);
 
 	BoundStatement BindJoin(Binder &parent, TableRef &ref);
-	BoundStatement Bind(BaseTableRef &ref);
+	BoundStatement Bind(BaseTableRef &ref, TableRefUse use = TableRefUse::READ);
 	BoundStatement Bind(BoundRefWrapper &ref);
 	BoundStatement Bind(JoinRef &ref);
 	BoundStatement Bind(MatchRecognizeRef &ref);
@@ -846,7 +849,7 @@ private:
 	void BindSchemaOrCatalog(QualifiedName &qualified_name);
 	Identifier BindCatalog(const Identifier &catalog_name);
 	SchemaCatalogEntry &BindCreateSchema(CreateInfo &info);
-	void MergeMacroOverloads(CreateInfo &info);
+	idx_t MergeMacroOverloads(CreateInfo &info);
 
 	vector<CatalogSearchEntry> GetSearchPath(Catalog &catalog, const Identifier &schema_name,
 	                                         bool default_schema_precedence = false);
@@ -896,7 +899,8 @@ private:
 	unique_ptr<BoundMergeIntoAction>
 	BindMergeAction(LogicalMergeInto &merge_into, TableCatalogEntry &table, LogicalGet &get, TableIndex proj_index,
 	                vector<unique_ptr<Expression>> &expressions, MergeIntoAction &action,
-	                const vector<BindingAlias> &source_aliases, const vector<Identifier> &source_names);
+	                const vector<BindingAlias> &source_aliases, const vector<Identifier> &source_names,
+	                const RelationChecks &target, bool inserts_checked);
 
 	unique_ptr<MergeIntoStatement> GenerateMergeInto(InsertQueryNode &node, TableCatalogEntry &table);
 
@@ -916,6 +920,21 @@ private:
 
 private:
 	Binder(ClientContext &context, shared_ptr<Binder> parent, BinderType binder_type);
+};
+
+class BinderScope {
+public:
+	explicit BinderScope(Binder &binder);
+	~BinderScope();
+	BinderScope(const BinderScope &) = delete;
+	BinderScope &operator=(const BinderScope &) = delete;
+
+	void UseFunctionSearchPath(const vector<string> &config);
+
+private:
+	Binder &binder;
+	ActingRoles acting;
+	unique_ptr<CatalogEntryRetriever> caller_path;
 };
 
 } // namespace duckdb

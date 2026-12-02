@@ -33,15 +33,16 @@ class CatalogEntryRetriever {
 public:
 	explicit CatalogEntryRetriever(ClientContext &context) : context(context) {
 	}
+	CatalogEntryRetriever(ClientContext &context, const ActingRoles &acting) : context(context), acting(&acting) {
+	}
 	CatalogEntryRetriever(const CatalogEntryRetriever &other)
-	    : callback(other.callback), context(other.context), check_as(other.check_as) {
+	    : callback(other.callback), context(other.context), acting(other.acting) {
 	}
 
 public:
 	static CatalogEntryRetriever Internal(ClientContext &context) {
-		CatalogEntryRetriever retriever(context);
-		retriever.check_as = &RoleAccess::System();
-		return retriever;
+		static const ActingRoles system {&RoleAccess::System(), &RoleAccess::System(), &RoleAccess::System()};
+		return CatalogEntryRetriever(context, system);
 	}
 	void Inherit(const CatalogEntryRetriever &parent);
 	ClientContext &GetContext() {
@@ -52,11 +53,12 @@ public:
 	optional_ptr<CatalogEntry> GetEntry(const EntryLookupInfo &lookup_info,
 	                                    OnEntryNotFound on_entry_not_found = OnEntryNotFound::THROW_EXCEPTION);
 	template <class T>
-	T &GetEntry(const QualifiedName &name) {
+	T &GetEntry(const QualifiedName &name, AclMode use = AclMode::NoRights) {
 		auto entry = GetEntry(EntryLookupInfo(T::Type, name), OnEntryNotFound::THROW_EXCEPTION);
 		if (entry->type != T::Type) {
 			throw CatalogException("%s is not an %s", name.Name().GetIdentifierName(), T::Name);
 		}
+		CheckUse(*entry, use);
 		return entry->template Cast<T>();
 	}
 	//! Look up a (catalog/schema-qualified) type
@@ -64,6 +66,8 @@ public:
 	//! Look up the schema described by the (catalog-qualified) EntryLookupInfo
 	optional_ptr<SchemaCatalogEntry> GetSchema(const EntryLookupInfo &schema_lookup,
 	                                           OnEntryNotFound on_entry_not_found = OnEntryNotFound::THROW_EXCEPTION);
+	optional_ptr<SchemaCatalogEntry> GetSchema(const Identifier &catalog, const vector<Identifier> &schema_path,
+	                                           AclMode use, OnEntryNotFound on_entry_not_found);
 
 	//! Deprecated: the catalog/schema qualification is now carried inside the EntryLookupInfo / QualifiedName - fold it
 	//! in there instead of passing it separately.
@@ -87,6 +91,9 @@ public:
 	          OnEntryNotFound on_entry_not_found = OnEntryNotFound::THROW_EXCEPTION);
 
 	const CatalogSearchPath &GetSearchPath() const;
+	const shared_ptr<CatalogSearchPath> &FunctionSearchPath() const {
+		return function_search_path;
+	}
 	void SetSearchPath(vector<CatalogSearchEntry> entries);
 	//! A table's expressions store names, so they are bound with a path that doesn't depend on the session:
 	//! a temporary object, a search_path or an object created later can't change what a stored name means.
@@ -105,25 +112,25 @@ public:
 	void SetAtClause(optional_ptr<BoundAtClause> at_clause);
 
 	DUCKDB_API const RoleAccess &CheckAs() const;
-	optional_ptr<const RoleAccess> GetCheckAs() const {
-		return check_as;
-	}
-	void SetCheckAs(optional_ptr<const RoleAccess> role) {
-		check_as = role;
-	}
 
 private:
 	optional_ptr<CatalogEntry> ReturnAndCallback(optional_ptr<CatalogEntry> result);
 	optional_ptr<CatalogEntry> GetBoundEntry(const EntryLookupInfo &lookup_info);
 	void RecordBinding(const EntryLookupInfo &lookup_info, CatalogEntry &entry);
+	void CheckUse(CatalogEntry &entry, AclMode use) {
+		if (use != AclMode::NoRights) {
+			Require(context, CheckAs(), entry, use);
+		}
+	}
 
 private:
 	//! (optional) callback, called on every successful entry retrieval
 	catalog_entry_callback_t callback = nullptr;
 	ClientContext &context;
 	shared_ptr<CatalogSearchPath> search_path;
+	shared_ptr<CatalogSearchPath> function_search_path;
 	optional_ptr<BoundAtClause> at_clause;
-	optional_ptr<const RoleAccess> check_as;
+	optional_ptr<const ActingRoles> acting;
 	optional_ptr<const vector<NameBinding>> bindings;
 	optional_ptr<vector<NameBinding>> recorded_bindings;
 	Identifier bindings_catalog;

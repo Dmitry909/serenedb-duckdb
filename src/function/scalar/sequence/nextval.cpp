@@ -88,7 +88,7 @@ unique_ptr<FunctionLocalState> NextValLocalFunction(ExpressionState &state, cons
 	auto &context = state.GetContext();
 	auto &info = bind_data->Cast<NextvalBindData>();
 	auto &sequence = info.sequence;
-	const auto role = info.role.IsValid() ? context.AccessOf(info.role.GetIndex()) : context.CurrentRole();
+	const auto role = context.CallerAccess(expr.CallerRole());
 	if (!IsUnowned(sequence) && !role.CanAny(CatalogType::SEQUENCE_ENTRY, sequence.permissions, OP::MODES)) {
 		ThrowPermissionDenied(sequence);
 	}
@@ -183,9 +183,7 @@ unique_ptr<FunctionData> NextValBind(BindScalarFunctionInput &input) {
 	}
 	auto &binder = input.GetBinder();
 	auto &seq = BindSequence(binder, Identifier(seqname.ToString()));
-	auto &caller = binder.CurrentRole();
-	return make_uniq<NextvalBindData>(seq, &caller != &binder.context.CurrentRole() ? optional_idx(caller.role)
-	                                                                                : optional_idx());
+	return make_uniq<NextvalBindData>(seq);
 }
 
 void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data, const BoundScalarFunction &) {
@@ -202,7 +200,7 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundScalarFunc
 	auto &seq_info = create_info->Cast<CreateSequenceInfo>();
 	auto &context = deserializer.Get<ClientContext &>();
 	auto &sequence = BindSequenceFromContext(context, seq_info.GetQualifiedName());
-	return make_uniq<NextvalBindData>(sequence, optional_idx());
+	return make_uniq<NextvalBindData>(sequence);
 }
 
 void NextValModifiedDatabases(ClientContext &context, FunctionModifiedDatabasesInput &input) {

@@ -9,8 +9,10 @@
 #pragma once
 
 #include "duckdb/catalog/catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry_map.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/catalog/role_graph.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/enums/catalog_lookup_behavior.hpp"
 #include "duckdb/common/enums/on_entry_not_found.hpp"
@@ -27,12 +29,16 @@
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/types/string.hpp"
+#include "duckdb/parser/parsed_data/alter_subscription_info.hpp"
+#include "duckdb/parser/parsed_data/create_info.hpp"
+#include "duckdb/parser/parsed_data/create_subscription_info.hpp"
 #include "duckdb/storage/storage_index.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/table_index_list.hpp"
 #include "duckdb/storage/write_ahead_log.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 
+#include <absl/functional/function_ref.h>
 #include <functional>
 
 namespace duckdb {
@@ -54,7 +60,6 @@ struct CreateRoleInfo;
 struct CreateDatabaseInfo;
 struct CreateForeignServerInfo;
 struct CreateTablespaceInfo;
-struct CreateSubscriptionInfo;
 struct CreateCollationInfo;
 struct CreateCoordinateSystemInfo;
 struct CreateIndexInfo;
@@ -245,10 +250,13 @@ public:
 	                                                               CreateTablespaceInfo &info);
 	DUCKDB_API virtual optional_ptr<CatalogEntry> CreateSubscription(CatalogTransaction transaction,
 	                                                                 CreateSubscriptionInfo &info);
-	DUCKDB_API virtual void DropRole(CatalogTransaction transaction, DropInfo &info);
+	DUCKDB_API virtual void DropRole(CatalogTransaction transaction, const DropInfo &info);
 	DUCKDB_API virtual void DropDatabase(CatalogTransaction transaction, DropInfo &info);
-	DUCKDB_API virtual void ScanTopLevelEntries(CatalogTransaction transaction, CatalogType type,
-	                                            const std::function<void(CatalogEntry &)> &callback);
+	DUCKDB_API virtual void Scan(CatalogTransaction transaction, CatalogType type,
+	                             const std::function<void(CatalogEntry &)> &callback);
+	DUCKDB_API virtual optional_ptr<CatalogEntry> LookupOwner(CatalogTransaction transaction, idx_t oid);
+	DUCKDB_API virtual optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, CatalogType type,
+	                                                          const Identifier &name);
 	DUCKDB_API virtual void DropForeignServer(CatalogTransaction transaction, DropInfo &info);
 	DUCKDB_API virtual void DropTablespace(CatalogTransaction transaction, DropInfo &info);
 	DUCKDB_API virtual void DropSubscription(CatalogTransaction transaction, DropInfo &info);
@@ -311,9 +319,6 @@ public:
 	virtual bool SupportsNestedSchemas() const {
 		return false;
 	}
-	virtual bool SupportsSubscriptions() const {
-		return false;
-	}
 	//! Resolve a string schema argument, preferring an existing nested entry over a literal dotted schema.
 	DUCKDB_API QualifiedName ResolveEntryName(ClientContext &context, const string &schema_arg,
 	                                          const string &entry_name, CatalogType type = CatalogType::TABLE_ENTRY,
@@ -358,6 +363,10 @@ public:
 	//! Look up a (possibly nested) schema by its path (outermost first). A single-element path is the normal top-level
 	//! lookup; deeper paths navigate the nested-schema chain.
 	DUCKDB_API static optional_ptr<SchemaCatalogEntry> GetSchema(ClientContext &context, const Identifier &catalog_name,
+	                                                             const vector<Identifier> &schema_path,
+	                                                             OnEntryNotFound if_not_found);
+	DUCKDB_API static optional_ptr<SchemaCatalogEntry> GetSchema(CatalogEntryRetriever &retriever,
+	                                                             const Identifier &catalog_name,
 	                                                             const vector<Identifier> &schema_path,
 	                                                             OnEntryNotFound if_not_found);
 	[[deprecated("Fold the catalog into the EntryLookupInfo and use GetSchema(retriever, "
@@ -555,6 +564,14 @@ public:
 	virtual optional_ptr<DependencyManager> GetDependencyManager();
 	virtual void ScanSubjects(CatalogTransaction transaction, CatalogEntry &entry,
 	                          const std::function<void(CatalogEntry &)> &callback);
+	virtual void ScanIndexes(ClientContext &context, const TableCatalogEntry &table,
+	                         absl::FunctionRef<void(IndexCatalogEntry &)> callback);
+	virtual optional_ptr<CatalogEntry> PlacementTablespace(ClientContext &context, const CreateInfo &info,
+	                                                       optional_ptr<const CatalogEntry> indexed);
+	virtual void RequireSubscription(ClientContext &context, const RoleAccess &role,
+	                                 const CreateSubscriptionInfo &info);
+	virtual void RequireSubscription(ClientContext &context, const RoleAccess &role, CatalogEntry &subscription,
+	                                 const AlterSubscriptionInfo &info);
 	virtual catalog_entry_vector_t OwnedEntries(CatalogTransaction transaction, const CatalogEntry &owner);
 	virtual optional_ptr<CatalogEntry> OwnerOf(CatalogTransaction transaction, CatalogEntry &owned);
 	virtual catalog_entry_vector_t DropOrder(CatalogTransaction transaction, const catalog_entry_vector_t &entries);
@@ -604,12 +621,13 @@ public:
 	DUCKDB_API static vector<reference<SchemaCatalogEntry>> GetSchemas(CatalogEntryRetriever &retriever,
 	                                                                   const string &catalog_name);
 	DUCKDB_API static vector<reference<SchemaCatalogEntry>>
-	GetAllSchemas(ClientContext &context, bool include_hidden = false,
+	GetAllSchemas(ClientContext &context, const RoleAccess &role, bool include_hidden = false,
 	              const std::function<bool(AttachedDatabase &)> &needs_database = nullptr);
-	DUCKDB_API static void ScanListedEntries(ClientContext &context, SchemaCatalogEntry &schema, CatalogType type,
-	                                         const std::function<void(CatalogEntry &)> &callback);
+	DUCKDB_API static void ScanListedEntries(ClientContext &context, const RoleAccess &role, SchemaCatalogEntry &schema,
+	                                         CatalogType type, const std::function<void(CatalogEntry &)> &callback);
 
-	static vector<reference<CatalogEntry>> GetAllEntries(ClientContext &context, CatalogType catalog_type);
+	static vector<reference<CatalogEntry>> GetAllEntries(ClientContext &context, const RoleAccess &role,
+	                                                     CatalogType catalog_type);
 
 	virtual void Verify();
 
@@ -628,7 +646,8 @@ protected:
 	//! Resolve a bound schema path, preserving time travel and error context at every level.
 	DUCKDB_API optional_ptr<SchemaCatalogEntry>
 	LookupSchemaPath(CatalogTransaction transaction, const EntryLookupInfo &schema_lookup, OnEntryNotFound if_not_found,
-	                 const std::function<optional_ptr<CatalogEntry>(const EntryLookupInfo &)> &lookup_root);
+	                 const std::function<optional_ptr<CatalogEntry>(const EntryLookupInfo &)> &lookup_root,
+	                 const std::function<bool(CatalogEntry &)> &visible = nullptr);
 
 	//! Reference to the database
 	AttachedDatabase &db;

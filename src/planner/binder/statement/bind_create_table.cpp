@@ -1,5 +1,3 @@
-#include <absl/cleanup/cleanup.h>
-
 #include "duckdb/parser/constraints/list.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
@@ -774,11 +772,8 @@ void Binder::BindDefaultValue(const ColumnDefinition &column, vector<unique_ptr<
 
 void Binder::BindDefaultValues(const TableCatalogEntry &table, vector<unique_ptr<Expression>> &bound_defaults,
                                const std::function<bool(const ColumnDefinition &)> &evaluated) {
-	const auto lookup_role = entry_retriever.GetCheckAs();
+	BinderScope definition(*this);
 	BindStoredDefinition();
-	absl::Cleanup restore_role = [&] {
-		entry_retriever.SetCheckAs(lookup_role);
-	};
 	BindDefaultValues(table.GetColumns(), bound_defaults, table.ParentSchema(context), evaluated);
 }
 
@@ -1033,12 +1028,12 @@ static void RequireReferences(CatalogEntryRetriever &entry_retriever, CatalogEnt
 		return;
 	}
 	auto &table = entry.Cast<TableCatalogEntry>();
-	vector<std::span<const AclItem>> acls;
+	vector<idx_t> columns;
 	for (auto &column : fk.pk_columns) {
 		Identifier name(column);
-		acls.push_back(table.GetColumn(table.GetColumnIndex(name)).Acl());
+		columns.push_back(table.GetColumnIndex(name).index);
 	}
-	if (!role.CanColumns(table.permissions, AclMode::References, acls)) {
+	if (!role.CanColumns(table, AclMode::References, columns)) {
 		ThrowPermissionDenied(table);
 	}
 }

@@ -39,6 +39,7 @@ enum class CatalogType : uint8_t {
 	FOREIGN_DATA_WRAPPER_ENTRY = 235,
 	PARAMETER_ENTRY = 236,
 	LANGUAGE_ENTRY = 237,
+	DB_ROLE_SETTING_ENTRY = 238,
 
 	// functions
 	TABLE_FUNCTION_ENTRY = 25,
@@ -65,6 +66,7 @@ enum class CatalogType : uint8_t {
 };
 
 DUCKDB_API string CatalogTypeToString(CatalogType type);
+DUCKDB_API string CatalogTypeToNoun(CatalogType type);
 CatalogType CatalogTypeFromString(const string &type);
 
 } // namespace duckdb

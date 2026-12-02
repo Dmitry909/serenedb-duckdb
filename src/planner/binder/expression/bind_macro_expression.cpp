@@ -1506,9 +1506,15 @@ ScalarMacroFunction &ExpressionBinder::UnfoldMacroExpression(FunctionExpression 
 		throw BinderException(*expr, bind_result.error);
 	}
 	auto &macro_def = macro_func.macros[bind_result.function_idx.GetIndex()]->Cast<ScalarMacroFunction>();
+	if (macro_def.is_procedure) {
+		throw BinderException(function, "%s() is a procedure\nHINT: To call a procedure, use CALL.",
+		                      function.FunctionName().GetIdentifierName());
+	}
 	const bool owned = !IsUnowned(macro_func);
-	const auto owner =
-	    owned && macro_def.security_definer ? optional_idx(macro_func.permissions.owner) : optional_idx();
+	binder.Execute(macro_func, macro_def);
+	const auto owner = owned && macro_def.security_definer
+	                       ? optional_idx(macro_func.OverloadPermissions(macro_def).owner)
+	                       : optional_idx();
 	if (binder.global_binder_state->macro_type_probing && expr->GetExpressionClass() != ExpressionClass::WINDOW &&
 	    HasExactResultType(macro_def)) {
 		probed = true;
@@ -1771,7 +1777,7 @@ BindResult ExpressionBinder::BindMacro(FunctionExpression &function, ScalarMacro
                                        unique_ptr<ParsedExpression> &expr) {
 	const bool constant_candidate = function.GetArguments().empty() &&
 	                                expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
-	                                (!binder.current_role || binder.current_role->IsSystem());
+	                                (!binder.acting.current_user || binder.acting.current_user->IsSystem());
 	auto &constant_macros = binder.global_binder_state->constant_macros;
 	if (constant_candidate) {
 		auto constant = constant_macros.find(&macro_func);
@@ -1790,30 +1796,13 @@ BindResult ExpressionBinder::BindMacro(FunctionExpression &function, ScalarMacro
 	if (probed) {
 		return BindResult(make_uniq<BoundReferenceExpression>(macro_def.ResultType(), 0));
 	}
-	unique_ptr<CatalogEntryRetriever> caller_path;
+	BinderScope body(binder);
 	if (body_search_path) {
-		caller_path = make_uniq<CatalogEntryRetriever>(context);
-		binder.EntryRetriever().SwapSearchPath(*caller_path);
-		binder.UseFunctionSearchPath(macro_def.config);
+		body.UseFunctionSearchPath(macro_def.config);
 	}
-	absl::Cleanup restore_path = [&] {
-		if (caller_path) {
-			binder.EntryRetriever().SwapSearchPath(*caller_path);
-		}
-	};
-	absl::Cleanup restore_role = [&, check_as = binder.check_as, current_role = binder.current_role,
-	                              lookups = binder.EntryRetriever().GetCheckAs(),
-	                              security_definer_body = binder.security_definer_body] {
-		if (body_role) {
-			binder.check_as = check_as;
-			binder.current_role = current_role;
-			binder.EntryRetriever().SetCheckAs(lookups);
-			binder.security_definer_body = security_definer_body;
-		}
-	};
 	if (body_role) {
 		binder.BindAsFunctionBody(*body_role);
-		binder.security_definer_body |= macro_def.security_definer;
+		binder.acting.security_definer |= macro_def.security_definer;
 	}
 	BindResult result;
 	if (shared_arguments.empty()) {

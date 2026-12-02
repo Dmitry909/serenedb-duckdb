@@ -42,7 +42,9 @@ public:
 	bool has_func_args = false;
 	//! Whether this is DROP PROCEDURE (vs DROP FUNCTION)
 	bool is_procedure = false;
-	vector<unique_ptr<DropInfo>> additional_drops;
+	bool is_routine = false;
+	bool is_macro = false;
+	vector<ObjectReference> objects;
 	vector<idx_t> dropped_together;
 
 	//! Extra info related to this drop

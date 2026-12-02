@@ -98,17 +98,24 @@ struct Settings {
 	static std::string_view ConfigKey(std::string_view entry) {
 		return entry.substr(0, entry.find('='));
 	}
+	static std::string_view ConfigValue(std::string_view entry) {
+		const auto separator = entry.find('=');
+		return separator == std::string_view::npos ? std::string_view() : entry.substr(separator + 1);
+	}
+	DUCKDB_API static string ConfigNameToSQL(std::string_view name);
+	DUCKDB_API static string ConfigToSQL(std::string_view entry);
 	DUCKDB_API static bool IsValidCustomName(std::string_view name);
 	DUCKDB_API static void CheckCustomName(const Identifier &name);
 	DUCKDB_API static bool IsCustomName(const Identifier &name);
 	DUCKDB_API static optional<SettingAccess> GetAccess(ClientContext &context, const Identifier &name);
-	DUCKDB_API static bool MayChange(ClientContext &context, const Identifier &name, const SettingAccess &access,
-	                                 SetScope scope);
-	DUCKDB_API static void CheckChange(ClientContext &context, const Identifier &name, const SettingAccess &access,
-	                                   SetScope scope);
+	DUCKDB_API static void CheckValue(ClientContext &context, const Identifier &name, const Value &value);
+	DUCKDB_API static bool MayChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
+	                                 const SettingAccess &access, SetScope scope);
+	DUCKDB_API static void CheckChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
+	                                   const SettingAccess &access, SetScope scope);
 	DUCKDB_API static bool CanRead(const RoleAccess &role, const SettingAccess &access);
 	DUCKDB_API static void CheckRead(ClientContext &context, const Identifier &name, const RoleAccess &role);
-	DUCKDB_API static bool IsVisible(ClientContext &context, const Identifier &name);
+	DUCKDB_API static bool IsVisible(ClientContext &context, const RoleAccess &role, const Identifier &name);
 
 private:
 	static bool TryGetSettingInternal(const DatabaseInstance &db, idx_t setting_index, Value &result);

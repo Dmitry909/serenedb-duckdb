@@ -2,27 +2,26 @@
 # USER is an alias for ROLE. Names use ColId/QualifiedName directly: Transform
 # dispatches by rule name, so a wrapper rule would need its own transformer.
 
-CreateRoleStatement <- 'CREATE' RoleOrUser ColId 'WITH'? CreateRoleClause*
+CreateRoleStatement <- 'CREATE' RoleOrUser OwnerRoleSpec 'WITH'? CreateRoleClause*
 CreateRoleClause <- RoleOption / RoleMembershipClause
 RoleMembershipClause <- InRoleClause / RoleMembersClause / AdminClause
-InRoleClause      <- 'IN' ('ROLE' / 'GROUP') List(ColId)
-RoleMembersClause <- ('ROLE' / 'USER') List(ColId)
-AdminClause       <- 'ADMIN' List(ColId)
-DropRoleStatement   <- 'DROP' RoleOrUser IfExists? List(ColId)
+InRoleClause      <- 'IN' ('ROLE' / 'GROUP') List(OwnerRoleSpec)
+RoleMembersClause <- ('ROLE' / 'USER') List(OwnerRoleSpec)
+AdminClause       <- 'ADMIN' List(OwnerRoleSpec)
+DropRoleStatement   <- 'DROP' RoleOrUser IfExists? List(OwnerRoleSpec)
 # RENAME TO is tried before the per-role GUC and attribute-option lists so
 # 'RENAME'/'SET'/'RESET' are not eaten by the wrong alternative.
 AlterRoleStatement  <- 'ALTER' RoleOrUser AlterRoleTarget (AlterRoleRename / AlterRoleInDatabase / AlterRoleConfig / AlterRoleOptionList)
-AlterGroupStatement <- 'ALTER' 'GROUP' ColId AlterGroupAction 'USER' List(ColId)
+AlterGroupStatement <- 'ALTER' 'GROUP' OwnerRoleSpec AlterGroupAction 'USER' List(OwnerRoleSpec)
 AlterGroupAction    <- 'ADD' / 'DROP'
 AlterRoleTarget     <- AlterRoleAll / OwnerRoleSpec
 AlterRoleAll        <- 'ALL'
 AlterRoleInDatabase <- 'IN' 'DATABASE' ColId AlterRoleConfig
-AlterRoleRename     <- 'RENAME' 'TO' ColId
+AlterRoleRename     <- 'RENAME' 'TO' OwnerRoleSpec
 # ALTER ROLE name SET guc (= | TO) value ... | SET guc FROM CURRENT | RESET guc
 # | RESET ALL  -> per-role GUC settings (pg_db_role_setting / rolconfig).
 AlterRoleConfig     <- AlterRoleSet / AlterRoleReset
-AlterRoleSet        <- 'SET' SettingPath (AlterRoleSetTo / AlterRoleSetFromCurrent)
-AlterRoleSetTo      <- ('=' / 'TO') List(Expression)
+AlterRoleSet        <- 'SET' SettingPath (SetAssignment / AlterRoleSetFromCurrent)
 AlterRoleSetFromCurrent <- 'FROM' 'CURRENT'
 AlterRoleReset      <- 'RESET' (AlterRoleResetAll / SettingPath)
 AlterRoleResetAll   <- 'ALL'
@@ -41,10 +40,12 @@ PasswordNullOption  <- 'PASSWORD' 'NULL'
 # before the native AlterStatement so OWNER TO is intercepted (DuckDB's alter
 # binder does not support ownership changes).
 AlterOwnerStatement <- 'ALTER' OwnerTarget 'OWNER' 'TO' OwnerRoleSpec
-OwnerTarget <- OwnerRoutineTarget / OwnerNamedTarget
+OwnerTarget <- OwnerRoutineTarget / OwnerUnqualifiedTarget / OwnerNamedTarget
 OwnerRoutineTarget <- GrantRoutineKind RoutineSignature
+OwnerUnqualifiedTarget <- OwnerUnqualifiedObjType ColId
+OwnerUnqualifiedObjType <- 'SERVER' / 'DATABASE' / 'TABLESPACE'
 OwnerNamedTarget <- OwnerObjectType QualifiedName
-OwnerObjectType <- TextSearchDictionaryObjType / 'TABLE' / 'VIEW' / 'SEQUENCE' / 'SCHEMA' / 'TYPE' / 'JOB' / 'SERVER' / 'DATABASE' / 'TABLESPACE'
+OwnerObjectType <- TextSearchDictionaryObjType / 'TABLE' / 'VIEW' / 'SEQUENCE' / 'SCHEMA' / 'TYPE' / 'JOB'
 TextSearchDictionaryObjType <- 'TEXT' 'SEARCH' 'DICTIONARY'
 OwnerRoleSpec <- 'CURRENT_USER' / 'SESSION_USER' / 'CURRENT_ROLE' / ColId
 ReassignOwnedStatement <- 'REASSIGN' 'OWNED' 'BY' List(OwnerRoleSpec) 'TO' OwnerRoleSpec
@@ -82,7 +83,7 @@ MemberOptionName <- 'ADMIN' / 'INHERIT' / 'SET'
 # first so 'ALL' is not mistaken for a relation name. A FUNCTION/ROUTINE target
 # may carry an argument-type signature -- fn(int) -- to pick a specific
 # overload; PROCEDURE is accepted as a routine synonym too.
-GrantTarget <- GrantAllInSchema / GrantFunctionTarget / GrantNamedTarget
+GrantTarget <- GrantAllInSchema / GrantFunctionTarget / GrantParameterTarget / GrantUnqualifiedTarget / GrantNamedTarget
 GrantAllInSchema <- 'ALL' GrantObjTypePlural 'IN' 'SCHEMA' List(QualifiedName)
 GrantObjTypePlural <- 'TABLES' / 'SEQUENCES' / 'FUNCTIONS' / 'ROUTINES' / 'PROCEDURES'
 GrantFunctionTarget <- GrantRoutineKind List(RoutineSignature)
@@ -95,6 +96,8 @@ InArgMode <- 'IN'
 OutArgMode <- 'OUT'
 InoutArgMode <- 'INOUT'
 VariadicArgMode <- 'VARIADIC'
+GrantParameterTarget <- 'PARAMETER' List(SettingPath)
+GrantUnqualifiedTarget <- GrantUnqualifiedObjType List(ColId)
 GrantNamedTarget <- GrantObjType? List(QualifiedName)
 
 # Optional WITH GRANT OPTION suffix on a table GRANT: the grantee may re-grant.
@@ -114,7 +117,8 @@ OptionBool <- 'TRUE' / 'FALSE'
 
 RoleOrUser <- 'ROLE' / 'USER' / 'GROUP'
 # Object class for GRANT/REVOKE ... ON <type> name. Absent defaults to TABLE.
-GrantObjType <- ForeignServerObjType / ForeignDataWrapperObjType / 'TABLE' / 'SEQUENCE' / 'FUNCTION' / 'DATABASE' / 'SCHEMA' / 'TYPE' / 'DOMAIN' / 'PARAMETER' / 'LANGUAGE' / 'TABLESPACE'
+GrantObjType <- 'TABLE' / 'SEQUENCE' / 'FUNCTION' / 'SCHEMA' / 'TYPE' / 'DOMAIN'
+GrantUnqualifiedObjType <- ForeignServerObjType / ForeignDataWrapperObjType / 'DATABASE' / 'LANGUAGE' / 'TABLESPACE'
 ForeignServerObjType <- 'FOREIGN' 'SERVER'
 ForeignDataWrapperObjType <- 'FOREIGN' 'DATA' 'WRAPPER'
 # PUBLIC is the pseudo-role; otherwise a normal role identifier.

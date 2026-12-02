@@ -9,21 +9,15 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformDropStatement(PEGTransf
                                                                        const optional<bool> &drop_behavior) {
 	if (drop_behavior) {
 		drop_entries->info->cascade = *drop_behavior;
-		for (auto &target : drop_entries->info->additional_drops) {
-			target->cascade = *drop_behavior;
-		}
 	}
 	return std::move(drop_entries);
 }
 
 unique_ptr<DropStatement> PEGTransformerFactory::MakeDropStatement(unique_ptr<DropInfo> info,
                                                                    vector<QualifiedName> names) {
-	for (idx_t i = 1; i < names.size(); i++) {
-		auto target = info->Copy();
-		target->SetQualifiedName(std::move(names[i]));
-		info->additional_drops.push_back(std::move(target));
+	for (auto &name : names) {
+		info->objects.push_back(ObjectReference {std::move(name)});
 	}
-	info->SetQualifiedName(std::move(names[0]));
 	auto result = make_uniq<DropStatement>();
 	result->info = std::move(info);
 	return result;
@@ -59,12 +53,17 @@ bool PEGTransformerFactory::TransformFunctionTypeProcedure(PEGTransformer &trans
 	return true;
 }
 
+bool PEGTransformerFactory::TransformFunctionTypeRoutine(PEGTransformer &transformer) {
+	return false;
+}
+
 unique_ptr<DropStatement>
 PEGTransformerFactory::TransformDropTableFunction(PEGTransformer &transformer, const CatalogType &comment_macro_table,
                                                   const optional<bool> &if_exists,
                                                   const vector<QualifiedName> &qualified_name) {
 	auto info = make_uniq<DropInfo>();
 	info->type = comment_macro_table;
+	info->is_macro = true;
 	info->if_not_found = if_exists ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
 	return MakeDropStatement(std::move(info), qualified_name);
 }
@@ -74,25 +73,22 @@ unique_ptr<DropStatement> PEGTransformerFactory::TransformDropFunction(PEGTransf
                                                                        ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
 	auto result = make_uniq<DropStatement>();
+	auto &info = *result->info;
+	info.type = CatalogType::MACRO_ENTRY;
 	// FunctionTypeMacro forwards a bool meaning is_procedure (PROCEDURE vs FUNCTION/MACRO).
-	const bool is_procedure = transformer.Transform<bool>(list_pr.Child<ListParseResult>(0));
-	bool if_exists = list_pr.Child<OptionalParseResult>(1).HasResult();
-	auto function_list = ExtractParseResultsFromList(list_pr.Child<ListParseResult>(2));
-	for (idx_t i = 0; i < function_list.size(); i++) {
-		auto info = make_uniq<DropInfo>();
-		info->type = CatalogType::MACRO_ENTRY;
-		info->is_procedure = is_procedure;
-		auto &item_pr = function_list[i].get().Cast<ListParseResult>();
-		auto function = transformer.Transform<QualifiedName>(item_pr.Child<ListParseResult>(0));
-		info->SetQualifiedName(function);
-		info->has_func_args =
-		    TransformFunctionArgumentTypes(transformer, item_pr.Child<OptionalParseResult>(1), info->func_parameters);
-		info->if_not_found = if_exists ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
-		if (i == 0) {
-			result->info = std::move(info);
-		} else {
-			result->info->additional_drops.push_back(std::move(info));
-		}
+	auto &kind = list_pr.Child<ListParseResult>(0);
+	info.is_procedure = transformer.Transform<bool>(kind);
+	const auto &keyword = kind.Child<ChoiceParseResult>(0).GetResult().Name();
+	info.is_macro = keyword == "FunctionTypeMacroKeyword";
+	info.is_routine = keyword == "FunctionTypeRoutine";
+	info.if_not_found = list_pr.Child<OptionalParseResult>(1).HasResult() ? OnEntryNotFound::RETURN_NULL
+	                                                                      : OnEntryNotFound::THROW_EXCEPTION;
+	for (auto &item : ExtractParseResultsFromList(list_pr.Child<ListParseResult>(2))) {
+		auto &item_pr = item.get().Cast<ListParseResult>();
+		ObjectReference function {transformer.Transform<QualifiedName>(item_pr.Child<ListParseResult>(0))};
+		function.has_func_args = TransformFunctionArgumentTypes(transformer, item_pr.Child<OptionalParseResult>(1),
+		                                                        function.func_parameters);
+		info.objects.push_back(std::move(function));
 	}
 	return result;
 }
@@ -204,7 +200,7 @@ unique_ptr<DropStatement> PEGTransformerFactory::TransformDropSecret(PEGTransfor
 	}
 
 	info->if_not_found = if_exists ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
-	info->SetName(secret_name);
+	info->objects.push_back(ObjectReference {QualifiedName(secret_name)});
 	if (drop_secret_storage) {
 		extra_drop_info->secret_storage = drop_secret_storage->GetIdentifierName();
 	}
@@ -226,8 +222,7 @@ unique_ptr<DropStatement> PEGTransformerFactory::TransformDropTrigger(PEGTransfo
 	auto info = make_uniq<DropInfo>();
 	info->type = CatalogType::TRIGGER_ENTRY;
 	info->if_not_found = if_exists ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
-
-	info->SetName(trigger_name);
+	info->objects.push_back(ObjectReference {QualifiedName(trigger_name)});
 
 	auto extra_info = make_uniq<ExtraDropTriggerInfo>();
 	extra_info->base_table = std::move(base_table_name);

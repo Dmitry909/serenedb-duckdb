@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "duckdb/catalog/role_graph.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/result_eagerness.hpp"
 #include "duckdb/common/enums/role_capability.hpp"
@@ -121,7 +120,6 @@ struct StatementProperties {
 	identifier_map_t<CatalogIdentity> read_databases;
 	//! The set of databases this statement will modify
 	identifier_map_t<ModificationInfo> modified_databases;
-	vector<const CatalogEntry *> resolved_entries;
 	vector<DataRead> data_reads;
 	bool point_reads_only = false;
 	bool layout_dependent = false;
@@ -141,7 +139,6 @@ struct StatementProperties {
 	bool always_require_rebind;
 	bool executes_prepared_statement = false;
 	idx_t binding_generation = 0;
-	optional<ReplicationRole> replication_role;
 	vector<FileGrant> file_grants;
 	vector<string> storage_locations;
 	bool hide_secrets = false;
@@ -150,7 +147,7 @@ struct StatementProperties {
 		return modified_databases.empty();
 	}
 
-	void RegisterDBRead(Catalog &catalog, ClientContext &context, const RoleAccess &role);
+	void RegisterDBRead(Catalog &catalog, ClientContext &context);
 	void RegisterDBModify(Catalog &catalog, ClientContext &context, DatabaseModificationType modification);
 	void RegisterDataRead(const CatalogEntry &entry, ClientContext &context, TableIndex table_index = TableIndex());
 };

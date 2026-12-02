@@ -224,10 +224,6 @@ public:
 		return transaction.ActiveTransaction();
 	}
 
-	DUCKDB_API bool CanSee(CatalogEntry &entry);
-	DUCKDB_API bool CanSeeDatabase(AttachedDatabase &database);
-	DUCKDB_API void CheckEntryReference(const RoleAccess &role, CatalogEntry &entry);
-	DUCKDB_API void CheckDatabaseReference(const RoleAccess &role, Catalog &catalog);
 	DUCKDB_API optional_ptr<const StatementProperties> ActiveStatementProperties() const;
 	DUCKDB_API void WarnUser(const string &message);
 
@@ -235,6 +231,7 @@ public:
 		return *current_role;
 	}
 	DUCKDB_API RoleAccess AccessOf(idx_t role) const;
+	DUCKDB_API RoleAccess CallerAccess(optional_idx caller) const;
 	DUCKDB_API void SetCurrentRole(idx_t role);
 	DUCKDB_API void InstallSecurity(shared_ptr<const SecuritySnapshot> snapshot);
 	DUCKDB_API void RefreshSecurity();

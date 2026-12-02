@@ -48,16 +48,28 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformCommentStatement(PEGTra
 	return std::move(result);
 }
 
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformCommentRoutineStatement(PEGTransformer &transformer,
+                                                                                 ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto &signature = list_pr.Child<ListParseResult>(3);
+	auto name = transformer.Transform<QualifiedName>(signature.GetChild(0));
+	auto info =
+	    make_uniq<SetCommentInfo>(CatalogType::MACRO_ENTRY, name.Catalog(), name.Schema(), name.Name(),
+	                              transformer.Transform<Value>(list_pr.GetChild(5)), OnEntryNotFound::THROW_EXCEPTION);
+	TransformRoutineKind(list_pr.GetChild(2), info->include_functions, info->include_procedures);
+	info->has_func_args =
+	    TransformFunctionArgumentTypes(transformer, signature.Child<OptionalParseResult>(1), info->func_parameters);
+	auto result = make_uniq<AlterStatement>();
+	result->info = std::move(info);
+	return std::move(result);
+}
+
 CatalogType PEGTransformerFactory::TransformCommentTable(PEGTransformer &transformer) {
 	return CatalogType::TABLE_ENTRY;
 }
 
 CatalogType PEGTransformerFactory::TransformCommentSequence(PEGTransformer &transformer) {
 	return CatalogType::SEQUENCE_ENTRY;
-}
-
-CatalogType PEGTransformerFactory::TransformCommentFunction(PEGTransformer &transformer) {
-	return CatalogType::MACRO_ENTRY;
 }
 
 CatalogType PEGTransformerFactory::TransformCommentMacroTable(PEGTransformer &transformer) {

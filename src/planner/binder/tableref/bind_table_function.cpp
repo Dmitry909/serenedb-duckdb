@@ -371,6 +371,7 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	get->source_ordinality = ref.with_ordinality;
 	get->input_table_types = input_table_types;
 	get->input_table_names = input_table_names;
+	get->caller_role = CallerRole();
 	if (ref.with_ordinality == OrdinalityType::WITH_ORDINALITY && !correlated_columns.empty()) {
 		get->ordinality_idx = ordinality_column_id;
 	}
@@ -382,16 +383,15 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 
 	// now add the table function to the bind context so its columns can be bound
 	auto table = get->GetTable();
-	auto &binding = bind_context.AddTableFunction(bind_index, Identifier(function_name), return_names, return_types,
-	                                              get->GetMutableColumnIds(), table.get(), std::move(virtual_columns),
-	                                              std::move(row_id_columns));
+	bind_context.AddTableFunction(bind_index, Identifier(function_name), return_names, return_types,
+	                              get->GetMutableColumnIds(), table.get(), std::move(virtual_columns),
+	                              std::move(row_id_columns));
 	if (table) {
-		GetStatementProperties().RegisterDBRead(table->ParentCatalog(), context, CheckAs());
+		GetStatementProperties().RegisterDBRead(table->ParentCatalog(), context);
 		auto &schema = table->ParentSchema(context);
 		if (!CanUseSchema(CheckAs(), schema)) {
 			ThrowPermissionDenied(schema);
 		}
-		CheckTableRead(binding, *table);
 	}
 	AddPostgresSetofColumnAlias(bind_context, bind_index, setof_column_name);
 
@@ -536,11 +536,6 @@ BoundStatement Binder::Bind(TableFunctionRef &ref) {
 	auto &func_catalog = *func_catalog_ptr;
 	if (func_catalog.type == CatalogType::MACRO_ENTRY || func_catalog.type == CatalogType::TABLE_MACRO_ENTRY) {
 		auto &macro_func = func_catalog.Cast<MacroCatalogEntry>();
-		CheckCall(macro_func);
-		if (macro_func.is_procedure && !allow_procedure_call) {
-			throw BinderException("%s() is a procedure\nHINT: To call a procedure, use CALL.",
-			                      fexpr.FunctionName().GetIdentifierName());
-		}
 		optional_ptr<MacroFunction> definition;
 		auto query_node = BindTableMacro(fexpr, macro_func, 0, definition);
 		D_ASSERT(query_node);
@@ -574,10 +569,6 @@ BoundStatement Binder::Bind(TableFunctionRef &ref) {
 	}
 	D_ASSERT(func_catalog.type == CatalogType::TABLE_FUNCTION_ENTRY);
 	auto &function = func_catalog.Cast<TableFunctionCatalogEntry>();
-	CheckCall(function);
-	if (!InViewBody()) {
-		context.CheckEntryReference(CheckAs(), function);
-	}
 
 	// bind the input parameters to the function - they are folded to constants after the overload is chosen
 	vector<unique_ptr<Expression>> positional_arguments;
@@ -609,6 +600,7 @@ BoundStatement Binder::Bind(TableFunctionRef &ref) {
 		error.AddQueryLocation(ref);
 		error.Throw();
 	}
+	Execute(function);
 	// copied out of the set: BindTableFunctionInternal fills in the bound return types
 	BoundTableFunction table_function(function.functions.GetFunctionByOffset(best_function_idx.GetIndex()));
 

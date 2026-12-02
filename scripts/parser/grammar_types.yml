@@ -94,6 +94,7 @@ SQLStatement:
     - CallStatement
     - CheckpointStatement
     - CommentStatement
+    - CommentRoutineStatement
     - ConnectStatement
     - CopyStatement
     - CopyVariations
@@ -256,6 +257,7 @@ AlterInfo:
   rules:
     - AlterOptions
     - AlterSetSchemaStmt
+    - AlterRoutineSetSchemaStmt
     - AlterTableStmt
     - AlterDatabaseStmt
     - AlterDatabaseConfigStmt
@@ -1368,6 +1370,7 @@ Bool:
     - FunctionKeyword
     - ProcedureKeyword
     - FunctionTypeProcedure
+    - FunctionTypeRoutine
     - DeallocatePrepare
     - CreateRecursive
     - CreateSecure
@@ -1473,7 +1476,6 @@ CatalogType:
     - CommentOnType
     - CommentTable
     - CommentSequence
-    - CommentFunction
     - CommentMacroTable
     - CommentMacro
     - CommentView
@@ -1485,7 +1487,6 @@ CatalogType:
     - CommentRole
     - TableOrView
     - SetSchemaEntryType
-    - SetSchemaProcedure
     - SetSchemaDictionary
     - MaterializedViewEntry
 
@@ -1857,6 +1858,8 @@ overrides:
   IncludedColumn:
     type: "IncludedColumnDefinition"
     by_value: true
+  # create_schema.gram
+  SchemaAuthorization: "RoleSpec"
   # create_table.gram
   ColumnDefinition:
     type: "ConstraintColumnDefinition"
@@ -1995,7 +1998,6 @@ IdentifierType:
     - UpdateAlias
     - TableAliasColon
     - SecretStorageSpecifier
-    - SchemaAuthorization
     - SettingPath
     - SecretName
     - TriggerName
@@ -2158,7 +2160,6 @@ excluded_rules:
   - AlterRoleRename
   - AlterRoleConfig
   - AlterRoleSet
-  - AlterRoleSetTo
   - AlterRoleReset
   - AlterRoleOptionList
   - AlterRoleOption
@@ -2168,6 +2169,7 @@ excluded_rules:
   - OwnerTarget
   - GrantRoutineKind
   - OwnerRoutineTarget
+  - OwnerUnqualifiedTarget
   - OwnerNamedTarget
   - OwnerRoleSpec
   - GroupGrantee
@@ -2192,6 +2194,8 @@ excluded_rules:
   - RoutineSignature
   - FuncArgSignature
   - FuncArg
+  - GrantParameterTarget
+  - GrantUnqualifiedTarget
   - GrantNamedTarget
   - GrantedBy
   - MemberOptionList
