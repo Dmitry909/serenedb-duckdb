@@ -181,7 +181,7 @@ DataTable::DataTable(ClientContext &context, DataTable &parent, idx_t removed_co
 	for (idx_t i = 0; i < column_definitions.size(); i++) {
 		auto &col = column_definitions[i];
 		col.SetOid(i);
-		if (col.Generated()) {
+		if (col.Category() == TableColumnType::GENERATED_VIRTUAL) {
 			continue;
 		}
 		col.SetStorageOid(storage_idx++);
@@ -515,8 +515,9 @@ void DataTable::CleanupAppend(VisibilityBound lowest_visibility_bound, idx_t sta
 	row_groups->CleanupAppend(lowest_visibility_bound, start, count);
 }
 
-bool DataTable::IndexNameIsUnique(const string &name) {
-	return info->indexes.NameIsUnique(name);
+bool DataTable::IndexNameIsUnique(const string &name, optional_ptr<const unordered_set<idx_t>> dropped,
+                                  optional_idx replaced) {
+	return info->indexes.NameIsUnique(name, dropped, replaced);
 }
 
 Identifier DataTableInfo::GetSchemaName() {
