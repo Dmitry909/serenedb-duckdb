@@ -1,5 +1,6 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/time_zone_names.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -384,6 +385,24 @@ unique_ptr<TimeZone> ICUHelpers::GetTimeZone(string &tz_str, string *error_messa
 	throw NotImplementedException("Unknown TimeZone '%s'!\n%s", tz_str, candidate_str);
 }
 
+static unique_ptr<TimeZone> TryGetAbbreviationTimeZone(const TimeZoneAbbreviation &abbreviation) {
+	if (!abbreviation.zone.empty()) {
+		return TimeZone::TryCreate(abbreviation.zone);
+	}
+	const auto magnitude = abbreviation.utc_offset < 0 ? -abbreviation.utc_offset : abbreviation.utc_offset;
+	return TimeZone::TryCreate(StringUtil::Format("GMT%s%02d:%02d:%02d", abbreviation.utc_offset < 0 ? "-" : "+",
+	                                              magnitude / 3600, magnitude / 60 % 60, magnitude % 60));
+}
+
+unique_ptr<TimeZone> ICUHelpers::GetInputTimeZone(string &tz_str, string *error_message) {
+	if (const auto abbreviation = TimeZoneNames::FindAbbreviation(tz_str)) {
+		if (auto tz = TryGetAbbreviationTimeZone(*abbreviation)) {
+			return tz;
+		}
+	}
+	return GetTimeZone(tz_str, error_message);
+}
+
 static void SetICUTimeZone(ClientContext &context, SetScope scope, Value &parameter) {
 	if (parameter.IsNull()) {
 		throw InvalidInputException("TimeZone setting cannot be NULL");
@@ -444,6 +463,21 @@ static void SetICUCalendar(ClientContext &context, SetScope scope, Value &parame
 	throw NotImplementedException("Unknown Calendar '%s'!\n%s", name, candidate_str);
 }
 
+static bool IsTimeZoneName(std::string_view name) {
+	thread_local string known;
+	if (name == known) {
+		return true;
+	}
+	if (TimeZoneNames::FindAbbreviation(name)) {
+		return true;
+	}
+	if (!ICUHelpers::TryGetTimeZone(name)) {
+		return false;
+	}
+	known = name;
+	return true;
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
 	// iterate over all the collations
 	for (auto &collation : collation::Collator::GetCollations()) {
@@ -491,6 +525,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterICUTimeBucketFunctions(loader);
 	RegisterICUTimeZoneFunctions(loader);
 	MonotonePredicateRule::zone_transitions = ICUZoneTransitions::Collect;
+	TimeZoneNames::known = IsTimeZoneName;
 
 	// Calendars
 	config.AddExtensionOption("Calendar", "The current calendar", LogicalType::VARCHAR, Value("gregorian"),

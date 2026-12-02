@@ -5,6 +5,7 @@
 #include "duckdb/common/types/cast_helpers.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/time_zone_names.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/operator/multiply.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -28,7 +29,7 @@ static bool TryParseOffsetSuffix(const char *buf, idx_t len, idx_t &pos, int32_t
 	int hh = 0;
 	int mm = 0;
 	int ss = 0;
-	if (has_offset && buf[pos] == 'Z') {
+	if (has_offset && (buf[pos] == 'Z' || buf[pos] == 'z')) {
 		pos++;
 	} else if (has_offset && !Timestamp::TryParseUTCOffset(buf, pos, len, hh, mm, ss, false)) {
 		return false;
@@ -36,10 +37,60 @@ static bool TryParseOffsetSuffix(const char *buf, idx_t len, idx_t &pos, int32_t
 
 	//	Offsets are in seconds in the open interval (-16:00:00, +16:00:00)
 	offset = ((hh * Interval::MINS_PER_HOUR) + mm) * Interval::SECS_PER_MINUTE + ss;
-	if (offset < dtime_tz_t::MIN_OFFSET || offset > dtime_tz_t::MAX_OFFSET) {
+	return OnlySpaceRemains(buf, len, pos);
+}
+
+static bool TrySkipZoneName(const char *buf, idx_t len, idx_t &pos) {
+	const auto start = pos;
+	while (pos < len && StringUtil::CharacterIsSpace(buf[pos])) {
+		pos++;
+	}
+	const auto zone_check = TimeZoneNames::Check();
+	if ((pos == start && !zone_check) || pos == len || !StringUtil::CharacterIsAlpha(buf[pos])) {
 		return false;
 	}
-	return OnlySpaceRemains(buf, len, pos);
+	const auto name = pos;
+	while (pos < len && Timestamp::CharacterIsTimeZone(buf[pos])) {
+		pos++;
+	}
+	return (!zone_check || zone_check(std::string_view(buf + name, pos - name))) && OnlySpaceRemains(buf, len, pos);
+}
+
+idx_t Time::FieldsEnd(const char *buf, idx_t len) {
+	idx_t end = 0;
+	while (end < len && StringUtil::CharacterIsSpace(buf[end])) {
+		end++;
+	}
+	while (end < len && (StringUtil::CharacterIsDigit(buf[end]) || buf[end] == ':' || buf[end] == '.')) {
+		end++;
+	}
+	return end;
+}
+
+bool Time::TryParseMeridiem(const char *buf, idx_t len, idx_t &pos, dtime_t &time) {
+	auto word = pos;
+	while (word < len && StringUtil::CharacterIsSpace(buf[word])) {
+		word++;
+	}
+	if (len - word < 2 || StringUtil::CharacterToLower(buf[word + 1]) != 'm' ||
+	    (word + 2 < len && StringUtil::CharacterIsAlpha(buf[word + 2]))) {
+		return true;
+	}
+	const auto meridiem = StringUtil::CharacterToLower(buf[word]);
+	if (meridiem != 'a' && meridiem != 'p') {
+		return true;
+	}
+	const auto hour = time.value / Interval::MICROS_PER_HOUR;
+	if (hour > 12) {
+		return false;
+	}
+	if (meridiem == 'a' && hour == 12) {
+		time.value -= 12 * Interval::MICROS_PER_HOUR;
+	} else if (meridiem == 'p' && hour != 12) {
+		time.value += 12 * Interval::MICROS_PER_HOUR;
+	}
+	pos = word + 2;
+	return true;
 }
 
 // string format is hh:mm:ss.microsecondsZ
@@ -167,7 +218,7 @@ bool Time::TryConvertInterval(const char *buf, idx_t len, idx_t &pos, dtime_t &r
 
 bool Time::TryConvertTime(const char *buf, idx_t len, idx_t &pos, dtime_t &result, bool strict,
                           optional_ptr<int32_t> nanos) {
-	if (!Time::TryConvertInternal(buf, len, pos, result, strict, nanos)) {
+	if (!Time::TryConvertInternal(buf, strict ? len : FieldsEnd(buf, len), pos, result, strict, nanos)) {
 		if (!strict) {
 			// last chance, check if we can parse as timestamp
 			timestamp_t timestamp;
@@ -175,16 +226,24 @@ bool Time::TryConvertTime(const char *buf, idx_t len, idx_t &pos, dtime_t &resul
 			string_t zone(nullptr, 0);
 			if (Timestamp::TryConvertTimestampTZ(buf, len, timestamp, false, has_offset, zone, nanos, false, &result) ==
 			    TimestampCastResult::SUCCESS) {
-				return timestamp.IsFinite();
+				const auto zone_check = TimeZoneNames::Check();
+				return timestamp.IsFinite() && (zone.GetSize() == 0 || !zone_check ||
+				                                zone_check(std::string_view(zone.GetData(), zone.GetSize())));
 			}
 		}
 		return false;
 	}
-	// a TIME drops a UTC offset, as the TIMESTAMP cast does; a strict parse has already rejected one
+	if (!TryParseMeridiem(buf, len, pos, result)) {
+		return false;
+	}
+	const auto suffix = pos;
 	int32_t offset;
 	bool has_offset;
 	if (!TryParseOffsetSuffix(buf, len, pos, offset, has_offset)) {
-		return false;
+		pos = suffix;
+		if (!TrySkipZoneName(buf, len, pos)) {
+			return false;
+		}
 	}
 	return result.value <= Interval::MICROS_PER_DAY;
 }
@@ -193,7 +252,7 @@ bool Time::TryConvertTimeTZ(const char *buf, idx_t len, idx_t &pos, dtime_tz_t &
                             optional_ptr<int32_t> nanos) {
 	dtime_t time_part;
 	has_offset = false;
-	if (!Time::TryConvertInternal(buf, len, pos, time_part, false, nanos)) {
+	if (!Time::TryConvertInternal(buf, FieldsEnd(buf, len), pos, time_part, false, nanos)) {
 		if (!strict) {
 			// last chance, check if we can parse as timestamp
 			timestamp_t local;
@@ -207,9 +266,6 @@ bool Time::TryConvertTimeTZ(const char *buf, idx_t len, idx_t &pos, dtime_tz_t &
 					return false;
 				}
 				const auto offset = (local.value - instant.value) / Interval::MICROS_PER_SEC;
-				if (offset < dtime_tz_t::MIN_OFFSET || offset > dtime_tz_t::MAX_OFFSET) {
-					return false;
-				}
 				result = dtime_tz_t(time_of_day, UnsafeNumericCast<int32_t>(offset));
 				return true;
 			}
@@ -219,6 +275,10 @@ bool Time::TryConvertTimeTZ(const char *buf, idx_t len, idx_t &pos, dtime_tz_t &
 
 	//	Interval parsing accepts larger hour counts, but we must limit ourselves to <= 24:00:00
 	if (time_part.value > Interval::MICROS_PER_DAY) {
+		return false;
+	}
+
+	if (!TryParseMeridiem(buf, len, pos, time_part)) {
 		return false;
 	}
 
