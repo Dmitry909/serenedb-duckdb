@@ -19,6 +19,8 @@
 #include "include/icu-table-range.hpp"
 #include "include/icu-timebucket.hpp"
 #include "include/icu-timezone.hpp"
+#include "include/icu-zone-transitions.hpp"
+#include "duckdb/optimizer/rule/monotone_predicate.hpp"
 #include "include/icu_extension.hpp"
 #include "icu-helpers.hpp"
 #include "collation_collator.hpp"
@@ -243,6 +245,18 @@ unique_ptr<TimeZone> GetNormalizedTimeZone(string &tz_str) {
 		return tz;
 	}
 
+	if (!tz_str.empty() && (tz_str[0] == '+' || tz_str[0] == '-')) {
+		string mapped = tz_str[0] == '+' ? "GMT-" : "GMT+";
+		mapped.append(tz_str.substr(1));
+		tz = GetKnownTimeZone(mapped);
+		if (tz) {
+			if (resolved) {
+				*resolved = std::move(mapped);
+			}
+			return tz;
+		}
+	}
+
 	//	Map UTC±NN00 to Etc/UTC±N
 	do {
 		if (tz_str.size() <= 4) {
@@ -337,6 +351,11 @@ unique_ptr<TimeZone> GetTimeZoneInternal(string &tz_str, vector<string> &candida
 		candidates.emplace_back(candidate);
 	}
 	return nullptr;
+}
+
+unique_ptr<TimeZone> ICUHelpers::TryGetTimeZone(string &tz_str) {
+	vector<string> candidates;
+	return GetTimeZoneInternal(tz_str, candidates);
 }
 
 unique_ptr<TimeZone> ICUHelpers::GetTimeZone(string &tz_str, string *error_message) {
@@ -462,6 +481,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterICUStrptimeFunctions(loader);
 	RegisterICUTimeBucketFunctions(loader);
 	RegisterICUTimeZoneFunctions(loader);
+	MonotonePredicateRule::zone_transitions = ICUZoneTransitions::Collect;
 
 	// Calendars
 	config.AddExtensionOption("Calendar", "The current calendar", LogicalType::VARCHAR, Value("gregorian"),
