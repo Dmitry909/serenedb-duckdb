@@ -6,6 +6,7 @@
 #include "duckdb/function/scalar/regexp.hpp"
 #include "duckdb/function/scalar/regexp_replace_constant.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/function/scalar/string_functions.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "re2/stringpiece.h"
+#include "util/utf.h"
 #include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
@@ -68,7 +70,7 @@ unique_ptr<FunctionLocalState> RegexInitLocalState(ExpressionState &state, const
 	if (info.constant_pattern) {
 		return make_uniq<RegexLocalState>(info);
 	}
-	return nullptr;
+	return make_uniq<RegexPatternCacheState>(info);
 }
 
 //===--------------------------------------------------------------------===//
@@ -145,9 +147,10 @@ static void RegexpMatchesFunction(DataChunk &args, ExpressionState &state, Vecto
 			return OP::Operation(CreateStringPiece(input), lstate.constant_pattern);
 		});
 	} else {
+		auto &cache = ExecuteFunctionState::GetFunctionState(state)->Cast<RegexPatternCacheState>().cache;
 		BinaryExecutor::Execute<string_t, string_t, bool>(strings, patterns, result,
 		                                                  [&](string_t input, string_t pattern) {
-			                                                  RE2 re(CreateStringPiece(pattern), info.options);
+			                                                  auto &re = cache.Get(CreateStringPiece(pattern));
 			                                                  if (!re.ok()) {
 				                                                  throw InvalidInputException(re.error());
 			                                                  }
@@ -159,27 +162,61 @@ static void RegexpMatchesFunction(DataChunk &args, ExpressionState &state, Vecto
 //===--------------------------------------------------------------------===//
 // Regexp Replace
 //===--------------------------------------------------------------------===//
-RegexpReplaceBindData::RegexpReplaceBindData() : global_replace(false) {
+RegexpReplaceBindData::RegexpReplaceBindData() : global_replace(false), postgres_replacement(false) {
 }
 
 RegexpReplaceBindData::RegexpReplaceBindData(duckdb_re2::RE2::Options options, string constant_string_p,
-                                             bool constant_pattern, bool global_replace)
-    : RegexpBaseBindData(options, std::move(constant_string_p), constant_pattern), global_replace(global_replace) {
+                                             bool constant_pattern, bool global_replace, bool postgres_replacement)
+    : RegexpBaseBindData(options, std::move(constant_string_p), constant_pattern), global_replace(global_replace),
+      postgres_replacement(postgres_replacement) {
 }
 
 unique_ptr<FunctionData> RegexpReplaceBindData::Copy() const {
-	auto copy = make_uniq<RegexpReplaceBindData>(options, constant_string, constant_pattern, global_replace);
+	auto copy = make_uniq<RegexpReplaceBindData>(options, constant_string, constant_pattern, global_replace,
+	                                             postgres_replacement);
 	return std::move(copy);
 }
 
 bool RegexpReplaceBindData::Equals(const FunctionData &other_p) const {
 	auto &other = other_p.Cast<RegexpReplaceBindData>();
-	return RegexpBaseBindData::Equals(other) && global_replace == other.global_replace;
+	return RegexpBaseBindData::Equals(other) && global_replace == other.global_replace &&
+	       postgres_replacement == other.postgres_replacement;
+}
+
+static void PostgresReplacementToRewrite(string_t replace, int groups, std::string &rewrite) {
+	rewrite.clear();
+	const auto data = replace.GetData();
+	const auto size = replace.GetSize();
+	for (idx_t i = 0; i < size; i++) {
+		if (data[i] != '\\') {
+			rewrite += data[i];
+			continue;
+		}
+		if (i + 1 == size) {
+			rewrite += "\\\\";
+			break;
+		}
+		const auto next = data[++i];
+		if (next >= '1' && next <= '9') {
+			if (next - '0' <= groups) {
+				rewrite += '\\';
+				rewrite += next;
+			}
+		} else if (next == '&') {
+			rewrite += "\\0";
+		} else if (next == '\\') {
+			rewrite += "\\\\";
+		} else {
+			rewrite += "\\\\";
+			rewrite += next;
+		}
+	}
 }
 
 static unique_ptr<FunctionData> RegexReplaceBind(BindScalarFunctionInput &input) {
 	auto &arguments = input.GetArguments();
 	auto data = make_uniq<RegexpReplaceBindData>();
+	data->postgres_replacement = Catalog::DefaultCompatibility(input.GetClientContext()) == SqlCompatibility::POSTGRES;
 
 	data->constant_pattern = TryParseConstantPattern(input.TryGetConstant(1), data->constant_string);
 	if (arguments.size() == 4) {
@@ -191,6 +228,91 @@ static unique_ptr<FunctionData> RegexReplaceBind(BindScalarFunctionInput &input)
 	return std::move(data);
 }
 
+static constexpr idx_t REGEXP_REPLACE_CHECK_MATCHES = 1 << 10;
+
+static bool RegexpReplaceFirst(duckdb_re2::StringPiece str, const RE2 &re, duckdb_re2::StringPiece rewrite,
+                               std::string &out) {
+	duckdb_re2::StringPiece vec[10];
+	const int nvec = 1 + RE2::MaxSubmatch(rewrite);
+	if (nvec > 1 + re.NumberOfCapturingGroups() || nvec > static_cast<int>(sizeof(vec) / sizeof(vec[0]))) {
+		return false;
+	}
+	if (!re.Match(str, 0, str.size(), RE2::UNANCHORED, vec, nvec)) {
+		return false;
+	}
+	out.assign(str.data(), NumericCast<size_t>(vec[0].data() - str.data()));
+	if (!re.Rewrite(&out, rewrite, vec, nvec)) {
+		return false;
+	}
+	const auto match_end = vec[0].data() + vec[0].size();
+	out.append(match_end, NumericCast<size_t>(str.data() + str.size() - match_end));
+	return true;
+}
+
+static bool RegexpGlobalReplace(ExpressionState &state, duckdb_re2::StringPiece str, const RE2 &re,
+                                duckdb_re2::StringPiece rewrite, std::string &out) {
+	duckdb_re2::StringPiece vec[10];
+	const int nvec = 1 + RE2::MaxSubmatch(rewrite);
+	if (nvec > 1 + re.NumberOfCapturingGroups() || nvec > static_cast<int>(sizeof(vec) / sizeof(vec[0]))) {
+		return false;
+	}
+	const char *p = str.data();
+	const char *ep = p + str.size();
+	const char *lastend = nullptr;
+	out.clear();
+	idx_t count = 0;
+	idx_t unchecked = 0;
+	while (p <= ep) {
+		if (++unchecked == REGEXP_REPLACE_CHECK_MATCHES) {
+			unchecked = 0;
+			state.InterruptCheck();
+			if (out.size() > string_t::MAX_STRING_SIZE) {
+				throw ObjectSizeException("Cannot create a string of size: '%d' in REGEXP_REPLACE, the maximum "
+				                          "supported string size is: '%d'",
+				                          out.size(), string_t::MAX_STRING_SIZE);
+			}
+		}
+		if (!re.Match(str, static_cast<size_t>(p - str.data()), str.size(), RE2::UNANCHORED, vec, nvec)) {
+			break;
+		}
+		if (p < vec[0].data()) {
+			out.append(p, vec[0].data() - p);
+		}
+		if (vec[0].data() == lastend && vec[0].empty()) {
+			if (re.options().encoding() == RE2::Options::EncodingUTF8 &&
+			    duckdb_re2::fullrune(p, static_cast<int>(MinValue<ptrdiff_t>(4, ep - p)))) {
+				duckdb_re2::Rune r;
+				int n = duckdb_re2::chartorune(&r, p);
+				if (r > duckdb_re2::Runemax) {
+					n = 1;
+					r = duckdb_re2::Runeerror;
+				}
+				if (!(n == 1 && r == duckdb_re2::Runeerror)) {
+					out.append(p, NumericCast<idx_t>(n));
+					p += n;
+					continue;
+				}
+			}
+			if (p < ep) {
+				out.append(p, 1);
+			}
+			p++;
+			continue;
+		}
+		re.Rewrite(&out, rewrite, vec, nvec);
+		p = vec[0].data() + vec[0].size();
+		lastend = p;
+		count++;
+	}
+	if (count == 0) {
+		return false;
+	}
+	if (p < ep) {
+		out.append(p, ep - p);
+	}
+	return true;
+}
+
 static void RegexReplaceFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 	auto &info = func_expr.BindInfo()->Cast<RegexpReplaceBindData>();
@@ -199,53 +321,68 @@ static void RegexReplaceFunction(DataChunk &args, ExpressionState &state, Vector
 	const auto &patterns = args.data[1];
 	const auto &replaces = args.data[2];
 
+	auto &local = *ExecuteFunctionState::GetFunctionState(state);
+	auto &postgres_rewrite =
+	    info.constant_pattern ? local.Cast<RegexLocalState>().rewrite : local.Cast<RegexPatternCacheState>().rewrite;
+	auto &out =
+	    info.constant_pattern ? local.Cast<RegexLocalState>().replaced : local.Cast<RegexPatternCacheState>().replaced;
+	auto rewrite_of = [&](const RE2 &re, const string_t &replace) {
+		if (!info.postgres_replacement) {
+			return CreateStringPiece(replace);
+		}
+		PostgresReplacementToRewrite(replace, re.NumberOfCapturingGroups(), postgres_rewrite);
+		return duckdb_re2::StringPiece(postgres_rewrite);
+	};
 	if (info.constant_pattern && !info.global_replace && replaces.GetVectorType() == VectorType::CONSTANT_VECTOR &&
 	    !ConstantVector::IsNull(replaces)) {
 		auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<RegexLocalState>();
-		RegexpReplaceConstant::Execute(strings, ConstantVector::GetData<string_t>(replaces)[0], lstate, result);
+		const auto rewrite = rewrite_of(lstate.constant_pattern, ConstantVector::GetData<string_t>(replaces)[0]);
+		RegexpReplaceConstant::Execute(strings, string_t(rewrite.data(), UnsafeNumericCast<uint32_t>(rewrite.size())),
+		                               lstate, result);
 		return;
 	}
 	auto &heap = StringVector::GetStringHeap(result);
+	const bool constant_rewrite = info.constant_pattern && replaces.GetVectorType() == VectorType::CONSTANT_VECTOR;
+	const string_t *constant_replace = constant_rewrite ? ConstantVector::GetData<string_t>(replaces) : nullptr;
+	bool rewrite_checked = false;
+	duckdb_re2::StringPiece checked_piece;
+	auto replace_row = [&](string_t input, const RE2 &re, string_t replace) {
+		auto replace_piece =
+		    rewrite_checked ? checked_piece : rewrite_of(re, constant_replace ? *constant_replace : replace);
+		if (!rewrite_checked) {
+			std::string rewrite_error;
+			if (!re.CheckRewriteString(replace_piece, &rewrite_error)) {
+				throw InvalidInputException("Invalid replacement string for regexp_replace: %s", rewrite_error);
+			}
+			rewrite_checked = constant_rewrite;
+			checked_piece = replace_piece;
+		}
+		auto input_piece = CreateStringPiece(input);
+		const bool replaced = info.global_replace ? RegexpGlobalReplace(state, input_piece, re, replace_piece, out)
+		                                          : RegexpReplaceFirst(input_piece, re, replace_piece, out);
+		if (!replaced) {
+			return input;
+		}
+		VerifyUTF8Result(out.data(), out.size());
+		return heap.AddString(out);
+	};
 	if (info.constant_pattern) {
 		auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<RegexLocalState>();
 		BinaryExecutor::Execute<string_t, string_t, string_t>(
-		    strings, replaces, result, [&](string_t input, string_t replace) {
-			    auto replace_piece = CreateStringPiece(replace);
-			    std::string rewrite_error;
-			    if (!lstate.constant_pattern.CheckRewriteString(replace_piece, &rewrite_error)) {
-				    throw InvalidInputException("Invalid replacement string for regexp_replace: %s", rewrite_error);
-			    }
-			    std::string sstring = input.GetString();
-			    if (info.global_replace) {
-				    RE2::GlobalReplace(&sstring, lstate.constant_pattern, replace_piece);
-			    } else {
-				    RE2::Replace(&sstring, lstate.constant_pattern, replace_piece);
-			    }
-			    VerifyUTF8Result(sstring.c_str(), sstring.size());
-			    return heap.AddString(sstring);
-		    });
+		    strings, replaces, result,
+		    [&](string_t input, string_t replace) { return replace_row(input, lstate.constant_pattern, replace); });
 	} else {
+		auto &cache = ExecuteFunctionState::GetFunctionState(state)->Cast<RegexPatternCacheState>().cache;
 		TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
 		    strings, patterns, replaces, result, [&](string_t input, string_t pattern, string_t replace) {
-			    RE2 re(CreateStringPiece(pattern), info.options);
+			    auto &re = cache.Get(CreateStringPiece(pattern));
 			    if (!re.ok()) {
 				    throw InvalidInputException(re.error());
 			    }
-			    auto replace_piece = CreateStringPiece(replace);
-			    std::string rewrite_error;
-			    if (!re.CheckRewriteString(replace_piece, &rewrite_error)) {
-				    throw InvalidInputException("Invalid replacement string for regexp_replace: %s", rewrite_error);
-			    }
-			    std::string sstring = input.GetString();
-			    if (info.global_replace) {
-				    RE2::GlobalReplace(&sstring, re, replace_piece);
-			    } else {
-				    RE2::Replace(&sstring, re, replace_piece);
-			    }
-			    VerifyUTF8Result(sstring.c_str(), sstring.size());
-			    return heap.AddString(sstring);
+			    return replace_row(input, re, replace);
 		    });
 	}
+	StringVector::AddHeapReference(result, strings);
 }
 
 //===--------------------------------------------------------------------===//
@@ -289,10 +426,11 @@ static void RegexExtractFunction(DataChunk &args, ExpressionState &state, Vector
 			return ExtractCaptureGroup(input, re, info.group_index, info.no_match_returns_input);
 		});
 	} else {
+		auto &cache = ExecuteFunctionState::GetFunctionState(state)->Cast<RegexPatternCacheState>().cache;
 		BinaryExecutor::Execute<string_t, string_t, string_t>(
 		    strings, patterns, result, [&](string_t input, string_t pattern) {
-			    RE2 re(CreateStringPiece(pattern), info.options);
-			    return ExtractCaptureGroup(input, re, info.group_index, info.no_match_returns_input);
+			    return ExtractCaptureGroup(input, cache.Get(CreateStringPiece(pattern)), info.group_index,
+			                               info.no_match_returns_input);
 		    });
 	}
 }

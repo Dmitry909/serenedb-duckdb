@@ -15,6 +15,8 @@ namespace duckdb {
 
 namespace {
 
+constexpr idx_t STRING_SPLIT_CHECK_ELEMENTS = 1 << 14;
+
 struct RegularStringSplit {
 	static constexpr bool VERIFY_UTF8 = false;
 	// PG's string_to_array and regexp_split_to_array disagree on both degenerate separators, so the
@@ -55,9 +57,8 @@ struct RegexpStringSplit {
 
 	static idx_t Find(const char *input_data, idx_t input_size, const char *delim_data, idx_t delim_size,
 	                  idx_t &match_size, void *data) {
-		duckdb_re2::RE2::Options options;
-		options.set_thread_safe(false);
-		duckdb_re2::RE2 regex(duckdb_re2::StringPiece(delim_data, delim_size), options);
+		D_ASSERT(data);
+		auto &regex = reinterpret_cast<RegexPatternCache *>(data)->Get(duckdb_re2::StringPiece(delim_data, delim_size));
 		if (!regex.ok()) {
 			throw InvalidInputException(regex.error());
 		}
@@ -112,6 +113,13 @@ void StringSplitExecutor(DataChunk &args, ExpressionState &state, Vector &result
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 
 	auto list_writer = FlatVector::Writer<VectorListType<string_t>>(result, args.size());
+	idx_t unchecked = 0;
+	auto count_element = [&] {
+		if (++unchecked == STRING_SPLIT_CHECK_ELEMENTS) {
+			unchecked = 0;
+			state.InterruptCheck();
+		}
+	};
 	for (idx_t i = 0; i < args.size(); i++) {
 		auto input_entry = input_entries[i];
 		if (!input_entry.IsValid()) {
@@ -140,6 +148,7 @@ void StringSplitExecutor(DataChunk &args, ExpressionState &state, Vector &result
 				}
 				list.WriteElement().WriteStringRef(string_t(input_data + pos, UnsafeNumericCast<uint32_t>(char_len)));
 				pos += static_cast<idx_t>(char_len);
+				count_element();
 			}
 			continue;
 		}
@@ -161,6 +170,7 @@ void StringSplitExecutor(DataChunk &args, ExpressionState &state, Vector &result
 				    regexp_util::VerifyUTF8Result(split_data, split_size);
 			    }
 			    list.WriteElement().WriteStringRef(string_t(split_data, UnsafeNumericCast<uint32_t>(split_size)));
+			    count_element();
 		    });
 	}
 
@@ -239,8 +249,8 @@ void StringSplitRegexFunction(DataChunk &args, ExpressionState &state, Vector &r
 		auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<RegexLocalState>();
 		StringSplitExecutor<ConstantRegexpStringSplit>(args, state, result, &lstate.constant_pattern);
 	} else {
-		// slow path: have to re-compile regex for every row
-		StringSplitExecutor<RegexpStringSplit>(args, state, result);
+		auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<RegexPatternCacheState>();
+		StringSplitExecutor<RegexpStringSplit>(args, state, result, &lstate.cache);
 	}
 }
 
