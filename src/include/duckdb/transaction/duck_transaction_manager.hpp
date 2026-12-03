@@ -54,6 +54,9 @@ public:
 	transaction_t GetLastCommit() const {
 		return last_commit;
 	}
+	idx_t GetLastCommittedCatalogVersion() const {
+		return last_committed_version;
+	}
 	//! Wait until every published commit is durable. Called under the commit lock, so no new commit can
 	//! enter its sync window and the wait is bounded by the syncs in flight
 	void WaitForDurability();
@@ -67,9 +70,22 @@ public:
 	void SetActiveCheckpoint(idx_t checkpoint_id);
 	void ResetActiveCheckpoint();
 
+	//! Byte offset of the WAL entry currently being replayed (0 when not replaying).
+	idx_t GetReplayCommitOffset() const {
+		return replay_commit_offset;
+	}
+	void SetReplayCommitOffset(idx_t offset) {
+		replay_commit_offset = offset;
+	}
+	void ResetReplayCommitOffset() {
+		replay_commit_offset = 0;
+	}
+
 	bool IsDuckTransactionManager() override {
 		return true;
 	}
+	void RefreshStartTime(Transaction &transaction) override;
+	void AdvanceStartTime(DuckTransaction &transaction);
 
 	//! Obtains a shared lock to the checkpoint lock
 	unique_ptr<StorageLockKey> SharedCheckpointLock();
@@ -154,6 +170,8 @@ private:
 	atomic<idx_t> active_checkpoint;
 	//! Source of checkpoint identities
 	atomic<idx_t> next_checkpoint_id = {0};
+	//! Byte offset of the WAL entry currently being replayed (0 when not replaying)
+	atomic<idx_t> replay_commit_offset {0};
 	//! Set of currently running transactions
 	vector<unique_ptr<DuckTransaction>> active_transactions;
 	//! Set of recently committed transactions
@@ -173,7 +191,7 @@ private:
 	VisibilityBound durable_bound;
 
 	atomic<idx_t> last_uncommitted_catalog_version = {TRANSACTION_ID_START};
-	idx_t last_committed_version = 0;
+	atomic<idx_t> last_committed_version = {0};
 
 	//! Only one cleanup can be active at any time.
 	mutex cleanup_lock;
