@@ -5,6 +5,7 @@
 #include "duckdb/common/memory_mapped_file.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
 
 namespace duckdb {
 
@@ -36,6 +37,9 @@ void OpenerFileSystem::VerifyNoOpener(optional_ptr<FileOpener> opener) {
 	}
 }
 void OpenerFileSystem::VerifyCanAccessFileInternal(const string &path, FileType type) {
+	if (!ChecksAccess()) {
+		return;
+	}
 	auto opener = GetOpener();
 	if (!opener) {
 		return;
@@ -45,6 +49,9 @@ void OpenerFileSystem::VerifyCanAccessFileInternal(const string &path, FileType 
 		return;
 	}
 	auto &config = db->config;
+	if (Settings::Get<EnableExternalAccessSetting>(config)) {
+		return;
+	}
 	auto canonical_path = config.file_system->CanonicalizePath(path, opener);
 	if (!config.CanAccessFile(canonical_path, type)) {
 		throw PermissionException("Cannot access %s \"%s\" - file system operations are disabled by configuration",

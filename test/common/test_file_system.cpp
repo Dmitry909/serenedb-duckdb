@@ -33,8 +33,8 @@ public:
 		return "ExistingDirectoryFileSystem";
 	}
 
-	bool DirectoryExists(const string &, optional_ptr<FileOpener>) override {
-		return true;
+	FileExistence TryDirectoryExists(const string &, optional_ptr<FileOpener>, optional_ptr<ErrorData>) override {
+		return FileExistence::EXISTS;
 	}
 
 	void CreateDirectory(const string &, optional_ptr<FileOpener>) override {
@@ -241,6 +241,43 @@ TEST_CASE("Make sure file system operators work as advertised", "[file_system]")
 	REQUIRE(!fs->FileExists(fname_in_dir2));
 }
 
+TEST_CASE("A recursive ListFiles lists every file below a directory and no directory", "[file_system]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto root = TestCreatePath("list_files_recursive");
+	if (fs.DirectoryExists(root)) {
+		fs.RemoveDirectory(root);
+	}
+	auto deeper = fs.JoinPath(fs.JoinPath(root, "sub"), "deeper");
+	fs.CreateDirectoriesRecursive(deeper);
+	fs.CreateDirectory(fs.JoinPath(root, "empty"));
+	CreateDummyFile(fs.JoinPath(root, "a"));
+	CreateDummyFile(fs.JoinPath(fs.JoinPath(root, "sub"), "b"));
+	CreateDummyFile(fs.JoinPath(deeper, "c"));
+
+	ListFilesOptions recursive;
+	recursive.recursive = true;
+	vector<string> listed;
+	fs.ListFiles(
+	    root,
+	    [&](OpenFileInfo &info) {
+		    REQUIRE(!FileSystem::IsDirectory(info));
+		    listed.push_back(info.path);
+	    },
+	    nullptr, recursive);
+	std::sort(listed.begin(), listed.end());
+	auto sub = fs.JoinPath("sub", "b");
+	auto sub_deeper = fs.JoinPath(fs.JoinPath("sub", "deeper"), "c");
+	REQUIRE(listed == vector<string> {"a", sub, sub_deeper});
+
+	listed.clear();
+	fs.ListFiles(
+	    fs.JoinPath(root, "empty"), [&](OpenFileInfo &info) { listed.push_back(info.path); }, nullptr, recursive);
+	REQUIRE(listed.empty());
+	fs.RemoveDirectory(root);
+}
+
 #ifndef _WIN32
 TEST_CASE("Character devices use streaming file semantics", "[file_system]") {
 	auto fs = FileSystem::CreateLocal();
@@ -370,6 +407,22 @@ TEST_CASE("Recursive directory creation checks access for every ancestor", "[fil
 	auto target = fs->JoinPath(allowed_root, "child");
 	REQUIRE_THROWS(opener_fs.CreateDirectoryExtended(target, {CreateDirectoryMode::RECURSIVE}));
 	REQUIRE(!fs->DirectoryExists(base));
+}
+
+TEST_CASE("The internal filesystem reaches what enable_external_access refuses", "[file_system]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &internal = db.instance->GetInternalFileSystem();
+	auto directory = TestCreatePath("internal_file_system");
+	if (internal.DirectoryExists(directory)) {
+		internal.RemoveDirectory(directory);
+	}
+	REQUIRE_NO_FAIL(con.Query("SET enable_external_access = false"));
+	REQUIRE_THROWS(FileSystem::GetFileSystem(*db.instance).CreateDirectory(directory));
+	internal.CreateDirectory(directory);
+	REQUIRE(internal.DirectoryExists(directory));
+	internal.RemoveDirectory(directory);
+	REQUIRE(!internal.DirectoryExists(directory));
 }
 
 // note: the integer count is chosen as 512 so that we write 512*8=4096 bytes to the file
@@ -658,6 +711,81 @@ void TestCreateSymlink(const string &source, const string &target, bool director
 	}
 #endif
 }
+
+#ifdef TEST_HAVE_SYMLINK
+TEST_CASE("Existence checks tell a missing path from one they cannot check", "[file_system]") {
+	auto fs = FileSystem::CreateLocal();
+	auto dir = TestCreatePath("existence_checks");
+	if (fs->DirectoryExists(dir)) {
+		fs->RemoveDirectory(dir);
+	}
+	fs->CreateDirectory(dir);
+	auto file = fs->JoinPath(dir, "file");
+	CreateDummyFile(file);
+
+	REQUIRE(fs->TryFileExists(file) == FileExistence::EXISTS);
+	REQUIRE(fs->TryDirectoryExists(dir) == FileExistence::EXISTS);
+	REQUIRE(fs->TryFileExists(fs->JoinPath(dir, "missing")) == FileExistence::MISSING);
+	REQUIRE(fs->TryFileExists(fs->JoinPath(file, "below_a_file")) == FileExistence::MISSING);
+	REQUIRE(fs->TryFileExists(dir) == FileExistence::MISSING);
+	REQUIRE(fs->TryDirectoryExists(file) == FileExistence::MISSING);
+	REQUIRE(!fs->IsPipe(fs->JoinPath(dir, "missing")));
+
+	auto loop = fs->JoinPath(dir, "loop");
+	TestCreateSymlink(loop, "loop", false);
+	ErrorData looped;
+	REQUIRE(fs->TryFileExists(loop, nullptr, &looped) == FileExistence::UNKNOWN);
+	REQUIRE(StringUtil::Contains(looped.RawMessage(), loop));
+	REQUIRE_THROWS(fs->FileExists(loop));
+	REQUIRE_THROWS(fs->DirectoryExists(loop));
+	REQUIRE_THROWS(fs->IsPipe(loop));
+
+	fs->RemoveDirectory(dir);
+	REQUIRE(!fs->DirectoryExists(dir));
+}
+
+TEST_CASE("Removing a file that may be missing tells whether there was one", "[file_system]") {
+	auto fs = FileSystem::CreateLocal();
+	auto dir = TestCreatePath("try_remove_file");
+	if (fs->DirectoryExists(dir)) {
+		fs->RemoveDirectory(dir);
+	}
+	fs->CreateDirectory(dir);
+	auto file = fs->JoinPath(dir, "file");
+	CreateDummyFile(file);
+
+	REQUIRE(!fs->TryRemoveFile(fs->JoinPath(file, "below_a_file")));
+	REQUIRE(fs->TryRemoveFile(file));
+	REQUIRE(!fs->FileExists(file));
+	REQUIRE(!fs->TryRemoveFile(file));
+
+	fs->RemoveDirectory(dir);
+}
+
+TEST_CASE("Removing a directory removes its symlinks without following them", "[file_system]") {
+	auto fs = FileSystem::CreateLocal();
+	auto target = TestCreatePath("remove_symlinks_target");
+	auto dir = TestCreatePath("remove_symlinks");
+	for (auto &path : {target, dir}) {
+		if (fs->DirectoryExists(path)) {
+			fs->RemoveDirectory(path);
+		}
+		fs->CreateDirectory(path);
+	}
+	auto kept = fs->JoinPath(target, "kept");
+	CreateDummyFile(kept);
+
+	TestCreateSymlink(fs->JoinPath(dir, "directory"), fs->JoinPath(fs->GetWorkingDirectory(), target), true);
+	TestCreateSymlink(fs->JoinPath(dir, "dangling"), "missing", false);
+	TestCreateSymlink(fs->JoinPath(dir, "loop"), "loop", false);
+
+	fs->RemoveDirectory(dir);
+	REQUIRE(!fs->DirectoryExists(dir));
+	REQUIRE(fs->FileExists(kept));
+
+	fs->RemoveDirectory(target);
+}
+#endif
 
 TEST_CASE("Test path canonicalization with symlinks", "[file_system]") {
 	auto fs = FileSystem::CreateLocal();
@@ -1265,6 +1393,17 @@ TEST_CASE("Path one-off tests", "[file_system]") {
 	CHECK(Path::FromString("a").Join(std::vector<string>()).ToString() == "a");
 	CHECK(Path::FromString("a").Join(std::vector<string>({"b"})).ToString() == "a/b");
 	CHECK(Path::FromString("a").Join(std::vector<string>({"b", "c"})).ToString() == "a/b/c");
+}
+
+TEST_CASE("Path::FromString parses only the bytes of its view", "[file_system]") {
+	const string text = "s3://bucket/a/b and more/";
+	const auto remote = Path::FromString(std::string_view(text).substr(0, 15));
+	CHECK(remote.ToString() == "s3://bucket/a/b");
+	CHECK(remote.IsRemote());
+	CHECK_FALSE(remote.HasTrailingSeparator());
+
+	const string local = "/x/y/../z/tail";
+	CHECK(Path::FromString(std::string_view(local).substr(0, 9)).ToString() == "/x/z");
 }
 
 #ifdef _WIN32

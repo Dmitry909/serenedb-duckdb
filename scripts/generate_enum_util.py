@@ -34,6 +34,7 @@ blacklist = [
     "CreateDirectoryMode",
     "MatchRecognizeScope",
     "RemoveDirectoryMode",
+    "FileExistence",
     "CopyOutputOwnership",
     "CopyOutputPublicationState",
     "PendingTaskCountMode",
@@ -141,6 +142,7 @@ overrides = {
         "DELETE_REQUEST": "DELETE",
         "POST_REQUEST": "POST",
         "OPTIONS_REQUEST": "OPTIONS",
+        "PATCH_REQUEST": "PATCH",
     },
     "CompressionType": {
         "COMPRESSION_AUTO": "AUTO",

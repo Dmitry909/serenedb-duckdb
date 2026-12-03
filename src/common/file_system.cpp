@@ -67,6 +67,7 @@ const FileOpenFlags FileFlags::FILE_FLAGS_MULTI_CLIENT_ACCESS =
 const FileOpenFlags FileFlags::FILE_FLAGS_DISABLE_LOGGING = FileOpenFlags(FileOpenFlags::FILE_FLAGS_DISABLE_LOGGING);
 const FileOpenFlags FileFlags::FILE_FLAGS_ENABLE_EXTENSION_INSTALL =
     FileOpenFlags(FileOpenFlags::FILE_FLAGS_ENABLE_EXTENSION_INSTALL);
+const FileOpenFlags FileFlags::FILE_FLAGS_SHARED = FileOpenFlags(FileOpenFlags::FILE_FLAGS_SHARED);
 
 void FileOpenFlags::Verify() {
 #ifdef D_ASSERT_IS_ENABLED
@@ -296,11 +297,11 @@ string FileSystem::JoinPath(const string &a, const string &b) {
 	auto scheme = a.find("://");
 	if (scheme != string::npos) {
 		auto query = a.find('?', scheme + 3);
-		if (query != string::npos) {
-			return Path::FromString(a.substr(0, query)).Join(b).ToString() + a.substr(query);
+		if (query != std::string_view::npos) {
+			return Path::FromString(a.substr(0, query)).Join(Path::FromString(b)).ToString() + string(a.substr(query));
 		}
 	}
-	return Path::FromString(a).Join(b).ToString();
+	return Path::FromString(a).Join(Path::FromString(b)).ToString();
 }
 
 string FileSystem::ConvertSeparators(const string &path) {
@@ -431,7 +432,7 @@ unique_ptr<FileHandle> FileSystem::OpenFileExtended(const OpenFileInfo &path,
 }
 
 bool FileSystem::ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-                                   optional_ptr<FileOpener> opener) {
+                                   optional_ptr<FileOpener> opener, const ListFilesOptions &options) {
 	throw NotImplementedException("%s: ListFilesExtended is not implemented!", GetName());
 }
 
@@ -527,8 +528,39 @@ void FileSystem::Truncate(FileHandle &handle, int64_t new_size) {
 	throw NotImplementedException("%s: Truncate is not implemented!", GetName());
 }
 
+FileExistence FileSystem::ClassifyExistenceFailure(const std::exception &ex, optional_ptr<ErrorData> error) {
+	ErrorData data(ex);
+	auto status = data.ExtraInfo().find("status_code");
+	const bool forbidden = data.Type() == ExceptionType::PERMISSION ||
+	                       (status != data.ExtraInfo().end() && (status->second == "401" || status->second == "403"));
+	if (error) {
+		*error = std::move(data);
+	}
+	return forbidden ? FileExistence::FORBIDDEN : FileExistence::UNKNOWN;
+}
+
+static bool ExistsOrThrow(FileExistence existence, const ErrorData &error) {
+	switch (existence) {
+	case FileExistence::EXISTS:
+		return true;
+	case FileExistence::MISSING:
+		return false;
+	default:
+		error.Throw();
+	}
+}
+
+FileExistence FileSystem::TryDirectoryExists(const string &directory, optional_ptr<FileOpener> opener,
+                                             optional_ptr<ErrorData> error) {
+	if (error) {
+		*error = ErrorData(NotImplementedException("%s: DirectoryExists is not implemented!", GetName()));
+	}
+	return FileExistence::UNKNOWN;
+}
+
 bool FileSystem::DirectoryExists(const string &directory, optional_ptr<FileOpener> opener) {
-	throw NotImplementedException("%s: DirectoryExists is not implemented!", GetName());
+	ErrorData error;
+	return ExistsOrThrow(TryDirectoryExists(directory, opener, &error), error);
 }
 
 void FileSystem::CreateDirectory(const string &directory, optional_ptr<FileOpener> opener) {
@@ -556,7 +588,7 @@ bool FileSystem::CreateDirectoryExtended(const string &directory, const CreateDi
 
 		bool target_created = false;
 		for (auto riter = directories.rbegin(); riter != directories.rend(); ++riter) {
-			auto created = CreateDirectoryExtended(*riter, {CreateDirectoryMode::SINGLE}, opener);
+			auto created = CreateDirectoryExtended(*riter, {CreateDirectoryMode::SINGLE, options.sync}, opener);
 			if (*riter == directories.front()) {
 				target_created = created;
 			}
@@ -609,15 +641,17 @@ bool FileSystem::ListFiles(const string &directory, const std::function<void(con
 			    bool is_dir = IsDirectory(info);
 			    callback(info.path, is_dir);
 		    },
-		    opener);
+		    opener, ListFilesOptions());
 	}
 	throw NotImplementedException("%s: ListFiles is not implemented!", GetName());
 }
 
 bool FileSystem::ListFiles(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-                           optional_ptr<FileOpener> opener) {
+                           optional_ptr<FileOpener> opener, const ListFilesOptions &options) {
 	if (SupportsListFilesExtended()) {
-		return ListFilesExtended(directory, callback, opener);
+		return ListFilesExtended(directory, callback, opener, options);
+	} else if (options.recursive) {
+		return WalkFiles(directory, callback, opener, options);
 	} else {
 		return ListFiles(
 		    directory,
@@ -633,12 +667,47 @@ bool FileSystem::ListFiles(const string &directory, const std::function<void(Ope
 	}
 }
 
+bool FileSystem::WalkFiles(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
+                           optional_ptr<FileOpener> opener, const ListFilesOptions &options) {
+	auto each = options;
+	each.recursive = false;
+	bool listed = false;
+	vector<string> directories {string()};
+	for (idx_t i = 0; i < directories.size(); i++) {
+		const auto relative = directories[i];
+		const bool found = ListFiles(
+		    relative.empty() ? directory : JoinPath(directory, relative),
+		    [&](OpenFileInfo &info) {
+			    if (!relative.empty()) {
+				    info.path = JoinPath(relative, info.path);
+			    }
+			    if (IsDirectory(info)) {
+				    directories.push_back(std::move(info.path));
+			    } else {
+				    callback(info);
+			    }
+		    },
+		    opener, each);
+		listed = listed || found;
+	}
+	return listed;
+}
+
 void FileSystem::MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener) {
 	throw NotImplementedException("%s: MoveFile is not implemented!", GetName());
 }
 
+FileExistence FileSystem::TryFileExists(const string &filename, optional_ptr<FileOpener> opener,
+                                        optional_ptr<ErrorData> error) {
+	if (error) {
+		*error = ErrorData(NotImplementedException("%s: FileExists is not implemented!", GetName()));
+	}
+	return FileExistence::UNKNOWN;
+}
+
 bool FileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
-	throw NotImplementedException("%s: FileExists is not implemented!", GetName());
+	ErrorData error;
+	return ExistsOrThrow(TryFileExists(filename, opener, &error), error);
 }
 
 bool FileSystem::IsPipe(const string &filename, optional_ptr<FileOpener> opener) {
@@ -658,6 +727,7 @@ bool FileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOpener> 
 }
 
 void FileSystem::RemoveFiles(const vector<string> &filenames, optional_ptr<FileOpener> opener) {
+	ErrorData first;
 	for (const auto &filename : filenames) {
 		TryRemoveFile(filename, opener);
 	}

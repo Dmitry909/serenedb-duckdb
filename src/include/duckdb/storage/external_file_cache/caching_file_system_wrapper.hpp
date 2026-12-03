@@ -77,8 +77,11 @@ public:
 	                                                   optional_ptr<FileOpener> opener = nullptr) override;
 	DUCKDB_API void Truncate(FileHandle &handle, int64_t new_size) override;
 	DUCKDB_API void FileSync(FileHandle &handle) override;
+	DUCKDB_API void SyncDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
+	DUCKDB_API void SyncFiles(const vector<string> &paths, optional_ptr<FileOpener> opener = nullptr) override;
 
-	DUCKDB_API bool DirectoryExists(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
+	DUCKDB_API FileExistence TryDirectoryExists(const string &directory, optional_ptr<FileOpener> opener = nullptr,
+	                                            optional_ptr<ErrorData> error = nullptr) override;
 	DUCKDB_API void CreateDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
 	DUCKDB_API bool CreateDirectoryExtended(const string &directory, const CreateDirectoryOptions &options,
 	                                        optional_ptr<FileOpener> opener = nullptr) override;
@@ -92,7 +95,8 @@ public:
 
 	DUCKDB_API void MoveFile(const string &source, const string &target,
 	                         optional_ptr<FileOpener> opener = nullptr) override;
-	DUCKDB_API bool FileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
+	DUCKDB_API FileExistence TryFileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr,
+	                                       optional_ptr<ErrorData> error = nullptr) override;
 	DUCKDB_API bool IsPipe(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
 	DUCKDB_API void RemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
 	DUCKDB_API bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
@@ -130,7 +134,7 @@ protected:
 	                                                   optional_ptr<FileOpener> opener) override;
 	DUCKDB_API bool SupportsOpenFileExtended() const override;
 	DUCKDB_API bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                                  optional_ptr<FileOpener> opener) override;
+	                                  optional_ptr<FileOpener> opener, const ListFilesOptions &options) override;
 	DUCKDB_API bool SupportsListFilesExtended() const override;
 
 private:
