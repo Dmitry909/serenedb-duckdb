@@ -18,6 +18,7 @@
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/function/table_macro_function.hpp"
@@ -26,14 +27,13 @@
 namespace duckdb {
 
 unique_ptr<QueryNode> Binder::BindTableMacro(FunctionExpression &function, MacroCatalogEntry &macro_func, idx_t depth,
-                                             optional_ptr<MacroFunction> &definition) {
+                                             optional_ptr<MacroFunction> &definition, BodyScope &scope) {
 	// validate the arguments and separate positional and default arguments
 	vector<unique_ptr<ParsedExpression>> positional_arguments;
 	InsertionOrderPreservingMap<unique_ptr<ParsedExpression>, Identifier, identifier_map_t<idx_t>> named_arguments;
 
-	auto bind_result = MacroFunction::BindMacroFunction(*this, macro_func.macros, macro_func.name,
-	                                                    macro_func.ParentCatalog().Compatibility(), function,
-	                                                    positional_arguments, named_arguments, depth);
+	auto bind_result =
+	    MacroFunction::BindMacroFunction(*this, macro_func, function, positional_arguments, named_arguments, depth);
 	if (!bind_result.error.empty()) {
 		throw BinderException(function, bind_result.error);
 	}
@@ -48,17 +48,20 @@ unique_ptr<QueryNode> Binder::BindTableMacro(FunctionExpression &function, Macro
 		throw BinderException(function, "%s() is not a procedure\nHINT: To call a function, use SELECT.",
 		                      function.FunctionName().GetIdentifierName());
 	}
-	const bool owned = !IsUnowned(macro_func);
+	const bool owned = PermissionsOf(macro_func).owner != 0;
 	Execute(macro_func, macro_def);
 	const auto owner = owned && macro_def.security_definer
 	                       ? optional_idx(macro_func.OverloadPermissions(macro_def).owner)
 	                       : optional_idx();
-	bool other_role = false;
-	if (owned && !CheckAs().IsSystem()) {
-		auto &role = FunctionBodyRole(owner);
-		other_role = &role != &CheckAs() || &role != &CurrentRole();
+	optional_ptr<const RoleAccess> other_role;
+	if (owned && !duckdb::Role(context).IsSystem()) {
+		auto &role = FunctionBodyRole(owner, macro_func);
+		if (&role != &ActsAs() || &role != &Role()) {
+			other_role = &role;
+		}
 	}
-	const bool own_body = other_role || !macro_def.config.empty();
+	const bool own_search_path = OwnsSearchPath(macro_def.config, macro_func.ParentCatalog(), owner);
+	const bool own_body = other_role || own_search_path;
 
 	auto new_macro_binding =
 	    MacroFunction::CreateDummyBinding(macro_def, macro_func.name, positional_arguments, named_arguments);
@@ -66,6 +69,29 @@ unique_ptr<QueryNode> Binder::BindTableMacro(FunctionExpression &function, Macro
 
 	// We need an ExpressionBinder so that we can call ExpressionBinder::ReplaceMacroParametersRecursive()
 	auto eb = ExpressionBinder(*this, this->context);
+	if (own_body) {
+		eb.FoldArguments(positional_arguments);
+	}
+	if (own_body && !eb.BindAnywhere(positional_arguments)) {
+		const Identifier alias(DummyBinding::VALUES_NAME + to_string(global_binder_state->shared_macro_arguments++));
+		vector<FunctionArgument> call_arguments;
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left =
+		    ExpressionBinder::LiftArguments(alias, macro_def, positional_arguments.size() - named_arguments.size(),
+		                                    *new_macro_binding, positional_arguments, call_arguments);
+		auto call = make_uniq<TableFunctionRef>();
+		call->function =
+		    make_uniq<FunctionExpression>(macro_func.GetQualifiedName(macro_func.name), std::move(call_arguments));
+		call->alias = macro_func.name;
+		join->right = std::move(call);
+		auto select_node = make_uniq<SelectNode>();
+		select_node->select_list.push_back(make_uniq<StarExpression>(macro_func.name));
+		select_node->from_table = std::move(join);
+		scope.lifted = true;
+		return std::move(select_node);
+	}
+	scope.role = other_role;
+	scope.search_path = own_search_path;
 
 	eb.macro_binding = new_macro_binding.get();
 	vector<identifier_set_t> lambda_params;
@@ -80,9 +106,6 @@ unique_ptr<QueryNode> Binder::BindTableMacro(FunctionExpression &function, Macro
 	if (macro_def.type == MacroType::SCALAR_MACRO) {
 		auto &scalar_macro = macro_def.Cast<ScalarMacroFunction>();
 		auto expr = scalar_macro.expression->Copy();
-		if (own_body) {
-			ExpressionBinder::MarkFunctionBody(*expr, owner, macro_def);
-		}
 		if (macro_def.return_names.size() > 1 && scalar_macro.query_body) {
 			auto &record = expr->Cast<SubqueryExpression>().SubqueryMutable()->node->Cast<SelectNode>();
 			auto first_row = make_uniq<SelectNode>();
@@ -124,33 +147,23 @@ unique_ptr<QueryNode> Binder::BindTableMacro(FunctionExpression &function, Macro
 		}
 	} else {
 		node = macro_def.Cast<TableMacroFunction>().query_node->Copy();
-	}
-	if (macro_def.type == MacroType::TABLE_MACRO || own_body) {
-		parameters = eb.BindTableMacroArguments(*node, *new_macro_binding, positional_arguments, own_body);
+		if (!own_body) {
+			parameters = eb.BindTableMacroArguments(*node, *new_macro_binding, positional_arguments);
+		}
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(*node, [&](unique_ptr<ParsedExpression> &child) {
 		eb.ReplaceMacroParameters(child, lambda_params, call, true);
 	});
-	if (parameters || own_body) {
+	if (parameters) {
 		const Identifier body_alias("0_macro_body");
 		auto body = make_uniq<SelectStatement>();
 		body->node = std::move(node);
-		body->function_body = own_body;
-		body->function_owner = owner;
-		if (!macro_def.config.empty()) {
-			body->function_config = &macro_def.config;
-		}
-		auto body_ref = make_uniq<SubqueryRef>(std::move(body), body_alias);
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left = std::move(parameters);
+		join->right = make_uniq<SubqueryRef>(std::move(body), body_alias);
 		auto select_node = make_uniq<SelectNode>();
 		select_node->select_list.push_back(make_uniq<StarExpression>(body_alias));
-		if (parameters) {
-			auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
-			join->left = std::move(parameters);
-			join->right = std::move(body_ref);
-			select_node->from_table = std::move(join);
-		} else {
-			select_node->from_table = std::move(body_ref);
-		}
+		select_node->from_table = std::move(join);
 		node = std::move(select_node);
 	}
 

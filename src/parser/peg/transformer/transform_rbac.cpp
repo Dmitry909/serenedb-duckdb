@@ -216,9 +216,6 @@ CatalogType GrantObjectType(const string &keyword) {
 	if (keyword == "FOREIGN DATA WRAPPER") {
 		return CatalogType::FOREIGN_DATA_WRAPPER_ENTRY;
 	}
-	if (keyword == "LANGUAGE") {
-		return CatalogType::LANGUAGE_ENTRY;
-	}
 	if (keyword == "TEXT SEARCH DICTIONARY") {
 		return CatalogType::TOKENIZER_ENTRY;
 	}
@@ -439,14 +436,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterRoleStatement(PEGT
 		return AlterStatementOf(std::move(settings));
 	}
 	if (all_roles) {
-		if (chosen.Name() != "AlterRoleConfig") {
-			throw ParserException("syntax error at or near \"ALL\"");
-		}
-		auto settings = make_uniq<AlterDatabaseSettingsInfo>(Identifier());
-		settings->all_roles = true;
-		CollectConfigClause(transformer, chosen, settings->set_config, settings->reset_config,
-		                    settings->reset_all_config);
-		return AlterStatementOf(std::move(settings));
+		throw ParserException("syntax error at or near \"ALL\"");
 	}
 
 	auto info = make_uniq<AlterRoleInfo>(std::move(role.name));
@@ -538,7 +528,10 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterOwnerStatement(PEG
 		                QualifiedName(Identifier(TransformColIdName(transformer, target.GetChild(1)))));
 	} else {
 		SetObjectTarget(*info, GrantObjectType(ObjectTypeKeyword(target.GetChild(0))),
-		                transformer.Transform<QualifiedName>(target.GetChild(1)));
+		                transformer.Transform<QualifiedName>(target.GetChild(2)));
+		if (target.Child<OptionalParseResult>(1).HasResult()) {
+			info->if_not_found = OnEntryNotFound::RETURN_NULL;
+		}
 	}
 
 	info->new_owner = TransformOwnerRoleSpec(transformer, list_pr.GetChild(4));
@@ -548,7 +541,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterOwnerStatement(PEG
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformReassignOwnedStatement(PEGTransformer &transformer,
                                                                                 ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
-	auto info = make_uniq<ReassignOwnedInfo>();
+	auto info = make_uniq<AlterOwnedInfo>();
 	for (auto &role : ExtractParseResultsFromList(list_pr.GetChild(3))) {
 		info->roles.push_back(TransformOwnerRoleSpec(transformer, role.get()));
 	}
@@ -559,7 +552,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformReassignOwnedStatement(
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformDropOwnedStatement(PEGTransformer &transformer,
                                                                             ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
-	auto info = make_uniq<DropOwnedInfo>();
+	auto info = make_uniq<AlterOwnedInfo>();
 	for (auto &role : ExtractParseResultsFromList(list_pr.GetChild(3))) {
 		info->roles.push_back(TransformOwnerRoleSpec(transformer, role.get()));
 	}
@@ -648,13 +641,6 @@ static vector<ObjectReference> TransformGrantTarget(PEGTransformer &transformer,
 			name.has_func_args = PEGTransformerFactory::TransformFunctionArgumentTypes(
 			    transformer, signature.Child<OptionalParseResult>(1), name.func_parameters);
 			names.push_back(std::move(name));
-		}
-		return names;
-	}
-	if (chosen.Name() == "GrantParameterTarget") {
-		info.entry_catalog_type = CatalogType::PARAMETER_ENTRY;
-		for (auto &setting : PEGTransformerFactory::ExtractParseResultsFromList(target.GetChild(1))) {
-			names.push_back(ObjectReference {QualifiedName(transformer.Transform<Identifier>(setting.get()))});
 		}
 		return names;
 	}

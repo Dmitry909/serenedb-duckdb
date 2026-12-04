@@ -8,8 +8,11 @@
 
 #pragma once
 
+#include "duckdb/catalog/catalog_entry/role_entry.hpp"
+#include "duckdb/catalog/permissions.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/enums/on_entry_not_found.hpp"
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/merge_action_type.hpp"
 #include "duckdb/common/enums/statement_type.hpp"
@@ -22,6 +25,7 @@
 #include "duckdb/parser/parsed_data/create_role_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/role_spec.hpp"
 #include "duckdb/parser/tableref/match_recognize_ref.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/qualified_name_set.hpp"
@@ -38,6 +42,7 @@
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
 #include "duckdb/common/enums/copy_option_mode.hpp"
 #include "duckdb/common/enums/trigger_type.hpp"
@@ -114,21 +119,6 @@ enum class BindingMode : uint8_t {
 };
 enum class BinderType : uint8_t { REGULAR_BINDER, VIEW_BINDER };
 enum class TableRefUse : uint8_t { READ, DML_TARGET, UTILITY_TARGET };
-
-struct RoutineReference {
-	const QualifiedName &name;
-	vector<LogicalType> &func_parameters;
-	bool has_func_args = false;
-	bool include_functions = true;
-	bool include_procedures = true;
-	CatalogType type = CatalogType::MACRO_ENTRY;
-	bool every_overload = false;
-};
-
-struct BoundRoutine {
-	optional_ptr<CatalogEntry> entry;
-	optional_ptr<MacroFunction> overload;
-};
 
 struct CorrelatedColumnInfo {
 	ColumnBinding binding;
@@ -218,6 +208,7 @@ struct MacroParameterUse {
 	bool shareable = true;
 	bool aggregated = false;
 	bool caller_aggregated = false;
+	bool caller_plain = false;
 	identifier_set_t lambda_names;
 };
 
@@ -265,33 +256,31 @@ enum class MacroFunctionKind : uint8_t {
 	OTHER,
 };
 
+struct BodyScope {
+	optional_ptr<const RoleAccess> role;
+	bool search_path = false;
+	bool lifted = false;
+};
+
 struct MacroFunctionLookup {
 	MacroFunctionKind kind = MacroFunctionKind::OTHER;
 	optional_ptr<ScalarMacroCatalogEntry> macro;
-};
-
-struct RecordedCalls {
-	Catalog &catalog;
-	vector<idx_t> overloads;
 };
 
 struct GlobalBinderState {
 	//! The count of bound_tables
 	idx_t bound_tables = 0;
 	unordered_map<const MacroFunction *, MacroBodyUse> macro_body_uses;
-	unordered_map<const ScalarMacroCatalogEntry *, Value> constant_macros;
+	unordered_map<pair<const ScalarMacroCatalogEntry *, const RoleAccess *>, Value> constant_macros;
+	unordered_map<pair<const ScalarMacroCatalogEntry *, const RoleAccess *>, Value> unchecked_constant_macros;
 	qualified_name_map_t<MacroFunctionLookup> macro_functions;
 	idx_t shared_macro_arguments = 0;
 	identifier_map_t<BoundMacroArgument> bound_macro_arguments;
 	vector<MacroParameterReference> macro_parameters;
 	idx_t macro_type_probing = 0;
-	unordered_map<idx_t, RoleAccess> role_access;
-	optional_ptr<RecordedCalls> recorded_calls;
 	idx_t relation_references = 0;
-	optional_ptr<const StandardEntry> denied_relation;
+	PrivilegeCheck relation_check;
 	idx_t denied_reference = 0;
-	optional_ptr<const CatalogEntry> denied_function;
-	optional_ptr<const MacroFunction> denied_overload;
 	//! Statement properties
 	StatementProperties prop;
 	//! Binding mode
@@ -415,27 +404,23 @@ public:
 	void BindCreateViewInfo(CreateViewInfo &base);
 	static void BindView(ClientContext &context, const RoleAccess &lookups, const SelectStatement &stmt,
 	                     const Identifier &catalog_name, const Identifier &schema_name,
-	                     optional_ptr<LogicalDependencyList> dependencies,
-	                     optional_ptr<vector<NameBinding>> name_bindings, const vector<Identifier> &aliases,
-	                     vector<LogicalType> &result_types, vector<Identifier> &result_names);
+	                     optional_ptr<LogicalDependencyList> dependencies, optional_ptr<vector<NameBinding>> resolved,
+	                     bool as_owner, const vector<Identifier> &aliases, vector<LogicalType> &result_types,
+	                     vector<Identifier> &result_names);
 
 	void SearchSchema(CreateInfo &info);
-	//! Resolve the leading component of a (possibly qualified) name into a catalog: if it names an attached database it
-	//! becomes the catalog. The result has the catalog as the first path element. When default_catalog is true (the
-	//! default) the default catalog is filled in when the name does not specify one; when false the catalog element is
-	//! left empty (the caller applies its own default), which lets it distinguish "no catalog given" from an explicit
-	//! catalog.
 	static QualifiedName ResolveCatalog(CatalogEntryRetriever &retriever, const QualifiedName &name,
 	                                    bool default_catalog = true);
 	//! Resolve the (possibly nested) name of a table into a name that can be looked up in the catalog. Unqualified
 	//! names and names with a single schema level keep the (catalog, schema, name) shape so that the search path
 	//! applies; a nested schema path yields a fully resolved [catalog, schema path..., name].
 	static QualifiedName BindTableName(CatalogEntryRetriever &retriever, const QualifiedName &name);
+	static QualifiedName ResolveSchemaName(CatalogEntryRetriever &retriever, const QualifiedName &name);
 	//! Register a read of the catalog owning the entry - required when bind data holds a reference to the entry,
 	//! so that cached prepared statement plans are invalidated when the catalog changes
 	QualifiedName BindTableName(const QualifiedName &name);
 	//! Resolve the (possibly nested) name of a CREATE SCHEMA statement into a canonical [catalog, parents..., schema]
-	void BindCreateSchema(CreateSchemaInfo &info);
+	Catalog &BindCreateSchema(CreateSchemaInfo &info);
 	SchemaCatalogEntry &BindSchema(CreateInfo &info, AclMode use);
 	SchemaCatalogEntry &BindCreateFunctionInfo(CreateInfo &info);
 	SchemaCatalogEntry &BindCreateTriggerInfo(CreateTriggerInfo &info);
@@ -449,10 +434,9 @@ public:
 	//! Generates an unused index for a table
 	TableIndex GenerateTableIndex();
 
-	optional_ptr<CatalogEntry> GetCatalogEntry(const Identifier &catalog, const Identifier &schema,
-	                                           const EntryLookupInfo &lookup_info, OnEntryNotFound on_entry_not_found);
 	//! Look up an entry using the qualification carried in the lookup info (which can be a nested schema path)
-	optional_ptr<CatalogEntry> GetCatalogEntry(const EntryLookupInfo &lookup_info, OnEntryNotFound on_entry_not_found);
+	optional_ptr<CatalogEntry> GetCatalogEntry(AclMode use, const EntryLookupInfo &lookup_info,
+	                                           OnEntryNotFound on_entry_not_found);
 	optional_ptr<CatalogEntry> GetBuiltinEntry(const EntryLookupInfo &lookup_info, OnEntryNotFound on_entry_not_found);
 
 	//! Find all candidate common table expression by name; returns empty vector if none exists
@@ -462,40 +446,63 @@ public:
 	void AddBoundView(ViewCatalogEntry &view);
 
 	ActingRoles acting;
+	bool binds_function_body = false;
 	const RoleAccess &CheckAs() const;
-	const RoleAccess &CurrentRole() const;
-	optional_idx CallerRole() const;
-	const RoleAccess &AccessOf(idx_t role);
-	const RoleAccess &FunctionBodyRole(optional_idx owner);
+	const RoleAccess &ActsAs() const;
+	const RoleAccess &Role() const;
+	optional_idx BoundRole() const;
+	shared_ptr<const vector<CatalogSearchEntry>> BoundSearchPath() const;
+	const RoleAccess &FunctionBodyRole(optional_idx owner, const CatalogEntry &routine);
 	void BindAsFunctionBody(const RoleAccess &role);
 	void BindUnchecked();
 	void BindStoredDefinition();
-	void BindSharedDefinition();
-	void RecordCalls(optional_ptr<RecordedCalls> calls);
-	void Execute(const CatalogEntry &function, optional_ptr<const MacroFunction> overload = nullptr);
-	void RequireIndexCalls(TableCatalogEntry &table, optional_ptr<const vector<PhysicalIndex>> changed);
+	void Execute(const CatalogEntry &function);
+	void Execute(const MacroCatalogEntry &function, const MacroFunction &overload);
+	void RequireIndexCalls(TableCatalogEntry &table, const RelationChecks &checks,
+	                       optional_ptr<const vector<PhysicalIndex>> changed);
 	void RequirePlacement(Catalog &catalog, const CreateInfo &info, optional_ptr<const CatalogEntry> indexed);
-	bool ActsOnVisibleTarget(CatalogType type, const QualifiedName &name, OnEntryNotFound if_not_found);
-	void BindAsFunctionBody(const SelectStatement &statement);
-	void UseFunctionSearchPath(const vector<string> &config);
-	BoundStatement BindTarget(TableRef &ref, TableRefUse use);
-	RelationChecks ChecksOf(const StandardEntry &relation);
+	bool OwnsSearchPath(const vector<string> &config, const Catalog &catalog, optional_idx owner);
+	void UseFunctionSearchPath(const vector<string> &config, const Catalog &catalog,
+	                           const CatalogEntryRetriever &caller);
+	void BindAsTriggerBody(const TriggerCatalogEntry &trigger);
+	BoundStatement BindTarget(TableRef &ref, TableRefUse use, AclMode target = AclMode::NoRights);
+	RelationChecks NewRelationChecks();
 	RelationChecks ReadChecks(const StandardEntry &relation, RelationChecks checks);
-	RelationChecks ReadChecks(const StandardEntry &relation, TableRefUse use);
-	void Deny(const StandardEntry &relation, const RelationChecks &checks);
-	void RequireColumns(const TableCatalogEntry &table, const RelationChecks &checks, AclMode use,
-	                    std::span<const LogicalIndex> columns);
-	void RequireColumns(const TableCatalogEntry &table, const RelationChecks &checks, AclMode use,
-	                    std::span<const Identifier> columns);
-	void RequireColumn(const TableCatalogEntry &table, const RelationChecks &checks, AclMode use,
-	                   const ColumnDefinition &column);
+	RelationChecks ReadChecks(const StandardEntry &relation, TableRefUse use, AclMode target);
+	void Deny(const PrivilegeCheck &check, const RelationChecks &checks);
+	template <class COLUMNS>
+	void RequireColumns(const TableCatalogEntry &table, const RelationChecks &checks, AclMode use, COLUMNS &&columns) {
+		if (!checks.role || Check(context, *checks.role, table, use)) {
+			return;
+		}
+		bool named = false;
+		for (const LogicalIndex column : columns) {
+			named = true;
+			Deny(Check(context, *checks.role, PrivilegeTarget::Columns(table, {&column, 1}), use), checks);
+		}
+		if (!named) {
+			Deny(Check(context, *checks.role, PrivilegeTarget::Columns(table, {}), use), checks);
+		}
+	}
 	void CheckColumnRead(Binding &binding, const Identifier &column);
 	void AdoptPrivilegeChecks(Binder &other);
 	void CheckPrivileges();
-	BoundRoutine BindRoutine(const RoutineReference &routine, AclMode use, OnEntryNotFound if_not_found,
-	                         bool named_by_statement = false);
+	optional_ptr<CatalogEntry> BindRoutine(const QualifiedName &name, RoutineReference &routine, AclMode use,
+	                                       OnEntryNotFound if_not_found, CatalogType type = CatalogType::MACRO_ENTRY,
+	                                       bool every_overload = false, bool named_by_statement = false);
+	void BindOwnedBy(const vector<Identifier> &path, const Catalog &catalog, const vector<Identifier> &schema_path);
 	optional_ptr<RoleEntry> BindRole(const RoleSpec &role,
 	                                 OnEntryNotFound if_not_found = OnEntryNotFound::THROW_EXCEPTION);
+	string RoleName(idx_t role);
+	static void RequireUserSchema(const SchemaCatalogEntry &schema, const Identifier &name);
+	void RequireParentCreate(SchemaCatalogEntry &schema);
+	static void RefuseSystemTablespace(const CatalogEntry &entry);
+	idx_t CreationOwner(const CreateInfo &info, const Catalog &catalog);
+	void RequireReplacedOwner(SchemaCatalogEntry &schema, const CreateInfo &info, const Identifier &name);
+	void RequireIndexCreate(StandardEntry &relation, const CreateIndexInfo &info);
+	static void OwnDefinedOverloads(CreateInfo &info, idx_t defined);
+	void RequireStoredTypes(const CreateInfo &info, Catalog &catalog, idx_t defined = 0);
+	void RequireTypeUsage(const LogicalType &type, Catalog &catalog);
 	void BindCreateRole(CreateRoleInfo &info);
 	void BindAlterRole(AlterRoleInfo &info);
 	void BindDropRole(const Identifier &name);
@@ -524,11 +531,12 @@ public:
 
 	unique_ptr<LogicalOperator> BindUpdateSet(LogicalOperator &op, unique_ptr<LogicalOperator> root,
 	                                          UpdateSetInfo &set_info, TableCatalogEntry &table,
+	                                          const RelationChecks &target,
 	                                          const vector<unique_ptr<Expression>> &bound_defaults,
 	                                          vector<PhysicalIndex> &columns,
 	                                          bool prioritize_table_when_binding = false);
 	void BindUpdateSet(TableIndex proj_index, unique_ptr<LogicalOperator> &root, UpdateSetInfo &set_info,
-	                   TableCatalogEntry &table, vector<PhysicalIndex> &columns,
+	                   TableCatalogEntry &table, const RelationChecks &target, vector<PhysicalIndex> &columns,
 	                   const vector<unique_ptr<Expression>> &bound_defaults,
 	                   vector<unique_ptr<Expression>> &update_expressions,
 	                   vector<unique_ptr<Expression>> &projection_expressions,
@@ -583,8 +591,9 @@ public:
 	unique_ptr<LogicalOperator> UnionOperators(vector<unique_ptr<LogicalOperator>> nodes, idx_t column_count = 1,
 	                                           TableIndex table_index = TableIndex());
 
-	void SetSearchPath(Catalog &catalog, const Identifier &schema);
-	void SetSearchPath(Catalog &catalog, const Identifier &schema, const vector<NameBinding> &bindings);
+	void SetSearchPath(const Catalog &catalog, const Identifier &schema);
+	void SetBodySearchPath(const Catalog &catalog, const Identifier &schema, bool as_owner);
+	static bool BindsBodiesAsOwner(const Catalog &catalog);
 
 	void BindDefaultValue(const ColumnDefinition &column, vector<unique_ptr<Expression>> &bound_defaults,
 	                      const SchemaCatalogEntry &schema);
@@ -608,6 +617,7 @@ private:
 	bool inside_subquery = false;
 	//! Whether procedure calls are allowed (set by CALL statement binding)
 	bool allow_procedure_call = false;
+	bool cte_barrier = false;
 	//! The set of bound views
 	reference_set_t<ViewCatalogEntry> bound_views;
 	//! Used to retrieve CatalogEntry's
@@ -627,7 +637,7 @@ private:
 
 private:
 	//! Bind the expressions of generated columns to check for errors
-	void BindGeneratedColumns(BoundCreateTableInfo &info);
+	void BindGeneratedColumns(BoundCreateTableInfo &info, bool creates);
 	//! Bind the default values of the columns of a table
 	void BindDefaultValues(const ColumnList &columns, vector<unique_ptr<Expression>> &bound_defaults,
 	                       const SchemaCatalogEntry &schema,
@@ -686,9 +696,10 @@ private:
 	//! Resolves the base table for DROP TRIGGER, stamps catalog/schema onto stmt.info,
 	//! and registers the catalog modification. IF EXISTS only guards the trigger, not the table.
 	void BindDropTrigger(DropInfo &info, StatementProperties &properties);
-	void BindDrop(const DropInfo &info, ObjectReference &object, StatementProperties &properties);
-	void BindAlterPermissions(AlterPermissionsInfo &info, StatementProperties &properties);
-	void ResolveOwned(AlterInfo &info);
+	bool BindDrop(const DropInfo &info, ObjectReference &object, StatementProperties &properties);
+	bool BindDropCatalogLevel(const DropInfo &info, const ObjectReference &object);
+	bool BindAlterPermissions(AlterPermissionsInfo &info, StatementProperties &properties);
+	void ResolveOwned(AlterOwnedInfo &info);
 	void BindRowIdColumns(TableCatalogEntry &table, LogicalGet &get, vector<unique_ptr<Expression>> &expressions);
 	//! Append references to the scanned pre-update (OLD) value of every physical column, in table order, to the
 	//! UPDATE child projection (before rowid). Records the input-chunk offset of the OLD block on the update.
@@ -716,7 +727,7 @@ private:
 	                             optional_ptr<vector<column_t>> bound_virtual_columns = nullptr);
 
 	unique_ptr<QueryNode> BindTableMacro(FunctionExpression &function, MacroCatalogEntry &macro_func, idx_t depth,
-	                                     optional_ptr<MacroFunction> &definition);
+	                                     optional_ptr<MacroFunction> &definition, BodyScope &scope);
 
 	BoundStatement BindCTE(const Identifier &ctename, CommonTableExpressionInfo &info);
 
@@ -761,7 +772,7 @@ private:
 	void BuildUnionByNameInfo(BoundSetOperationNode &result);
 
 	BoundStatement BindJoin(Binder &parent, TableRef &ref);
-	BoundStatement Bind(BaseTableRef &ref, TableRefUse use = TableRefUse::READ);
+	BoundStatement Bind(BaseTableRef &ref, TableRefUse use = TableRefUse::READ, AclMode target = AclMode::NoRights);
 	BoundStatement Bind(BoundRefWrapper &ref);
 	BoundStatement Bind(JoinRef &ref);
 	BoundStatement Bind(MatchRecognizeRef &ref);
@@ -851,9 +862,8 @@ private:
 	SchemaCatalogEntry &BindCreateSchema(CreateInfo &info);
 	idx_t MergeMacroOverloads(CreateInfo &info);
 
-	vector<CatalogSearchEntry> GetSearchPath(Catalog &catalog, const Identifier &schema_name,
+	vector<CatalogSearchEntry> GetSearchPath(const Catalog &catalog, const Identifier &schema_name,
 	                                         bool default_schema_precedence = false);
-	vector<CatalogSearchEntry> GetBodySearchPath(Catalog &catalog, const Identifier &schema_name);
 
 	BoundStatement BindSelectNode(SelectNode &statement, BoundStatement from_table);
 
@@ -929,12 +939,13 @@ public:
 	BinderScope(const BinderScope &) = delete;
 	BinderScope &operator=(const BinderScope &) = delete;
 
-	void UseFunctionSearchPath(const vector<string> &config);
+	void UseFunctionSearchPath(const vector<string> &config, const Catalog &catalog);
 
 private:
 	Binder &binder;
 	ActingRoles acting;
-	unique_ptr<CatalogEntryRetriever> caller_path;
+	bool binds_function_body;
+	std::optional<CatalogEntryRetriever> caller_path;
 };
 
 } // namespace duckdb

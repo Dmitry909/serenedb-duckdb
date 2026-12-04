@@ -7,6 +7,8 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 
+#include <absl/algorithm/container.h>
+
 namespace duckdb {
 
 bool Settings::TryGetSettingInternal(const ClientContext &context, idx_t setting_index, Value &result) {
@@ -57,10 +59,29 @@ void Settings::ResolveCurrentValues(ClientContext &context, vector<string> &conf
 			continue;
 		}
 		Value value;
-		if (!context.TryGetCurrentSetting(Identifier(entry), value)) {
+		if (!context.TryGetCurrentSetting(NoCheck, Identifier(entry), value)) {
 			throw Catalog::UnrecognizedConfigurationError(context, Identifier(entry));
 		}
 		entry += "=" + FormatDisplayValue(context, value).ToString();
+	}
+}
+
+void Settings::ApplyConfigChange(vector<string> &config, const vector<string> &set_config,
+                                 const vector<string> &reset_config, bool reset_all_config) {
+	if (reset_all_config) {
+		config.clear();
+	}
+	for (auto &key : reset_config) {
+		std::erase_if(config, [&](std::string_view entry) { return ConfigKey(entry) == key; });
+	}
+	for (auto &entry : set_config) {
+		const auto key = ConfigKey(entry);
+		auto it = absl::c_find_if(config, [&](std::string_view existing) { return ConfigKey(existing) == key; });
+		if (it == config.end()) {
+			config.emplace_back(entry);
+		} else {
+			*it = entry;
+		}
 	}
 }
 
@@ -129,17 +150,20 @@ bool Settings::IsCustomName(const Identifier &name) {
 }
 
 optional<SettingAccess> Settings::GetAccess(ClientContext &context, const Identifier &name) {
-	if (auto option = DBConfig::GetOptionByName(name)) {
-		return option->access;
-	}
+	auto &config = DBConfig::GetConfig(context);
+	optional<SettingAccess> access;
 	ExtensionOption extension_option;
-	if (DBConfig::GetConfig(context).TryGetExtensionOption(name, extension_option)) {
-		return extension_option.access;
+	if (auto option = DBConfig::GetOptionByName(name)) {
+		access = option->access;
+	} else if (config.TryGetExtensionOption(name, extension_option)) {
+		access = extension_option.access;
+	} else if (IsValidCustomName(name.GetIdentifierName())) {
+		access = SettingAccess();
 	}
-	if (IsValidCustomName(name.GetIdentifierName())) {
-		return SettingAccess();
+	if (access && config.credential_settings.count(name)) {
+		access->secret = true;
 	}
-	return optional<SettingAccess>();
+	return access;
 }
 
 void Settings::CheckValue(ClientContext &context, const Identifier &name, const Value &value) {
@@ -161,33 +185,16 @@ void Settings::CheckValue(ClientContext &context, const Identifier &name, const 
 	value.CastAs(context, extension_option.type);
 }
 
-static AclMode HeldParameterPrivileges(ClientContext &context, const RoleAccess &role, const Identifier &name) {
-	auto parameter = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::PARAMETER_ENTRY, QualifiedName(name)),
-	                                   OnEntryNotFound::RETURN_NULL);
-	if (!parameter) {
-		return AclMode::NoRights;
-	}
-	return role.HeldModes(parameter->permissions.acl);
-}
-
-bool Settings::MayChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
-                         const SettingAccess &access, SetScope scope) {
+bool Settings::MayChange(const RoleAccess &role, const SettingAccess &access, SetScope scope) {
 	if (access.context == SettingContext::INTERNAL) {
 		return false;
 	}
-	if (role.is_superuser) {
-		return true;
-	}
-	if (scope == SetScope::GLOBAL) {
-		return (HeldParameterPrivileges(context, role, name) & AclMode::AlterSystem) != AclMode::NoRights;
-	}
-	return access.context != SettingContext::SUPERUSER ||
-	       (HeldParameterPrivileges(context, role, name) & AclMode::Set) != AclMode::NoRights;
+	return role.is_superuser || (scope != SetScope::GLOBAL && access.context != SettingContext::SUPERUSER);
 }
 
-void Settings::CheckChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
-                           const SettingAccess &access, SetScope scope) {
-	if (MayChange(context, role, name, access, scope)) {
+void Settings::CheckChange(const RoleAccess &role, const Identifier &name, const SettingAccess &access,
+                           SetScope scope) {
+	if (MayChange(role, access, scope)) {
 		return;
 	}
 	if (access.context == SettingContext::INTERNAL) {
@@ -195,26 +202,29 @@ void Settings::CheckChange(ClientContext &context, const RoleAccess &role, const
 		                ExceptionType::SETTINGS,
 		                StringUtil::Format("parameter \"%s\" cannot be changed", name.GetIdentifierName()));
 	}
-	if (scope == SetScope::GLOBAL) {
-		throw PermissionException(
-		    {{"detail", "Only roles with the SUPERUSER attribute may change the server-wide value of a parameter."}},
-		    StringUtil::Format("permission denied to set parameter \"%s\"", name.GetIdentifierName()));
-	}
-	throw PermissionException(
-	    {{"detail", "Only roles with the SUPERUSER attribute may change this parameter."}},
-	    StringUtil::Format("permission denied to set parameter \"%s\"", name.GetIdentifierName()));
+	throw PermissionException::WithDetail(
+	    scope == SetScope::GLOBAL
+	        ? "Only roles with the SUPERUSER attribute may change the server-wide value of a parameter."
+	        : "Only roles with the SUPERUSER attribute may change this parameter.",
+	    "permission denied to set parameter \"%s\"", name.GetIdentifierName());
 }
 
 bool Settings::CanRead(const RoleAccess &role, const SettingAccess &access) {
-	return !access.superuser_read || role.Has(RoleCapability::ReadAllSettings);
+	if (access.secret) {
+		return role.is_superuser;
+	}
+	return !access.superuser_read ||
+	       Check<AclMode::Usage>(role, PrivilegeTarget::Role(RoleCapability::ReadAllSettings));
 }
 
 void Settings::CheckRead(ClientContext &context, const Identifier &name, const RoleAccess &role) {
 	auto access = GetAccess(context, name);
 	if (access && !CanRead(role, *access)) {
-		throw PermissionException(
-		    {{"detail", "Only roles with privileges of the \"pg_read_all_settings\" role may examine this parameter."}},
-		    StringUtil::Format("permission denied to examine \"%s\"", name.GetIdentifierName()));
+		throw PermissionException::WithDetail(
+		    access->secret
+		        ? "Only roles with the SUPERUSER attribute may examine this parameter."
+		        : "Only roles with privileges of the \"pg_read_all_settings\" role may examine this parameter.",
+		    "permission denied to examine \"%s\"", name.GetIdentifierName());
 	}
 }
 

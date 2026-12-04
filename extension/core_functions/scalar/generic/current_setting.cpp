@@ -1,5 +1,6 @@
 #include "core_functions/scalar/generic_functions.hpp"
 
+#include "duckdb/catalog/permissions.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -45,7 +46,8 @@ public:
 	}
 
 	bool Equals(const FunctionData &other_p) const override {
-		return search_path == other_p.Cast<FunctionSettingsBindData>().search_path;
+		auto &other = other_p.Cast<FunctionSettingsBindData>();
+		return search_path == other.search_path;
 	}
 };
 
@@ -66,8 +68,9 @@ void CurrentSettingFunction(DataChunk &args, ExpressionState &state, Vector &res
 void CurrentSettingDynamic(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
-	const auto role = context.CallerAccess(func_expr.CallerRole());
-	auto &function_path = func_expr.BindInfo()->Cast<FunctionSettingsBindData>().search_path;
+	auto &info = func_expr.BindInfo()->Cast<FunctionSettingsBindData>();
+	auto &role = Role(state);
+	auto &function_path = info.search_path;
 	auto names = args.data[0].Values<string_t>();
 	auto writer = FlatVector::Writer<string_t>(result, args.size());
 	for (auto entry : names) {
@@ -76,11 +79,10 @@ void CurrentSettingDynamic(DataChunk &args, ExpressionState &state, Vector &resu
 			continue;
 		}
 		Identifier key(entry.GetValue().GetString());
-		Settings::CheckRead(context, key, role);
 		Value val;
-		if (!FunctionSetting(function_path, key, val) && !context.TryGetCurrentSetting(key, val)) {
+		if (!FunctionSetting(function_path, key, val) && !context.TryGetCurrentSetting(role, key, val)) {
 			Catalog::AutoloadExtensionByConfigName(context, key);
-			if (!context.TryGetCurrentSetting(key, val)) {
+			if (!context.TryGetCurrentSetting(role, key, val)) {
 				throw InvalidInputException("unrecognized configuration parameter %s", key);
 			}
 		}
@@ -110,13 +112,11 @@ unique_ptr<FunctionData> CurrentSettingBind(BindScalarFunctionInput &input) {
 	if (key.empty()) {
 		throw ParserException("Key name for current_setting must not be empty");
 	}
-	Settings::CheckRead(context, key, input.HasBinder() ? input.GetBinder().CurrentRole() : context.CurrentRole());
-
 	Value val;
-	if (!FunctionSetting(function_path, key, val) && !context.TryGetCurrentSetting(key, val)) {
+	if (!FunctionSetting(function_path, key, val) && !context.TryGetCurrentSetting(input.Role(), key, val)) {
 		auto extension_name = Catalog::AutoloadExtensionByConfigName(context, key);
 		// If autoloader didn't throw, the config is now available
-		context.TryGetCurrentSetting(key, val);
+		context.TryGetCurrentSetting(input.Role(), key, val);
 	}
 
 	val = Settings::FormatDisplayValue(context, val);

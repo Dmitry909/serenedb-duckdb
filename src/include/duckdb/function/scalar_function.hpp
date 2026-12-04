@@ -724,6 +724,7 @@ public:
 		}
 		return *binder;
 	}
+	DUCKDB_API const RoleAccess &Role() const;
 
 private:
 	BoundScalarFunction &bound_function;

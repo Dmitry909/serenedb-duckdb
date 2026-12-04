@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/role_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/algorithm.hpp"
+#include "duckdb/common/fault_points.hpp"
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
@@ -30,6 +31,7 @@
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/parsed_data/create_database_info.hpp"
 #include "duckdb/parser/parsed_data/create_tablespace_info.hpp"
 #include "duckdb/parser/parsed_data/create_foreign_server_info.hpp"
@@ -45,6 +47,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
@@ -71,6 +74,8 @@
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 
+#include <absl/algorithm/container.h>
+
 namespace duckdb {
 
 static unique_ptr<CommonTableExpressionInfo> MakeTriggerValidationCTE(const TableCatalogEntry &table) {
@@ -84,21 +89,16 @@ static unique_ptr<CommonTableExpressionInfo> MakeTriggerValidationCTE(const Tabl
 	return alias_cte;
 }
 
-void Binder::BindSchemaOrCatalog(CatalogEntryRetriever &retriever, Identifier &catalog, Identifier &schema) {
+static bool NamesCatalog(CatalogEntryRetriever &retriever, std::span<const Identifier> qualification) {
 	auto &context = retriever.GetContext();
-	if (schema.empty()) {
-		return;
-	}
-	if (!catalog.empty()) {
-		return;
-	}
+	auto &schema = qualification.front();
 	// schema is specified - but catalog is not
 	// try searching for the catalog instead
 	auto &db_manager = DatabaseManager::Get(context);
 	auto database = db_manager.GetDatabase(context, schema);
-	if (!database || !DatabaseVisible(context, retriever.CheckAs(), *database)) {
+	if (!database || !retriever.Shows(*database)) {
 		//! No database by that name was found
-		return;
+		return false;
 	}
 	// we have a database with this name
 	// check if there is a schema
@@ -106,24 +106,32 @@ void Binder::BindSchemaOrCatalog(CatalogEntryRetriever &retriever, Identifier &c
 	auto catalog_names = search_path.GetCatalogsForSchema(schema);
 	if (catalog_names.empty()) {
 		// with no default database there is no schema for the name to be ambiguous with
-		auto default_database = DatabaseManager::TryGetDefaultDatabase(context);
+		auto default_database = retriever.DefaultCatalog();
 		if (!IsInvalidCatalog(default_database)) {
 			catalog_names.emplace_back(std::move(default_database));
 		}
 	}
+	const auto local = qualification.first(std::min<size_t>(qualification.size(), 2));
 	for (auto &catalog_name : catalog_names) {
 		auto catalog_ptr = Catalog::GetCatalogEntry(retriever, catalog_name);
-		if (!catalog_ptr) {
+		if (!catalog_ptr || !catalog_ptr->CheckAmbiguousCatalogOrSchema(context, schema) ||
+		    !Catalog::FindSchema(retriever, catalog_name, vector<Identifier>(local.begin(), local.end()),
+		                         OnEntryNotFound::RETURN_NULL)
+		         .schema) {
 			continue;
 		}
-		if (catalog_ptr->CheckAmbiguousCatalogOrSchema(context, schema)) {
-			if (catalog_ptr->Compatibility() == SqlCompatibility::POSTGRES) {
-				return;
-			}
-			throw BinderException(
-			    "Ambiguous reference to catalog or schema %s - use a fully qualified path like '%s.%s'", schema,
-			    SQLIdentifier(catalog_name), SQLIdentifier(schema));
+		if (local.size() == 1 && catalog_ptr->Compatibility() == SqlCompatibility::POSTGRES) {
+			return false;
 		}
+		throw BinderException("Ambiguous reference to catalog or schema %s - use a fully qualified path like '%s.%s'",
+		                      schema, SQLIdentifier(catalog_name), SQLIdentifier(schema));
+	}
+	return true;
+}
+
+void Binder::BindSchemaOrCatalog(CatalogEntryRetriever &retriever, Identifier &catalog, Identifier &schema) {
+	if (schema.empty() || !catalog.empty() || !NamesCatalog(retriever, {&schema, 1})) {
+		return;
 	}
 	catalog = schema;
 	schema = Identifier();
@@ -140,15 +148,9 @@ void Binder::BindSchemaOrCatalog(Identifier &catalog, Identifier &schema) {
 
 void Binder::BindSchemaOrCatalog(CatalogEntryRetriever &retriever, QualifiedName &qualified_name) {
 	auto &path = qualified_name.Path();
-	if (path.size() != 2) {
-		// only a lone qualifier ("x.name") can be either a schema or a catalog - any deeper qualification is
-		// positional and is resolved by ResolveCatalog
-		return;
+	if (path.size() == 2 && !path[0].empty() && NamesCatalog(retriever, {path.data(), 1})) {
+		qualified_name = QualifiedName(path[0], Identifier(), path[1]);
 	}
-	Identifier catalog;
-	Identifier schema = path[0];
-	BindSchemaOrCatalog(retriever, catalog, schema);
-	qualified_name = QualifiedName(std::move(catalog), std::move(schema), qualified_name.Name());
 }
 
 void Binder::BindSchemaOrCatalog(ClientContext &context, QualifiedName &qualified_name) {
@@ -172,9 +174,6 @@ Identifier Binder::BindCatalog(const Identifier &catalog) {
 
 void Binder::SearchSchema(CreateInfo &info) {
 	auto &search_path = ClientData::Get(context).catalog_search_path;
-	// determine the catalog and the (possibly nested) schema path. ResolveCatalog (via BindSchemaOrCatalog) decides
-	// which leading components form the catalog; we pass default_catalog=false so the catalog is left empty when none
-	// is given - that lets us tell "no catalog specified" apart from an explicit catalog when applying defaults below.
 	auto resolved = ResolveCatalog(entry_retriever, info.GetQualifiedName(), false);
 	auto &path = resolved.Path();
 	Identifier name = path.back();
@@ -227,7 +226,6 @@ void Binder::SearchSchema(CreateInfo &info) {
 
 QualifiedName Binder::ResolveCatalog(CatalogEntryRetriever &retriever, const QualifiedName &name,
                                      bool default_catalog) {
-	auto &context = retriever.GetContext();
 	auto path = name.Path();
 	if (path.empty()) {
 		return name;
@@ -236,24 +234,9 @@ QualifiedName Binder::ResolveCatalog(CatalogEntryRetriever &retriever, const Qua
 	Identifier trailing = std::move(path.back());
 	path.pop_back();
 	Identifier catalog;
-	if (path.size() == 1) {
-		// a single qualifier ("x.name"): x may be a schema, or a catalog - and if it names both it is ambiguous
-		Identifier candidate;
-		Identifier first = path[0];
-		BindSchemaOrCatalog(retriever, candidate, first);
-		if (!candidate.empty()) {
-			catalog = std::move(candidate);
-			path.erase(path.begin());
-		}
-	} else if (path.size() > 1) {
-		// multiple qualifiers ("cat.schema.name" or a nested "s1.s2.name"): the leading component is the catalog when
-		// it names an attached database. It is positionally unambiguous, so we do not run the catalog/schema ambiguity
-		// check (which is only relevant for a lone qualifier).
-		auto database = DatabaseManager::Get(context).GetDatabase(context, path[0]);
-		if (database && DatabaseVisible(context, retriever.CheckAs(), *database)) {
-			catalog = std::move(path[0]);
-			path.erase(path.begin());
-		}
+	if (!path.empty() && !path[0].empty() && NamesCatalog(retriever, path)) {
+		catalog = std::move(path[0]);
+		path.erase(path.begin());
 	}
 	if (default_catalog && IsInvalidCatalog(catalog)) {
 		// the leading component (if any) is a schema - resolve the catalog that holds it, else the default database
@@ -283,11 +266,11 @@ QualifiedName Binder::BindTableName(CatalogEntryRetriever &retriever, const Qual
 	auto catalog = path.front();
 	if (IsInvalidCatalog(catalog)) {
 		EntryLookupInfo schema_lookup(CatalogType::SCHEMA_ENTRY, QualifiedName(schema_path[0]));
-		auto schema = Catalog::GetSchema(retriever, schema_lookup, OnEntryNotFound::RETURN_NULL);
+		auto schema = Catalog::FindSchema(retriever, schema_lookup, OnEntryNotFound::RETURN_NULL).schema;
 		if (schema) {
 			catalog = schema->ParentCatalog().GetName();
 		} else {
-			catalog = DatabaseManager::GetDefaultDatabase(retriever.GetContext());
+			catalog = retriever.DefaultCatalog();
 		}
 	}
 	return QualifiedName::FromCatalogSchema(std::move(catalog), std::move(schema_path), resolved.Name());
@@ -297,21 +280,21 @@ QualifiedName Binder::BindTableName(const QualifiedName &name) {
 	return BindTableName(entry_retriever, name);
 }
 
-void Binder::BindCreateSchema(CreateSchemaInfo &info) {
+QualifiedName Binder::ResolveSchemaName(CatalogEntryRetriever &retriever, const QualifiedName &name) {
+	auto &path = name.Path();
+	if (path.size() == 2) {
+		return QualifiedName(vector<Identifier> {DatabaseManager::GetDefaultDatabase(retriever.GetContext()), path[0]},
+		                     Identifier());
+	}
+	return QualifiedName(ResolveCatalog(retriever, name.Parent()).Path(), Identifier());
+}
+
+Catalog &Binder::BindCreateSchema(CreateSchemaInfo &info) {
 	if (info.temporary) {
 		// unsupported - otherwise the schema silently lands in (and is persisted to) the default catalog
 		throw BinderException("Temporary schemas are not supported");
 	}
-	// the qualified name carries the dotted path with the new schema as the last component; resolve its leading
-	// component into a catalog (prepending the default catalog when it is a schema). A lone name is the new schema
-	// itself, never a catalog.
-	auto &path = info.GetQualifiedName().Path();
-	if (path.size() == 2) {
-		info.SetQualifiedName(
-		    QualifiedName(vector<Identifier> {DatabaseManager::GetDefaultDatabase(context), path[0]}, Identifier()));
-	} else {
-		info.SetQualifiedName(ResolveCatalog(entry_retriever, info.GetQualifiedName()));
-	}
+	info.SetQualifiedName(ResolveSchemaName(entry_retriever, info.GetQualifiedName()));
 
 	auto &resolved_catalog = Catalog::GetCatalog(context, info.SchemaCatalog());
 	auto supports_create_schema = resolved_catalog.SupportsCreateSchema(info);
@@ -330,6 +313,7 @@ void Binder::BindCreateSchema(CreateSchemaInfo &info) {
 			}
 		}
 	}
+	return resolved_catalog;
 }
 
 SchemaCatalogEntry &Binder::BindSchema(CreateInfo &info, AclMode use) {
@@ -340,40 +324,30 @@ SchemaCatalogEntry &Binder::BindSchema(CreateInfo &info, AclMode use) {
 	if (auto catalog = info.temporary ? nullptr : Catalog::GetCatalogEntry(context, path.front())) {
 		GetStatementProperties().RegisterDBModify(*catalog, context, DatabaseModificationType::CREATE_CATALOG_ENTRY);
 	}
-	auto &schema_obj = *entry_retriever.GetSchema(path.front(), schema_path, use, OnEntryNotFound::THROW_EXCEPTION);
+	auto &schema_obj = *entry_retriever.GetSchema(use, path.front(), schema_path, OnEntryNotFound::THROW_EXCEPTION);
 	D_ASSERT(schema_obj.type == CatalogType::SCHEMA_ENTRY);
 	return schema_obj;
 }
 
-static idx_t CreationOwner(ClientContext &context, const CreateInfo &info, const RoleAccess &creator) {
-	if (info.type == CatalogType::SEQUENCE_ENTRY) {
-		auto &sequence = info.Cast<CreateSequenceInfo>();
-		if (sequence.serial) {
-			auto table = Catalog::GetEntry(
-			    context,
-			    EntryLookupInfo(CatalogType::TABLE_ENTRY,
-			                    QualifiedName::FromPath({sequence.owned_by.begin(), sequence.owned_by.end() - 1})),
-			    OnEntryNotFound::RETURN_NULL);
-			if (table) {
-				return table->permissions.owner;
-			}
-		}
-	}
-	return creator.role;
-}
-
-static void RequireReplacedOwner(ClientContext &context, const RoleAccess &role, SchemaCatalogEntry &schema,
-                                 const CreateInfo &info, const Identifier &name) {
-	const bool merges_overloads =
-	    info.on_conflict == OnCreateConflict::ALTER_ON_CONFLICT &&
-	    (info.type == CatalogType::MACRO_ENTRY || info.type == CatalogType::TABLE_MACRO_ENTRY);
-	const bool replaces = info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT ||
-	                      (info.on_conflict == OnCreateConflict::ALTER_ON_CONFLICT && !merges_overloads);
-	if (role.is_superuser || !replaces) {
+void Binder::BindOwnedBy(const vector<Identifier> &path, const Catalog &catalog,
+                         const vector<Identifier> &schema_path) {
+	if (path.size() < 2 || catalog.Compatibility() != SqlCompatibility::POSTGRES) {
 		return;
 	}
-	if (auto existing = schema.GetEntry(schema.catalog.GetCatalogTransaction(context), info.type, name)) {
-		Require(context, role, *existing, AclMode::Own);
+	const auto qualification = std::span<const Identifier>(path).first(path.size() - 2);
+	const IdentifierEquality equals {catalog.IsCaseSensitive()};
+	const bool with_catalog =
+	    qualification.size() > schema_path.size() && equals(qualification.front(), catalog.GetName());
+	if (!qualification.empty() &&
+	    !absl::c_equal(with_catalog ? qualification.subspan(1) : qualification, schema_path, equals)) {
+		return;
+	}
+	auto &table = path[path.size() - 2];
+	if (!entry_retriever.GetEntry(AclMode::NoRights,
+	                              EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName::FromCatalogSchema(
+	                                                                            catalog.GetName(), schema_path, table)),
+	                              OnEntryNotFound::RETURN_NULL)) {
+		throw CatalogException::MissingObject(CatalogType::TABLE_ENTRY, table);
 	}
 }
 
@@ -384,12 +358,12 @@ SchemaCatalogEntry &Binder::BindCreateSchema(CreateInfo &info) {
 		throw BinderException("Cannot create entry in system catalog");
 	}
 	if (!trigger) {
-		RequireReplacedOwner(context, CheckAs(), schema, info, info.GetQualifiedName().Name());
+		RequireReplacedOwner(schema, info, info.GetQualifiedName().Name());
 	}
 	RequireUserSchema(schema, info.GetQualifiedName().Name());
 	if (!CheckAs().IsSystem()) {
-		AssignOwner(context, info.permissions, schema.ParentCatalog(), ObjectKindOf(info.type).acl_class, &schema,
-		            CreationOwner(context, info, CheckAs()));
+		schema.ParentCatalog().AssignOwner(context, info.permissions, ObjectKindOf(info.type).acl_class, &schema,
+		                                   CreationOwner(info, schema.ParentCatalog()));
 	}
 	return schema;
 }
@@ -428,14 +402,143 @@ private:
 	LogicalDependencyList &dependencies;
 };
 
+namespace {
+
+enum class NameKind : uint8_t { RELATION, FUNCTION, TYPE, SEQUENCE, OTHER };
+
+NameKind KindOf(CatalogType type) {
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY:
+		return NameKind::RELATION;
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY:
+		return NameKind::FUNCTION;
+	case CatalogType::TYPE_ENTRY:
+		return NameKind::TYPE;
+	case CatalogType::SEQUENCE_ENTRY:
+		return NameKind::SEQUENCE;
+	default:
+		return NameKind::OTHER;
+	}
+}
+
+class NameQualifier {
+public:
+	explicit NameQualifier(const vector<NameBinding> &resolved) : resolved(resolved) {
+	}
+
+	void Visit(QueryNode &node) {
+		if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
+			Qualify(node.Cast<InsertQueryNode>().qualified_name, NameKind::RELATION, QueryLocation());
+		}
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    node, [&](unique_ptr<ParsedExpression> &child) { Visit(*child); },
+		    [&](TableRef &ref) {
+			    if (ref.type == TableReferenceType::BASE_TABLE && ref.query_location.IsValid()) {
+				    Qualify(ref.Cast<BaseTableRef>().GetQualifiedNameMutable(), NameKind::RELATION, ref.query_location);
+			    }
+		    });
+	}
+
+	void Visit(ParsedExpression &expr) {
+		const auto location = expr.GetQueryLocation();
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::SUBQUERY:
+			Visit(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node);
+			break;
+		case ExpressionClass::FUNCTION: {
+			auto &function = expr.Cast<FunctionExpression>();
+			QualifySequence(function);
+			if (location.IsValid()) {
+				Qualify(function.GetQualifiedNameMutable(), NameKind::FUNCTION, location);
+			}
+			break;
+		}
+		case ExpressionClass::WINDOW:
+			if (location.IsValid()) {
+				Qualify(expr.Cast<WindowExpression>().GetQualifiedNameMutable(), NameKind::FUNCTION, location);
+			}
+			break;
+		case ExpressionClass::TYPE:
+			if (location.IsValid()) {
+				Qualify(expr.Cast<TypeExpression>().GetQualifiedNameMutable(), NameKind::TYPE, location);
+			}
+			break;
+		case ExpressionClass::CAST:
+			Visit(expr.Cast<CastExpression>().TargetTypeMutable());
+			break;
+		default:
+			break;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { Visit(child); });
+	}
+
+private:
+	bool Qualify(QualifiedName &name, NameKind kind, QueryLocation location) {
+		if (!name.Catalog().empty() || !name.Schema().empty()) {
+			return false;
+		}
+		optional_ptr<const NameBinding> target;
+		for (auto &binding : resolved) {
+			if (KindOf(binding.type) != kind || binding.name != name.Name() ||
+			    (location.IsValid() && (!binding.location.IsValid() || binding.location.Start() != location.Start()))) {
+				continue;
+			}
+			if (target && (target->catalog != binding.catalog || target->schema_path != binding.schema_path)) {
+				return false;
+			}
+			target = &binding;
+		}
+		if (!target) {
+			return false;
+		}
+		name = QualifiedName::FromCatalogSchema(target->catalog, target->schema_path, name.Name());
+		return true;
+	}
+
+	void QualifySequence(FunctionExpression &function) {
+		auto &name = function.GetQualifiedName().Name();
+		auto &arguments = function.GetArgumentsMutable();
+		if ((name != "nextval" && name != "currval" && name != "setval") || arguments.empty()) {
+			return;
+		}
+		auto *argument = &arguments[0].GetExpressionMutable();
+		if (*argument && (*argument)->GetExpressionClass() == ExpressionClass::CAST) {
+			auto &cast = (*argument)->Cast<CastExpression>();
+			if (cast.TargetType().GetQualifiedName().Name() == "regclass") {
+				argument = &cast.ChildMutable();
+			}
+		}
+		if (!*argument || (*argument)->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return;
+		}
+		auto &literal = (*argument)->Cast<ConstantExpression>().GetLiteral();
+		if (literal.kind != LiteralKind::STRING) {
+			return;
+		}
+		auto sequence = QualifiedName::Parse(literal.text, IdentifierCaseMode::LOWERCASE);
+		if (Qualify(sequence, NameKind::SEQUENCE, QueryLocation())) {
+			*argument = ConstantExpression::String(sequence.ToString());
+		}
+	}
+
+	const vector<NameBinding> &resolved;
+};
+
+} // namespace
+
 void Binder::BindView(ClientContext &context, const RoleAccess &lookups, const SelectStatement &stmt,
                       const Identifier &catalog_name, const Identifier &schema_name,
-                      optional_ptr<LogicalDependencyList> dependencies, optional_ptr<vector<NameBinding>> name_bindings,
-                      const vector<Identifier> &aliases, vector<LogicalType> &result_types,
+                      optional_ptr<LogicalDependencyList> dependencies, optional_ptr<vector<NameBinding>> resolved,
+                      bool as_owner, const vector<Identifier> &aliases, vector<LogicalType> &result_types,
                       vector<Identifier> &result_names) {
 	auto view_binder = Binder::CreateBinder(context);
+	view_binder->BindAsFunctionBody(lookups);
 	view_binder->BindUnchecked();
-	view_binder->acting.lookups = &lookups;
 	auto &catalog = Catalog::GetCatalog(context, catalog_name);
 
 	if (dependencies) {
@@ -448,10 +551,13 @@ void Binder::BindView(ClientContext &context, const RoleAccess &lookups, const S
 	}
 	view_binder->SetCanContainNulls(true);
 
-	auto view_search_path = view_binder->GetSearchPath(catalog, schema_name, true);
-	view_binder->entry_retriever.SetSearchPath(std::move(view_search_path));
-	if (name_bindings) {
-		view_binder->entry_retriever.RecordBindings(catalog.GetName(), *name_bindings);
+	if (resolved) {
+		if (view_binder->OwnsSearchPath({}, catalog, optional_idx())) {
+			view_binder->UseFunctionSearchPath({}, catalog, view_binder->entry_retriever);
+		}
+		view_binder->entry_retriever.RecordBindings(catalog.GetName(), *resolved);
+	} else {
+		view_binder->SetBodySearchPath(catalog, schema_name, as_owner);
 	}
 
 	auto copy = stmt.Copy();
@@ -499,31 +605,17 @@ void Binder::BindCreateViewInfo(CreateViewInfo &base) {
 		dependencies = base.dependencies;
 	}
 	auto &catalog = Catalog::GetCatalog(context, base.GetQualifiedName().Catalog());
-	optional_ptr<vector<NameBinding>> name_bindings;
-	if (catalog.Compatibility() == SqlCompatibility::POSTGRES && !catalog.IsTemporaryCatalog()) {
-		name_bindings = base.name_bindings;
-	}
+	const bool qualify = BindsBodiesAsOwner(catalog);
+	vector<NameBinding> resolved;
 	BindView(context, CheckAs(), *base.query, base.GetQualifiedName().Catalog(), base.GetQualifiedName().Schema(),
-	         dependencies, name_bindings, base.aliases, base.types, base.names);
-}
-
-static void OwnDefinedOverloads(CreateInfo &info, idx_t defined) {
-	auto &macros = info.Cast<CreateMacroInfo>().macros;
-	for (idx_t i = 0; i < defined; i++) {
-		macros[i]->permissions = info.permissions;
+	         dependencies, qualify ? &resolved : nullptr, false, base.aliases, base.types, base.names);
+	if (!qualify) {
+		return;
 	}
-}
-
-static void RequireDefinedTypeUsage(Binder &binder, CreateInfo &info, idx_t defined, Catalog &catalog) {
-	auto &macros = info.Cast<CreateMacroInfo>().macros;
-	for (idx_t i = 0; i < (defined ? defined : macros.size()); i++) {
-		for (auto &type : macros[i]->types) {
-			RequireTypeUsage(binder.context, binder.CheckAs(), type, catalog);
-		}
-		for (auto &type : macros[i]->return_types) {
-			RequireTypeUsage(binder.context, binder.CheckAs(), type, catalog);
-		}
+	SDB_IF_FAILURE("view_unqualified_names") {
+		return;
 	}
+	NameQualifier(resolved).Visit(*base.query->node);
 }
 
 idx_t Binder::MergeMacroOverloads(CreateInfo &info) {
@@ -560,7 +652,7 @@ idx_t Binder::MergeMacroOverloads(CreateInfo &info) {
 			throw CatalogException("function \"%s\" already exists with same argument types",
 			                       macro_info.GetFunctionName().GetIdentifierName());
 		} else {
-			Require(context, CheckAs(), *existing, AclMode::Own, overload.get());
+			Check<AclMode::Own>(context, CheckAs(), existing_macro.OverloadTarget(*overload)).Require();
 		}
 	}
 	info.on_conflict = OnCreateConflict::ALTER_ON_CONFLICT;
@@ -617,8 +709,9 @@ SchemaCatalogEntry &Binder::BindCreateFunctionInfo(CreateInfo &info) {
 	for (auto &function : base.macros) {
 		Settings::ResolveCurrentValues(context, function->config);
 		BinderScope body(*this);
-		if (!function->config.empty()) {
-			body.UseFunctionSearchPath(function->config);
+		if (OwnsSearchPath(function->config, catalog,
+		                   function->security_definer ? optional_idx(Role().role) : optional_idx())) {
+			body.UseFunctionSearchPath(function->config, catalog);
 		}
 		if (!store_types) {
 			for (const auto &type : function->types) {
@@ -1038,7 +1131,7 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 	// Resolve the base table first — triggers inherit catalog/schema from their table (like Postgres).
 	TableDescription table_description(create_trigger_info.base_table->GetQualifiedName());
 	auto table_ref = make_uniq<BaseTableRef>(table_description);
-	auto bound_table = BindTarget(*table_ref, TableRefUse::UTILITY_TARGET);
+	auto bound_table = BindTarget(*table_ref, TableRefUse::UTILITY_TARGET, AclMode::Trigger);
 	if (bound_table.plan->type != LogicalOperatorType::LOGICAL_GET) {
 		throw BinderException("CREATE TRIGGER requires a base table, not a view or subquery");
 	}
@@ -1048,7 +1141,6 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 		throw BinderException("CREATE TRIGGER requires a base table");
 	}
 	auto &table = *table_ptr;
-	Require(context, CheckAs(), table, AclMode::Trigger);
 	// Dropping the trigger's own table must not require CASCADE. If the trigger body also references this table,
 	// the body-reference dependency below merges in ALTER-blocking flags.
 	create_trigger_info.dependencies.AddDependency(table, DependencyDependentFlags());
@@ -1137,6 +1229,10 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 	// Set up trigger_creation_table to detect recursive triggers during the validation.
 	auto validation_binder = Binder::CreateBinder(context);
 	validation_binder->BindUnchecked();
+	validation_binder->acting.trigger_body = true;
+	if (validation_binder->OwnsSearchPath({}, catalog, optional_idx())) {
+		validation_binder->UseFunctionSearchPath({}, catalog, validation_binder->entry_retriever);
+	}
 	validation_binder->global_binder_state->trigger_expanded_tables.insert(table);
 	validation_binder->global_binder_state->trigger_creation_table = &table;
 	validation_binder->global_binder_state->trigger_creation_name = create_trigger_info.GetTriggerName();
@@ -1158,9 +1254,10 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 		}
 		create_trigger_info.dependencies.AddDependency(entry, flags);
 	});
-	if (catalog.Compatibility() == SqlCompatibility::POSTGRES && !catalog.IsTemporaryCatalog()) {
-		create_trigger_info.name_bindings.clear();
-		validation_binder->entry_retriever.RecordBindings(catalog.GetName(), create_trigger_info.name_bindings);
+	const bool qualify = BindsBodiesAsOwner(catalog);
+	vector<NameBinding> resolved;
+	if (qualify) {
+		validation_binder->entry_retriever.RecordBindings(catalog.GetName(), resolved);
 	}
 	auto body_copy = create_trigger_info.trigger_action->Copy();
 
@@ -1208,7 +1305,12 @@ SchemaCatalogEntry &Binder::BindCreateTriggerInfo(CreateTriggerInfo &create_trig
 	} else {
 		validation_binder->Bind(*body_copy);
 	}
-
+	if (qualify) {
+		SDB_IF_FAILURE("trigger_unqualified_names") {
+			return schema;
+		}
+		NameQualifier(resolved).Visit(*create_trigger_info.trigger_action);
+	}
 	return schema;
 }
 
@@ -1243,24 +1345,43 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 				info.authorization = RoleSpec(authorization->name);
 			}
 		}
-		BindCreateSchema(info);
+		auto &catalog = BindCreateSchema(info);
 		auto &role = CheckAs();
-		const auto owner = authorization && !role.IsSystem() ? authorization->oid : role.role;
-		if (auto database = Catalog::GetEntry(
-		        context, EntryLookupInfo(CatalogType::DATABASE_ENTRY, QualifiedName(info.SchemaCatalog())),
-		        OnEntryNotFound::RETURN_NULL)) {
-			Require(context, role, *database, AclMode::Create);
+		auto database = entry_retriever.GetEntry(
+		    AclMode::Create, EntryLookupInfo(CatalogType::DATABASE_ENTRY, QualifiedName(info.SchemaCatalog())),
+		    OnEntryNotFound::RETURN_NULL);
+		if (!database && !role.IsSystem()) {
+			const StatementNaming naming {"database", {&info.SchemaCatalog(), 1}};
+			Check<AclMode::Create>(context, role, PrivilegeTarget(CatalogType::DATABASE_ENTRY, Permissions()))
+			    .Require(&naming);
+		}
+		if (info.IsNested()) {
+			auto parents = info.ParentSchemas();
+			if (!entry_retriever.GetSchema(AclMode::NoRights, info.SchemaCatalog(), {parents[0]},
+			                               OnEntryNotFound::RETURN_NULL)) {
+				throw CatalogException("%s is not a catalog or schema", parents[0]);
+			}
+			RequireUserSchema(*entry_retriever.GetSchema(AclMode::Create, info.SchemaCatalog(), parents,
+			                                             OnEntryNotFound::THROW_EXCEPTION),
+			                  info.SchemaName());
+		}
+		if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			if (auto existing = catalog.GetSchema(
+			        NoCheck, context, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, info.GetQualifiedName().Parent()),
+			        OnEntryNotFound::RETURN_NULL)) {
+				Check<AclMode::Own>(context, role, *existing).Require();
+			}
 		}
 		if (!role.IsSystem()) {
-			if (!role.CanSet(owner)) {
-				throw PermissionException("must be able to SET ROLE \"%s\"",
-				                          info.authorization.name.GetIdentifierName());
+			if (authorization) {
+				Check<AclMode::SetRole>(
+				    context, context.security.AccessIn(role, info.SchemaCatalog().GetIdentifierName()), *authorization)
+				    .Require();
 			}
-			AssignOwner(context, info.permissions, Catalog::GetCatalog(context, info.SchemaCatalog()),
-			            CatalogType::SCHEMA_ENTRY, nullptr, owner);
+			catalog.AssignOwner(context, info.permissions, CatalogType::SCHEMA_ENTRY, nullptr,
+			                    authorization ? authorization->oid : CreationOwner(info, catalog));
 		}
-		properties.RegisterDBModify(Catalog::GetCatalog(context, info.SchemaCatalog()), context,
-		                            DatabaseModificationType::CREATE_CATALOG_ENTRY);
+		properties.RegisterDBModify(catalog, context, DatabaseModificationType::CREATE_CATALOG_ENTRY);
 		result.plan = make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_SCHEMA, std::move(stmt.info));
 		break;
 	}
@@ -1297,35 +1418,30 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 			}
 		}
 		BindCreateViewInfo(base);
-		for (auto &type : base.types) {
-			RequireTypeUsage(context, CheckAs(), type, schema.ParentCatalog());
-		}
+		RequireStoredTypes(base, schema.ParentCatalog());
 		result.plan = make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_VIEW, std::move(stmt.info), &schema);
 		break;
 	}
 	case CatalogType::SEQUENCE_ENTRY: {
 		auto &schema = BindCreateSchema(*stmt.info);
+		auto &sequence = stmt.info->Cast<CreateSequenceInfo>();
+		if (!sequence.serial) {
+			auto schema_path = schema.GetParentSchemaPath();
+			schema_path.push_back(schema.name);
+			BindOwnedBy(sequence.owned_by, schema.ParentCatalog(), schema_path);
+		}
 		result.plan =
 		    make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_SEQUENCE, std::move(stmt.info), &schema);
 		break;
 	}
-	case CatalogType::TABLE_MACRO_ENTRY: {
-		const auto defined = MergeMacroOverloads(*stmt.info);
-		auto &schema = BindCreateFunctionInfo(*stmt.info);
-		RequireDefinedTypeUsage(*this, *stmt.info, defined, schema.ParentCatalog());
-		OwnDefinedOverloads(*stmt.info, defined);
-		result.plan =
-		    make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_MACRO, std::move(stmt.info), &schema);
-		break;
-	}
+	case CatalogType::TABLE_MACRO_ENTRY:
 	case CatalogType::MACRO_ENTRY: {
 		const auto defined = MergeMacroOverloads(*stmt.info);
 		auto &schema = BindCreateFunctionInfo(*stmt.info);
-		RequireDefinedTypeUsage(*this, *stmt.info, defined, schema.ParentCatalog());
+		RequireStoredTypes(*stmt.info, schema.ParentCatalog(), defined);
 		OwnDefinedOverloads(*stmt.info, defined);
-		auto logical_create =
+		result.plan =
 		    make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_MACRO, std::move(stmt.info), &schema);
-		result.plan = std::move(logical_create);
 		break;
 	}
 	case CatalogType::INDEX_ENTRY: {
@@ -1338,7 +1454,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		// Plan the table scan - the table lives in the same (possibly nested) schema as the index.
 		TableDescription table_description(create_index_info.GetQualifiedName().WithName(create_index_info.table));
 		auto table_ref = make_uniq<BaseTableRef>(table_description);
-		auto bound_table = BindTarget(*table_ref, TableRefUse::UTILITY_TARGET);
+		auto bound_table = BindTarget(*table_ref, TableRefUse::UTILITY_TARGET, AclMode::Own);
 		auto plan = std::move(bound_table.plan);
 		// Tables go through the LOGICAL_GET; otherwise resolve a view and let its catalog decide.
 		optional_ptr<TableCatalogEntry> table_ptr;
@@ -1355,7 +1471,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 			EntryLookupInfo table_lookup(
 			    CatalogType::TABLE_ENTRY,
 			    BindTableName(create_index_info.GetQualifiedName().WithName(create_index_info.table)));
-			auto resolved = EntryRetriever().GetEntry(table_lookup, OnEntryNotFound::RETURN_NULL);
+			auto resolved = EntryRetriever().GetEntry(AclMode::NoRights, table_lookup, OnEntryNotFound::RETURN_NULL);
 			if (resolved) {
 				table_ptr = resolved->type == CatalogType::TABLE_ENTRY ? &resolved->Cast<TableCatalogEntry>() : nullptr;
 			} else if (table_ptr->name != create_index_info.table) {
@@ -1364,11 +1480,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		}
 		if (table_ptr) {
 			auto &table = *table_ptr;
-			Require(context, CheckAs(), table, AclMode::Own);
-			auto &schema = table.ParentSchema(context);
-			Require(context, CheckAs(), schema, AclMode::Create);
-			RequireReplacedOwner(context, CheckAs(), schema, create_index_info, create_index_info.GetIndexName());
-			RequirePlacement(table.catalog, create_index_info, table);
+			RequireIndexCreate(table, create_index_info);
 			if (table.temporary) {
 				stmt.info->temporary = true;
 			}
@@ -1378,12 +1490,8 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 			EntryLookupInfo view_lookup(
 			    CatalogType::VIEW_ENTRY,
 			    BindTableName(create_index_info.GetQualifiedName().WithName(create_index_info.table)));
-			auto &view = EntryRetriever().GetEntry(view_lookup)->Cast<ViewCatalogEntry>();
-			Require(context, CheckAs(), view, AclMode::Own);
-			auto &schema = view.ParentSchema(context);
-			Require(context, CheckAs(), schema, AclMode::Create);
-			RequireReplacedOwner(context, CheckAs(), schema, create_index_info, create_index_info.GetIndexName());
-			RequirePlacement(view.catalog, create_index_info, view);
+			auto &view = EntryRetriever().GetEntry(AclMode::NoRights, view_lookup)->Cast<ViewCatalogEntry>();
+			RequireIndexCreate(view, create_index_info);
 			properties.RegisterDBModify(view.catalog, context, DatabaseModificationType::CREATE_INDEX);
 			result.plan = view.catalog.BindCreateViewIndex(*this, stmt, view, std::move(plan));
 		}
@@ -1411,10 +1519,8 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		if (table_catalog.Compatibility() == SqlCompatibility::POSTGRES) {
 			QualifyUserFunctions(table_schema, create_info);
 		}
-		auto bound_info = BindCreateTableInfo(std::move(stmt.info), table_schema);
-		for (auto &column : bound_info->Base().columns.Logical()) {
-			RequireTypeUsage(context, CheckAs(), column.Type(), bound_info->schema.ParentCatalog());
-		}
+		auto bound_info = BindCreateTableInfo(std::move(stmt.info), table_schema, AlterBindMode::BIND_ON_CREATE);
+		RequireStoredTypes(bound_info->Base(), bound_info->schema.ParentCatalog());
 		auto &base = bound_info->Base();
 		if (base.on_conflict != OnCreateConflict::IGNORE_ON_CONFLICT ||
 		    !table_schema.GetEntry(table_catalog.GetCatalogTransaction(context), CatalogType::TABLE_ENTRY,
@@ -1423,8 +1529,8 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		}
 		if (!CheckAs().IsSystem()) {
 			for (auto &serial : bound_info->serial_sequences) {
-				AssignOwner(context, serial.permissions, bound_info->schema.ParentCatalog(),
-				            CatalogType::SEQUENCE_ENTRY, &bound_info->schema, CheckAs().role);
+				bound_info->schema.ParentCatalog().AssignOwner(context, serial.permissions, CatalogType::SEQUENCE_ENTRY,
+				                                               &bound_info->schema, base.permissions.owner);
 			}
 		}
 		auto root = std::move(bound_info->query);
@@ -1468,7 +1574,7 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 				// push a projection casting to varchar
 				vector<unique_ptr<Expression>> select_list;
 				auto ref = make_uniq<BoundColumnRefExpression>(sql_types[0], query->GetColumnBindings()[0]);
-				auto cast_expr = BoundCastExpression::AddCastToType(context, std::move(ref), LogicalType::VARCHAR);
+				auto cast_expr = BoundCastExpression::AddCastToType(*this, std::move(ref), LogicalType::VARCHAR);
 				select_list.push_back(std::move(cast_expr));
 				auto proj = make_uniq<LogicalProjection>(GenerateTableIndex(), std::move(select_list));
 				proj->AddChild(std::move(query));
@@ -1480,16 +1586,12 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 			SetCatalogLookupCallback(dependency_callback);
 			// Bind the underlying type
 			BindLogicalType(create_type_info.type);
-			if (create_type_info.type.id() == LogicalTypeId::STRUCT) {
-				for (auto &attribute : StructType::GetChildTypes(create_type_info.type)) {
-					RequireTypeUsage(context, CheckAs(), attribute.second, catalog);
-				}
-			}
+			RequireStoredTypes(create_type_info, catalog);
 		}
 		break;
 	}
 	case CatalogType::SECRET_ENTRY: {
-		RequireSuperuser(CheckAs());
+		Check<StatementRule::CreateSecret>(CheckAs()).Require();
 		CatalogTransaction transaction = CatalogTransaction(Catalog::GetSystemCatalog(context), context);
 		return_type = StatementReturnType::QUERY_RESULT;
 
@@ -1585,54 +1687,46 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		break;
 	case CatalogType::TABLESPACE_ENTRY: {
 		auto &info = stmt.info->Cast<CreateTablespaceInfo>();
-		auto &role = CheckAs();
-		if (!role.is_superuser) {
-			throw PermissionException(
-			    unordered_map<string, string> {{"hint", "Must be superuser to create a tablespace."}},
-			    StringUtil::Format("permission denied to create tablespace \"%s\"",
-			                       info.GetQualifiedName().Name().GetIdentifierName()));
-		}
-		info.permissions.owner = info.owner.empty() ? role.role : BindRole(info.owner)->oid;
+		const StatementNaming naming {{}, {&info.GetQualifiedName().Name(), 1}};
+		Check<StatementRule::CreateTablespace>(CheckAs()).Require(&naming);
+		info.permissions.owner = info.owner.empty() ? CheckAs().role : BindRole(info.owner)->oid;
 		result.plan = make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_TABLESPACE, std::move(stmt.info));
 		break;
 	}
 	case CatalogType::DATABASE_ENTRY: {
 		auto &info = stmt.info->Cast<CreateDatabaseInfo>();
 		auto &role = CheckAs();
-		if (!role.is_superuser && !role.Has(RoleOption::CreateDb)) {
-			throw PermissionException("permission denied to create database");
-		}
+		optional_ptr<RoleEntry> owner;
 		if (!info.owner.empty()) {
-			info.permissions.owner = BindRole(RoleSpec(info.owner))->oid;
-			if (!role.CanSet(info.permissions.owner)) {
-				throw PermissionException("must be able to SET ROLE \"%s\"", RoleName(context, info.permissions.owner));
-			}
+			owner = BindRole(RoleSpec(info.owner));
+		}
+		Check<StatementRule::CreateDatabase>(role).Require();
+		if (owner) {
+			Check<AclMode::SetRole>(context, role, *owner).Require();
+			info.permissions.owner = owner->oid;
 		} else if (!role.IsSystem()) {
 			info.permissions.owner = role.role;
 		}
 		if (!info.tablespace.empty()) {
-			auto tablespace =
-			    entry_retriever.GetEntry(EntryLookupInfo(CatalogType::TABLESPACE_ENTRY, QualifiedName(info.tablespace)),
-			                             OnEntryNotFound::RETURN_NULL);
-			if (tablespace && !tablespace->internal) {
-				Require(context, role, *tablespace, AclMode::Create);
-			}
+			entry_retriever.GetEntry(AclMode::Create,
+			                         EntryLookupInfo(CatalogType::TABLESPACE_ENTRY, QualifiedName(info.tablespace)),
+			                         OnEntryNotFound::RETURN_NULL);
 		}
 		result.plan = make_uniq<LogicalCreate>(LogicalOperatorType::LOGICAL_CREATE_DATABASE, std::move(stmt.info));
 		break;
 	}
 	case CatalogType::FOREIGN_SERVER_ENTRY: {
 		auto &catalog = Catalog::GetCatalog(context, BindCatalog(stmt.info->GetQualifiedName().Catalog()));
-		auto database =
-		    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::DATABASE_ENTRY, QualifiedName(catalog.GetName())),
-		                      OnEntryNotFound::RETURN_NULL);
-		if (auto &role = CheckAs(); !role.IsSystem() && database) {
+		auto database = Catalog::GetEntry(
+		    NoCheck, context, EntryLookupInfo(CatalogType::DATABASE_ENTRY, QualifiedName(catalog.GetName())),
+		    OnEntryNotFound::RETURN_NULL);
+		if (!CheckAs().IsSystem() && database) {
 			entry_retriever.GetEntry(
+			    AclMode::Usage,
 			    EntryLookupInfo(CatalogType::FOREIGN_DATA_WRAPPER_ENTRY,
 			                    QualifiedName(catalog.GetName(), Identifier(),
-			                                  Identifier(stmt.info->Cast<CreateForeignServerInfo>().fdw_name)),
-			                    AclMode::Usage));
-			stmt.info->permissions.owner = role.role;
+			                                  Identifier(stmt.info->Cast<CreateForeignServerInfo>().fdw_name))));
+			stmt.info->permissions.owner = CreationOwner(*stmt.info, catalog);
 		}
 		properties.RegisterDBModify(catalog, context, DatabaseModificationType::CREATE_CATALOG_ENTRY);
 		result.plan =
@@ -1640,23 +1734,15 @@ BoundStatement Binder::Bind(CreateStatement &stmt) {
 		break;
 	}
 	case CatalogType::SUBSCRIPTION_ENTRY: {
+		Check<StatementRule::CreateSubscription>(CheckAs()).Require();
 		auto &catalog = Catalog::GetCatalog(context, BindCatalog(stmt.info->GetQualifiedName().Catalog()));
 		stmt.info->SetQualifiedName(
 		    QualifiedName(catalog.GetName(), Identifier(), stmt.info->GetQualifiedName().Name()));
 		if (auto &role = CheckAs(); !role.IsSystem()) {
-			if (!role.Has(RoleCapability::CreateSubscription)) {
-				throw PermissionException(
-				    unordered_map<string, string> {{"detail",
-				                                    "Only roles with privileges of the "
-				                                    "\"pg_create_subscription\" role may create subscriptions."}},
-				    "permission denied to create subscription");
-			}
-			if (auto database = Catalog::GetEntry(
-			        context, EntryLookupInfo(CatalogType::DATABASE_ENTRY, QualifiedName(catalog.GetName())),
-			        OnEntryNotFound::RETURN_NULL)) {
-				Require(context, role, *database, AclMode::Create);
-			}
-			stmt.info->permissions.owner = role.role;
+			entry_retriever.GetEntry(AclMode::Create,
+			                         EntryLookupInfo(CatalogType::DATABASE_ENTRY, QualifiedName(catalog.GetName())),
+			                         OnEntryNotFound::RETURN_NULL);
+			stmt.info->permissions.owner = CreationOwner(*stmt.info, catalog);
 			catalog.RequireSubscription(context, role, stmt.info->Cast<CreateSubscriptionInfo>());
 		}
 		properties.RegisterDBModify(catalog, context, DatabaseModificationType::CREATE_CATALOG_ENTRY);

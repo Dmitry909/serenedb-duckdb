@@ -29,11 +29,15 @@ enum class AclMode : uint64_t {
 	Set = 0x1000,
 	AlterSystem = 0x2000,
 	Maintain = 0x4000,
+	See = 0x100000000,
 	Own = 0x200000000,
 	Drop = 0x400000000,
 	Rename = 0x800000000,
-	Admin = 0x1000000000,
 	SetRole = 0x2000000000,
+	Any = 0x4000000000,
+	GrantOption = 0x8000000000,
+	Admin = 0x10000000000,
+	Member = 0x20000000000,
 };
 
 constexpr AclMode operator|(AclMode a, AclMode b) {
@@ -90,58 +94,64 @@ struct ObjectKind {
 	AclMode public_privileges;
 	idx_t pg_class;
 	bool shared;
+	bool routine;
+	AclMode read_all_data;
+	AclMode write_all_data;
+	AclMode maintain;
+	std::string_view noun;
 };
 
 constexpr ObjectKind MakeObjectKind(CatalogType type) {
 	switch (type) {
 	case CatalogType::TABLE_ENTRY:
+		return {CatalogType::TABLE_ENTRY, ObjectContainer::SCHEMA, AclMode::Insert | AclMode::Select | AclMode::Update | AclMode::Delete | AclMode::Truncate | AclMode::References | AclMode::Trigger | AclMode::Maintain, AclMode::NoRights, 1259, false, false, AclMode::Select, AclMode::Insert | AclMode::Update | AclMode::Delete, AclMode::Maintain, "table"};
 	case CatalogType::VIEW_ENTRY:
-		return {CatalogType::TABLE_ENTRY, ObjectContainer::SCHEMA, AclMode::Insert | AclMode::Select | AclMode::Update | AclMode::Delete | AclMode::Truncate | AclMode::References | AclMode::Trigger | AclMode::Maintain, AclMode::NoRights, 1259, false};
+		return {CatalogType::TABLE_ENTRY, ObjectContainer::SCHEMA, AclMode::Insert | AclMode::Select | AclMode::Update | AclMode::Delete | AclMode::Truncate | AclMode::References | AclMode::Trigger | AclMode::Maintain, AclMode::NoRights, 1259, false, false, AclMode::Select, AclMode::Insert | AclMode::Update | AclMode::Delete, AclMode::Maintain, "view"};
 	case CatalogType::SEQUENCE_ENTRY:
-		return {CatalogType::SEQUENCE_ENTRY, ObjectContainer::SCHEMA, AclMode::Select | AclMode::Update | AclMode::Usage, AclMode::NoRights, 1259, false};
+		return {CatalogType::SEQUENCE_ENTRY, ObjectContainer::SCHEMA, AclMode::Select | AclMode::Update | AclMode::Usage, AclMode::NoRights, 1259, false, false, AclMode::Select, AclMode::Insert | AclMode::Update | AclMode::Delete, AclMode::Maintain, "sequence"};
 	case CatalogType::INDEX_ENTRY:
-		return {CatalogType::INDEX_ENTRY, ObjectContainer::RELATION, AclMode::NoRights, AclMode::NoRights, 1259, false};
+		return {CatalogType::INDEX_ENTRY, ObjectContainer::RELATION, AclMode::NoRights, AclMode::NoRights, 1259, false, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "index"};
 	case CatalogType::TYPE_ENTRY:
-		return {CatalogType::TYPE_ENTRY, ObjectContainer::SCHEMA, AclMode::Usage, AclMode::Usage, 1247, false};
+		return {CatalogType::TYPE_ENTRY, ObjectContainer::SCHEMA, AclMode::Usage, AclMode::Usage, 1247, false, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "type"};
 	case CatalogType::MACRO_ENTRY:
+		return {CatalogType::MACRO_ENTRY, ObjectContainer::SCHEMA, AclMode::Execute, AclMode::Execute, 1255, false, true, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "function"};
 	case CatalogType::TABLE_MACRO_ENTRY:
-		return {CatalogType::MACRO_ENTRY, ObjectContainer::SCHEMA, AclMode::Execute, AclMode::Execute, 1255, false};
+		return {CatalogType::MACRO_ENTRY, ObjectContainer::SCHEMA, AclMode::Execute, AclMode::Execute, 1255, false, true, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "function"};
 	case CatalogType::TOKENIZER_ENTRY:
-		return {CatalogType::TOKENIZER_ENTRY, ObjectContainer::SCHEMA, AclMode::NoRights, AclMode::NoRights, 3600, false};
+		return {CatalogType::TOKENIZER_ENTRY, ObjectContainer::SCHEMA, AclMode::NoRights, AclMode::NoRights, 3600, false, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "text search dictionary"};
 	case CatalogType::SCHEMA_ENTRY:
-		return {CatalogType::SCHEMA_ENTRY, ObjectContainer::DATABASE, AclMode::Usage | AclMode::Create, AclMode::NoRights, 2615, false};
+		return {CatalogType::SCHEMA_ENTRY, ObjectContainer::DATABASE, AclMode::Usage | AclMode::Create, AclMode::NoRights, 2615, false, false, AclMode::Usage, AclMode::Usage, AclMode::NoRights, "schema"};
 	case CatalogType::FOREIGN_SERVER_ENTRY:
-		return {CatalogType::FOREIGN_SERVER_ENTRY, ObjectContainer::DATABASE, AclMode::Usage, AclMode::NoRights, 1417, false};
+		return {CatalogType::FOREIGN_SERVER_ENTRY, ObjectContainer::DATABASE, AclMode::Usage, AclMode::NoRights, 1417, false, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "foreign server"};
 	case CatalogType::SUBSCRIPTION_ENTRY:
-		return {CatalogType::SUBSCRIPTION_ENTRY, ObjectContainer::DATABASE, AclMode::NoRights, AclMode::NoRights, 6100, true};
+		return {CatalogType::SUBSCRIPTION_ENTRY, ObjectContainer::DATABASE, AclMode::NoRights, AclMode::NoRights, 6100, true, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "subscription"};
 	case CatalogType::DATABASE_ENTRY:
-		return {CatalogType::DATABASE_ENTRY, ObjectContainer::CLUSTER, AclMode::Create | AclMode::CreateTemp | AclMode::Connect, AclMode::CreateTemp | AclMode::Connect, 1262, true};
+		return {CatalogType::DATABASE_ENTRY, ObjectContainer::CLUSTER, AclMode::Create | AclMode::CreateTemp | AclMode::Connect, AclMode::CreateTemp | AclMode::Connect, 1262, true, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "database"};
 	case CatalogType::TABLESPACE_ENTRY:
-		return {CatalogType::TABLESPACE_ENTRY, ObjectContainer::CLUSTER, AclMode::Create, AclMode::NoRights, 1213, true};
+		return {CatalogType::TABLESPACE_ENTRY, ObjectContainer::CLUSTER, AclMode::Create, AclMode::NoRights, 1213, true, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "tablespace"};
 	case CatalogType::ROLE_ENTRY:
-		return {CatalogType::ROLE_ENTRY, ObjectContainer::CLUSTER, AclMode::NoRights, AclMode::NoRights, 1260, true};
+		return {CatalogType::ROLE_ENTRY, ObjectContainer::CLUSTER, AclMode::NoRights, AclMode::NoRights, 1260, true, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, ""};
 	case CatalogType::FOREIGN_DATA_WRAPPER_ENTRY:
-		return {CatalogType::FOREIGN_DATA_WRAPPER_ENTRY, ObjectContainer::DATABASE, AclMode::Usage, AclMode::NoRights, 2328, false};
-	case CatalogType::LANGUAGE_ENTRY:
-		return {CatalogType::LANGUAGE_ENTRY, ObjectContainer::DATABASE, AclMode::Usage, AclMode::Usage, 2612, false};
-	case CatalogType::PARAMETER_ENTRY:
-		return {CatalogType::PARAMETER_ENTRY, ObjectContainer::CLUSTER, AclMode::Set | AclMode::AlterSystem, AclMode::NoRights, 0, false};
+		return {CatalogType::FOREIGN_DATA_WRAPPER_ENTRY, ObjectContainer::DATABASE, AclMode::Usage, AclMode::NoRights, 2328, false, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "foreign-data wrapper"};
 	case CatalogType::JOB_ENTRY:
-		return {CatalogType::JOB_ENTRY, ObjectContainer::SCHEMA, AclMode::NoRights, AclMode::NoRights, 0, false};
-	case CatalogType::DB_ROLE_SETTING_ENTRY:
-		return {CatalogType::DB_ROLE_SETTING_ENTRY, ObjectContainer::CLUSTER, AclMode::NoRights, AclMode::NoRights, 0, false};
+		return {CatalogType::JOB_ENTRY, ObjectContainer::SCHEMA, AclMode::NoRights, AclMode::NoRights, 0, false, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, ""};
+	case CatalogType::TABLE_FUNCTION_ENTRY:
+		return {CatalogType::TABLE_FUNCTION_ENTRY, ObjectContainer::NONE, AclMode::NoRights, AclMode::NoRights, 0, false, true, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "function"};
+	case CatalogType::SCALAR_FUNCTION_ENTRY:
+		return {CatalogType::SCALAR_FUNCTION_ENTRY, ObjectContainer::NONE, AclMode::NoRights, AclMode::NoRights, 0, false, true, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "function"};
+	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
+		return {CatalogType::AGGREGATE_FUNCTION_ENTRY, ObjectContainer::NONE, AclMode::NoRights, AclMode::NoRights, 0, false, true, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "aggregate"};
+	case CatalogType::PRAGMA_FUNCTION_ENTRY:
+		return {CatalogType::PRAGMA_FUNCTION_ENTRY, ObjectContainer::NONE, AclMode::NoRights, AclMode::NoRights, 0, false, true, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "function"};
+	case CatalogType::WINDOW_FUNCTION_ENTRY:
+		return {CatalogType::WINDOW_FUNCTION_ENTRY, ObjectContainer::NONE, AclMode::NoRights, AclMode::NoRights, 0, false, true, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, "function"};
 	case CatalogType::INVALID:
 	case CatalogType::PREPARED_STATEMENT:
 	case CatalogType::COLLATION_ENTRY:
 	case CatalogType::COORDINATE_SYSTEM_ENTRY:
 	case CatalogType::TRIGGER_ENTRY:
 	case CatalogType::REPLICATION_ORIGIN_ENTRY:
-	case CatalogType::TABLE_FUNCTION_ENTRY:
-	case CatalogType::SCALAR_FUNCTION_ENTRY:
-	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
-	case CatalogType::PRAGMA_FUNCTION_ENTRY:
 	case CatalogType::COPY_FUNCTION_ENTRY:
-	case CatalogType::WINDOW_FUNCTION_ENTRY:
 	case CatalogType::DELETED_ENTRY:
 	case CatalogType::RENAMED_ENTRY:
 	case CatalogType::SECRET_ENTRY:
@@ -150,8 +160,10 @@ constexpr ObjectKind MakeObjectKind(CatalogType type) {
 	case CatalogType::DEPENDENCY_ENTRY:
 		break;
 	}
-	return {type, ObjectContainer::NONE, AclMode::NoRights, AclMode::NoRights, 0, false};
+	return {type, ObjectContainer::NONE, AclMode::NoRights, AclMode::NoRights, 0, false, false, AclMode::NoRights, AclMode::NoRights, AclMode::NoRights, {}};
 }
+
+inline constexpr CatalogType RELATION_KINDS[] = {CatalogType::TABLE_ENTRY, CatalogType::VIEW_ENTRY, CatalogType::SEQUENCE_ENTRY, CatalogType::INDEX_ENTRY};
 
 inline constexpr auto OBJECT_KINDS = [] {
 	std::array<ObjectKind, std::numeric_limits<std::underlying_type_t<CatalogType>>::max() + 1> kinds {};
@@ -169,68 +181,6 @@ constexpr bool IsCatalogLevel(CatalogType type) {
 	const auto container = ObjectKindOf(type).container;
 	return type != CatalogType::SCHEMA_ENTRY && (container == ObjectContainer::CLUSTER || container == ObjectContainer::DATABASE);
 }
-
-constexpr std::string_view ObjectNoun(CatalogType type) {
-	switch (type) {
-	case CatalogType::TABLE_ENTRY:
-		return "table";
-	case CatalogType::VIEW_ENTRY:
-		return "view";
-	case CatalogType::SEQUENCE_ENTRY:
-		return "sequence";
-	case CatalogType::INDEX_ENTRY:
-		return "index";
-	case CatalogType::TYPE_ENTRY:
-		return "type";
-	case CatalogType::MACRO_ENTRY:
-	case CatalogType::TABLE_MACRO_ENTRY:
-	case CatalogType::TABLE_FUNCTION_ENTRY:
-	case CatalogType::SCALAR_FUNCTION_ENTRY:
-	case CatalogType::PRAGMA_FUNCTION_ENTRY:
-	case CatalogType::WINDOW_FUNCTION_ENTRY:
-		return "function";
-	case CatalogType::TOKENIZER_ENTRY:
-		return "text search dictionary";
-	case CatalogType::SCHEMA_ENTRY:
-		return "schema";
-	case CatalogType::FOREIGN_SERVER_ENTRY:
-		return "foreign server";
-	case CatalogType::SUBSCRIPTION_ENTRY:
-		return "subscription";
-	case CatalogType::DATABASE_ENTRY:
-		return "database";
-	case CatalogType::TABLESPACE_ENTRY:
-		return "tablespace";
-	case CatalogType::FOREIGN_DATA_WRAPPER_ENTRY:
-		return "foreign-data wrapper";
-	case CatalogType::LANGUAGE_ENTRY:
-		return "language";
-	case CatalogType::PARAMETER_ENTRY:
-		return "parameter";
-	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
-		return "aggregate";
-	case CatalogType::ROLE_ENTRY:
-	case CatalogType::JOB_ENTRY:
-	case CatalogType::DB_ROLE_SETTING_ENTRY:
-	case CatalogType::INVALID:
-	case CatalogType::PREPARED_STATEMENT:
-	case CatalogType::COLLATION_ENTRY:
-	case CatalogType::COORDINATE_SYSTEM_ENTRY:
-	case CatalogType::TRIGGER_ENTRY:
-	case CatalogType::REPLICATION_ORIGIN_ENTRY:
-	case CatalogType::COPY_FUNCTION_ENTRY:
-	case CatalogType::DELETED_ENTRY:
-	case CatalogType::RENAMED_ENTRY:
-	case CatalogType::SECRET_ENTRY:
-	case CatalogType::SECRET_TYPE_ENTRY:
-	case CatalogType::SECRET_FUNCTION_ENTRY:
-	case CatalogType::DEPENDENCY_ENTRY:
-		break;
-	}
-	return {};
-}
-
-inline constexpr std::string_view PROCEDURE_NOUN = "procedure";
 
 } // namespace duckdb
 // clang-format on

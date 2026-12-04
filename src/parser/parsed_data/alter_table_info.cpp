@@ -118,11 +118,7 @@ unique_ptr<AlterInfo> SetCommentInfo::Copy() const {
 	auto result =
 	    make_uniq<SetCommentInfo>(entry_catalog_type, GetQualifiedName().Catalog(), GetQualifiedName().Schema(),
 	                              GetQualifiedName().Name(), comment_value, if_not_found);
-	result->overload_oid = overload_oid;
-	result->func_parameters = func_parameters;
-	result->has_func_args = has_func_args;
-	result->include_functions = include_functions;
-	result->include_procedures = include_procedures;
+	static_cast<RoutineReference &>(*result) = *this;
 	return std::move(result);
 }
 
@@ -162,11 +158,7 @@ CatalogType SetSchemaInfo::GetCatalogType() const {
 
 unique_ptr<AlterInfo> SetSchemaInfo::Copy() const {
 	auto result = make_uniq<SetSchemaInfo>(entry_catalog_type, GetAlterEntryData(), new_schema);
-	result->overload_oid = overload_oid;
-	result->func_parameters = func_parameters;
-	result->has_func_args = has_func_args;
-	result->include_functions = include_functions;
-	result->include_procedures = include_procedures;
+	static_cast<RoutineReference &>(*result) = *this;
 	return std::move(result);
 }
 
@@ -216,6 +208,8 @@ unique_ptr<AlterInfo> AlterPermissionsInfo::Copy() const {
 	result->granted_by = granted_by;
 	result->grantors = grantors;
 	result->best_grantor = best_grantor;
+	result->inheriting_roles = inheriting_roles;
+	result->inherited_roles = inherited_roles;
 	result->revoke = revoke;
 	result->with_grant_option = with_grant_option;
 	result->option_only = option_only;
@@ -225,12 +219,8 @@ unique_ptr<AlterInfo> AlterPermissionsInfo::Copy() const {
 	result->default_scope = default_scope;
 	result->default_acl_oid = default_acl_oid;
 	result->all_in_schema = all_in_schema;
-	result->include_functions = include_functions;
-	result->include_procedures = include_procedures;
+	static_cast<RoutineReference &>(*result) = *this;
 	result->drop_owned_role_id = drop_owned_role_id;
-	result->overload_oid = overload_oid;
-	result->func_parameters = func_parameters;
-	result->has_func_args = has_func_args;
 	result->objects = objects;
 	result->grantees = grantees;
 	result->grantee_ids = grantee_ids;
@@ -268,9 +258,6 @@ static string GrantObjectsToSQL(CatalogType type, bool include_functions, bool i
 
 static string PermissionsTargetToSQL(const AlterPermissionsInfo &info, const QualifiedName &name,
                                      const vector<LogicalType> &func_parameters, bool has_func_args) {
-	if (info.entry_catalog_type == CatalogType::PARAMETER_ENTRY) {
-		return Settings::ConfigNameToSQL(name.Name().GetIdentifierName());
-	}
 	if (info.all_in_schema) {
 		return name.ToString();
 	}
@@ -299,7 +286,9 @@ string AlterPermissionsInfo::ToString() const {
 	}
 	auto targets = StringUtil::Join(objects_sql, ", ");
 	if (!new_owner.empty()) {
-		return "ALTER " + TargetKeywordToSQL(*this) + " " + targets + " OWNER TO " + new_owner.ToString() + ";";
+		return "ALTER " + TargetKeywordToSQL(*this) +
+		       (if_not_found == OnEntryNotFound::RETURN_NULL ? " IF EXISTS " : " ") + targets + " OWNER TO " +
+		       new_owner.ToString() + ";";
 	}
 	string result;
 	if (default_objtype != CatalogType::INVALID) {
@@ -407,6 +396,7 @@ unique_ptr<AlterInfo> AlterRoleInfo::Copy() const {
 	result->set_option = set_option;
 	result->grant_role_id = grant_role_id;
 	result->grantor_id = grantor_id;
+	result->grantor_specific = grantor_specific;
 	result->granted_by = granted_by;
 	result->cascade = cascade;
 	result->alter_group = alter_group;
@@ -489,8 +479,7 @@ AlterDatabaseSettingsInfo::AlterDatabaseSettingsInfo() : AlterInfo(AlterType::AL
 }
 
 CatalogType AlterDatabaseSettingsInfo::GetCatalogType() const {
-	return set_connection_limit || set_allow_connections ? CatalogType::DATABASE_ENTRY
-	                                                     : CatalogType::DB_ROLE_SETTING_ENTRY;
+	return CatalogType::DATABASE_ENTRY;
 }
 
 unique_ptr<AlterInfo> AlterDatabaseSettingsInfo::Copy() const {
@@ -499,7 +488,6 @@ unique_ptr<AlterInfo> AlterDatabaseSettingsInfo::Copy() const {
 	result->if_not_found = if_not_found;
 	result->role = role;
 	result->role_id = role_id;
-	result->database_id = database_id;
 	result->all_roles = all_roles;
 	result->reset_all_config = reset_all_config;
 	result->reset_config = reset_config;
@@ -514,9 +502,6 @@ unique_ptr<AlterInfo> AlterDatabaseSettingsInfo::Copy() const {
 string AlterDatabaseSettingsInfo::ToString() const {
 	auto database = SQLIdentifier::ToString(GetQualifiedName().Name());
 	auto config = ConfigClauseToSQL(set_config, reset_config, reset_all_config);
-	if (all_roles && GetQualifiedName().Name().empty()) {
-		return "ALTER ROLE ALL" + config + ";";
-	}
 	if (all_roles) {
 		return "ALTER ROLE ALL IN DATABASE " + database + config + ";";
 	}
@@ -536,46 +521,31 @@ string AlterDatabaseSettingsInfo::ToString() const {
 	return "ALTER DATABASE " + database + options + ";";
 }
 
-ReassignOwnedInfo::ReassignOwnedInfo() : AlterInfo(AlterType::REASSIGN_OWNED) {
+AlterOwnedInfo::AlterOwnedInfo() : AlterInfo(AlterType::ALTER_OWNED) {
 }
 
-CatalogType ReassignOwnedInfo::GetCatalogType() const {
+CatalogType AlterOwnedInfo::GetCatalogType() const {
 	return CatalogType::INVALID;
 }
 
-unique_ptr<AlterInfo> ReassignOwnedInfo::Copy() const {
-	auto result = make_uniq<ReassignOwnedInfo>();
+unique_ptr<AlterInfo> AlterOwnedInfo::Copy() const {
+	auto result = make_uniq<AlterOwnedInfo>();
 	result->SetQualifiedName(GetQualifiedName());
 	result->roles = roles;
 	result->new_owner = new_owner;
-	result->role_ids = role_ids;
-	result->new_owner_id = new_owner_id;
-	return std::move(result);
-}
-
-string ReassignOwnedInfo::ToString() const {
-	return "REASSIGN OWNED BY " + RoleSpec::ToString(roles) + " TO " + new_owner.ToString() + ";";
-}
-
-DropOwnedInfo::DropOwnedInfo() : AlterInfo(AlterType::DROP_OWNED) {
-}
-
-CatalogType DropOwnedInfo::GetCatalogType() const {
-	return CatalogType::INVALID;
-}
-
-unique_ptr<AlterInfo> DropOwnedInfo::Copy() const {
-	auto result = make_uniq<DropOwnedInfo>();
-	result->SetQualifiedName(GetQualifiedName());
-	result->roles = roles;
 	result->cascade = cascade;
 	result->role_ids = role_ids;
+	result->new_owner_id = new_owner_id;
 	result->grantors = grantors;
+	result->objects = objects;
 	return std::move(result);
 }
 
-string DropOwnedInfo::ToString() const {
-	return "DROP OWNED BY " + RoleSpec::ToString(roles) + (cascade ? " CASCADE;" : ";");
+string AlterOwnedInfo::ToString() const {
+	if (new_owner.empty()) {
+		return "DROP OWNED BY " + RoleSpec::ToString(roles) + (cascade ? " CASCADE;" : ";");
+	}
+	return "REASSIGN OWNED BY " + RoleSpec::ToString(roles) + " TO " + new_owner.ToString() + ";";
 }
 
 //===--------------------------------------------------------------------===//

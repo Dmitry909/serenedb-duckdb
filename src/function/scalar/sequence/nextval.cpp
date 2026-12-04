@@ -50,7 +50,7 @@ struct SetValValueOperator {
 SequenceCatalogEntry &BindSequence(Binder &binder, const QualifiedName &name) {
 	// resolve the (possibly nested) catalog/schema qualification and fetch the sequence from the catalog
 	EntryLookupInfo sequence_lookup(CatalogType::SEQUENCE_ENTRY, Binder::BindTableName(binder.EntryRetriever(), name));
-	return binder.EntryRetriever().GetEntry(sequence_lookup)->Cast<SequenceCatalogEntry>();
+	return binder.EntryRetriever().GetEntry(AclMode::NoRights, sequence_lookup)->Cast<SequenceCatalogEntry>();
 }
 
 SequenceCatalogEntry &BindSequenceFromContext(ClientContext &context, const QualifiedName &name) {
@@ -88,10 +88,7 @@ unique_ptr<FunctionLocalState> NextValLocalFunction(ExpressionState &state, cons
 	auto &context = state.GetContext();
 	auto &info = bind_data->Cast<NextvalBindData>();
 	auto &sequence = info.sequence;
-	const auto role = context.CallerAccess(expr.CallerRole());
-	if (!IsUnowned(sequence) && !role.CanAny(CatalogType::SEQUENCE_ENTRY, sequence.permissions, OP::MODES)) {
-		ThrowPermissionDenied(sequence);
-	}
+	Check<OP::MODES | AclMode::Any>(context, Role(context, expr.BoundRole()), sequence).Require();
 	optional_ptr<DuckTransaction> transaction;
 	if (sequence.catalog.IsDuckCatalog()) {
 		transaction = DuckTransaction::Get(context, sequence.catalog);

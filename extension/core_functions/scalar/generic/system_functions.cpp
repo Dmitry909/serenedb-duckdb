@@ -37,7 +37,7 @@ bool VisitUsableSearchPath(ClientContext &context, const CatalogSearchPath &sear
 		searched_current_catalog = true;
 		auto schema_entry =
 		    Catalog::GetSchema(context, entry.GetCatalog(), entry.GetSchema(), OnEntryNotFound::RETURN_NULL);
-		if (schema_entry && CanUseSchema(role, *schema_entry) && !visit(entry.GetSchema())) {
+		if (schema_entry && Check<AclMode::Usage>(context, role, *schema_entry) && !visit(entry.GetSchema())) {
 			break;
 		}
 	}
@@ -46,62 +46,6 @@ bool VisitUsableSearchPath(ClientContext &context, const CatalogSearchPath &sear
 
 const CatalogSearchPath &SearchPathOf(ClientContext &context, const shared_ptr<CatalogSearchPath> &function_path) {
 	return function_path ? *function_path : *ClientData::Get(context).catalog_search_path;
-}
-
-struct CurrentSchemaBindData : public FunctionData {
-	explicit CurrentSchemaBindData(shared_ptr<CatalogSearchPath> function_path_p)
-	    : function_path(std::move(function_path_p)) {
-	}
-
-	shared_ptr<CatalogSearchPath> function_path;
-
-public:
-	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<CurrentSchemaBindData>(function_path);
-	}
-	bool Equals(const FunctionData &other_p) const override {
-		return function_path == other_p.Cast<CurrentSchemaBindData>().function_path;
-	}
-};
-
-unique_ptr<FunctionData> CurrentSchemaBind(BindScalarFunctionInput &input) {
-	return make_uniq<CurrentSchemaBindData>(input.HasBinder() ? input.GetBinder().EntryRetriever().FunctionSearchPath()
-	                                                          : nullptr);
-}
-
-// current_schema
-// PG-compliant: returns the first schema in the search path that actually
-// exists, or NULL if none of them do.
-void CurrentSchemaFunction(DataChunk &input, ExpressionState &state, Vector &result) {
-	auto &context = state.GetContext();
-	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
-	auto &search_path = SearchPathOf(context, func_expr.BindInfo()->Cast<CurrentSchemaBindData>().function_path);
-	auto current_catalog = DatabaseManager::GetDefaultDatabase(context);
-	bool found = false;
-	const bool searched_current_catalog = VisitUsableSearchPath(
-	    context, search_path, context.CallerAccess(func_expr.CallerRole()), [&](const Identifier &schema) {
-		    result.Reference(Value(schema), count_t(input.size()));
-		    found = true;
-		    return false;
-	    });
-	if (found) {
-		return;
-	}
-	// Only when the search path names no schema in the current catalog at all -- an
-	// embedded DuckDB rather than a serened session, which always sets one. A search
-	// path that DOES name one which happens not to exist must still report NULL, as
-	// PostgreSQL does (`SET search_path = nonexistent` -> current_schema() IS NULL),
-	// so the fallback must not swallow that case.
-	if (!searched_current_catalog) {
-		auto default_schema = search_path.GetDefaultSchema(context, current_catalog);
-		if (default_schema &&
-		    Catalog::GetSchema(context, current_catalog, *default_schema, OnEntryNotFound::RETURN_NULL)) {
-			result.Reference(Value(*default_schema), count_t(input.size()));
-			return;
-		}
-	}
-	result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	ConstantVector::SetNull(result, true);
 }
 
 // current_database
@@ -172,12 +116,10 @@ unique_ptr<FunctionData> CurrentSchemasBind(BindScalarFunctionInput &input) {
 				schema_list.emplace_back("pg_catalog");
 			}
 		}
-		VisitUsableSearchPath(context, search_path,
-		                      input.HasBinder() ? input.GetBinder().CurrentRole() : context.CurrentRole(),
-		                      [&](const Identifier &schema) {
-			                      schema_list.emplace_back(schema);
-			                      return true;
-		                      });
+		VisitUsableSearchPath(context, search_path, input.Role(), [&](const Identifier &schema) {
+			schema_list.emplace_back(schema);
+			return true;
+		});
 		result_val = Value::LIST(LogicalType::VARCHAR, schema_list);
 	}
 	return make_uniq<CurrentSchemasBindData>(std::move(result_val));
@@ -188,6 +130,27 @@ void CurrentSchemasFunction(DataChunk &input, ExpressionState &state, Vector &re
 	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 	auto &info = func_expr.BindInfo()->Cast<CurrentSchemasBindData>();
 	result.Reference(info.result, count_t(input.size()));
+}
+
+unique_ptr<FunctionData> CurrentSchemaBind(BindScalarFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &search_path =
+	    SearchPathOf(context, input.HasBinder() ? input.GetBinder().EntryRetriever().FunctionSearchPath() : nullptr);
+	Value schema(LogicalType::VARCHAR);
+	const bool searched_current_catalog =
+	    VisitUsableSearchPath(context, search_path, input.Role(), [&](const Identifier &name) {
+		    schema = Value(name);
+		    return false;
+	    });
+	if (schema.IsNull() && !searched_current_catalog) {
+		auto current_catalog = DatabaseManager::GetDefaultDatabase(context);
+		auto default_schema = search_path.GetDefaultSchema(context, current_catalog);
+		if (default_schema &&
+		    Catalog::GetSchema(NoCheck, context, current_catalog, *default_schema, OnEntryNotFound::RETURN_NULL)) {
+			schema = Value(*default_schema);
+		}
+	}
+	return make_uniq<CurrentSchemasBindData>(std::move(schema));
 }
 
 // in_search_path
@@ -226,7 +189,7 @@ ScalarFunction CurrentQueryFun::GetFunction() {
 }
 
 ScalarFunction CurrentSchemaFun::GetFunction() {
-	ScalarFunction current_schema({}, LogicalType::VARCHAR, CurrentSchemaFunction, CurrentSchemaBind);
+	ScalarFunction current_schema({}, LogicalType::VARCHAR, CurrentSchemasFunction, CurrentSchemaBind);
 	current_schema.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	return current_schema;
 }

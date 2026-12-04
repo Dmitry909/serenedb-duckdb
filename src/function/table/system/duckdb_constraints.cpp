@@ -104,13 +104,13 @@ unique_ptr<GlobalTableFunctionState> DuckDBConstraintsInit(ClientContext &contex
 
 	// scan all the schemas for tables and collect them
 	auto &bind_data = input.bind_data->Cast<DuckDBSystemIncludeHiddenBindData>();
-	const auto role = context.CallerAccess(input.caller_role);
-	auto schemas = Catalog::GetAllSchemas(context, role, bind_data.include_hidden, bind_data.DatabaseFilter(context));
+	CatalogEntryRetriever retriever(NoCheck, context);
+	auto schemas = Catalog::GetAllSchemas(retriever, bind_data.include_hidden, bind_data.DatabaseFilter(context));
 
 	for (auto &schema : schemas) {
 		vector<unique_ptr<ConstraintEntry>> entries;
 
-		Catalog::ScanListedEntries(context, role, schema.get(), CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+		Catalog::ScanListedEntries(retriever, schema.get(), CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
 			if (entry.type == CatalogType::TABLE_ENTRY) {
 				entries.push_back(make_uniq<ConstraintEntry>(context, entry.Cast<TableCatalogEntry>()));
 			}
@@ -358,6 +358,7 @@ void DuckDBConstraintsFun::RegisterFunction(BuiltinFunctions &set) {
 	                 DuckDBConstraintsInit);
 	fn.pushdown_complex_filter = DuckDBSystemIncludeHiddenBindData::PushdownDatabaseFilters;
 	fn.GetSignature().AddKeywordOnly("include_hidden", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	fn.required_capability = RoleCapability::Superuser;
 	set.AddFunction(fn);
 }
 

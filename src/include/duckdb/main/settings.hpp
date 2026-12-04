@@ -102,6 +102,8 @@ struct Settings {
 		const auto separator = entry.find('=');
 		return separator == std::string_view::npos ? std::string_view() : entry.substr(separator + 1);
 	}
+	DUCKDB_API static void ApplyConfigChange(vector<string> &config, const vector<string> &set_config,
+	                                         const vector<string> &reset_config, bool reset_all_config);
 	DUCKDB_API static string ConfigNameToSQL(std::string_view name);
 	DUCKDB_API static string ConfigToSQL(std::string_view entry);
 	DUCKDB_API static Identifier PathName(const vector<Identifier> &path);
@@ -110,10 +112,9 @@ struct Settings {
 	DUCKDB_API static bool IsCustomName(const Identifier &name);
 	DUCKDB_API static optional<SettingAccess> GetAccess(ClientContext &context, const Identifier &name);
 	DUCKDB_API static void CheckValue(ClientContext &context, const Identifier &name, const Value &value);
-	DUCKDB_API static bool MayChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
-	                                 const SettingAccess &access, SetScope scope);
-	DUCKDB_API static void CheckChange(ClientContext &context, const RoleAccess &role, const Identifier &name,
-	                                   const SettingAccess &access, SetScope scope);
+	DUCKDB_API static bool MayChange(const RoleAccess &role, const SettingAccess &access, SetScope scope);
+	DUCKDB_API static void CheckChange(const RoleAccess &role, const Identifier &name, const SettingAccess &access,
+	                                   SetScope scope);
 	DUCKDB_API static bool CanRead(const RoleAccess &role, const SettingAccess &access);
 	DUCKDB_API static void CheckRead(ClientContext &context, const Identifier &name, const RoleAccess &role);
 	DUCKDB_API static bool IsVisible(ClientContext &context, const RoleAccess &role, const Identifier &name);

@@ -32,8 +32,8 @@ FunctionBinder::FunctionBinder(Binder &binder_p) : binder(&binder_p), context(bi
 static void Execute(optional_ptr<Binder> binder, ClientContext &context, const CatalogEntry &function) {
 	if (binder) {
 		binder->Execute(function);
-	} else if (!Allowed(context.CurrentRole(), function, AclMode::Execute)) {
-		ThrowPermissionDenied(function);
+	} else {
+		Check<AclMode::Execute>(context, Role(context), function).Require();
 	}
 }
 
@@ -984,8 +984,8 @@ void FunctionBinder::CastToFunctionArguments(BoundSimpleFunction &function, vect
 		// except for one special case: if the function accepts ANY argument
 		// in that case we don't add a cast
 		if (cast_result == LogicalTypeComparisonResult::DIFFERENT_TYPES) {
-			children[i] = BoundCastExpression::AddCastToType(context, std::move(children[i]), target_type, false,
-			                                                 binder ? binder->CallerRole() : optional_idx());
+			children[i] = binder ? BoundCastExpression::AddCastToType(*binder, std::move(children[i]), target_type)
+			                     : BoundCastExpression::AddCastToType(context, std::move(children[i]), target_type);
 		}
 	}
 }
@@ -1743,8 +1743,9 @@ unique_ptr<Expression> FunctionBinder::BindScalarFunction(shared_ptr<const Scala
 
 	auto result_func = make_uniq<BoundFunctionExpression>(std::move(bound_function), std::move(children),
 	                                                      std::move(bind_info), is_operator);
-	if (auto caller = binder ? binder : this->binder) {
-		result_func->SetCallerRole(caller->CallerRole());
+	if (binder) {
+		result_func->BoundRoleMutable() = binder->BoundRole();
+		result_func->BoundSearchPathMutable() = binder->BoundSearchPath();
 	}
 
 	if (binder && result_func->Function().GetStability() == FunctionStability::CONSISTENT_WITHIN_QUERY) {

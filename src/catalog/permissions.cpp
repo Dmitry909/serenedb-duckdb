@@ -1,49 +1,42 @@
 #include "duckdb/catalog/permissions.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/database_entry.hpp"
 #include "duckdb/catalog/catalog_entry/function_entry.hpp"
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/pragma_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/role_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/column_acls.hpp"
-#include "duckdb/catalog/default/default_schemas.hpp"
 #include "duckdb/catalog/schema_info.hpp"
-#include "duckdb/common/case_insensitive_map.hpp"
-#include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/types/timestamp.hpp"
-#include "duckdb/common/types/value.hpp"
-#include "duckdb/common/sql_identifier.hpp"
-#include "duckdb/parser/column_list.hpp"
-#include "duckdb/parser/parsed_data/create_info.hpp"
-#include "duckdb/parser/parsed_data/create_subscription_info.hpp"
-#include "duckdb/storage/storage_info.hpp"
-#include "duckdb/storage/storage_manager.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 
 #include <absl/algorithm/container.h>
 
 namespace duckdb {
 
-bool IsUnowned(const CatalogEntry &entry) {
-	return entry.permissions.owner == 0 || (!entry.internal && entry.ParentCatalog().GetAttached().IsReadOnly());
-}
-
-bool CanUseSchema(const RoleAccess &role, const CatalogEntry &schema) {
-	return role.is_superuser || schema.internal || IsUnowned(schema) ||
-	       role.Can(CatalogType::SCHEMA_ENTRY, schema.permissions, AclMode::Usage);
+const Permissions &PermissionsOf(const PrivilegeTarget &target) {
+	static const Permissions UNOWNED {.acl = {{.grantee = ACL_ID_PUBLIC, .privs = ACL_GRANTABLE & ~AclMode::Create}}};
+	if (!target.entry) {
+		return target.permissions;
+	}
+	auto &entry = *target.entry;
+	const bool unowned = entry.permissions.owner == 0 ||
+	                     (!entry.internal &&
+	                      (target.schema ? target.schema->unowned : entry.ParentCatalog().GetAttached().IsReadOnly()));
+	if (unowned && !(entry.type == CatalogType::VIEW_ENTRY && entry.ParentCatalog().IsSystemCatalog())) {
+		return UNOWNED;
+	}
+	return target.permissions;
 }
 
 static optional_ptr<CatalogEntry> SystemEntry(ClientContext &context, CatalogType type, const Identifier &name) {
@@ -70,36 +63,7 @@ static optional_ptr<CatalogEntry> ServerOf(ClientContext &context, AttachedDatab
 	return nullptr;
 }
 
-static bool CanConnect(ClientContext &context, const RoleAccess &role, const Identifier &name,
-                       optional_ptr<CatalogEntry> database) {
-	return !database || name.GetIdentifierName() == ClientData::Get(context).default_database.GetIdentifierName() ||
-	       role.Can(CatalogType::DATABASE_ENTRY, database->permissions, AclMode::Connect);
-}
-
-bool DatabaseVisible(ClientContext &context, const RoleAccess &role, AttachedDatabase &database) {
-	if (role.is_superuser || database.IsSystem() || database.IsTemporary()) {
-		return true;
-	}
-	if (!database.IsReadOnly()) {
-		if (auto entry = SystemEntry(context, CatalogType::DATABASE_ENTRY, database.GetName())) {
-			return CanConnect(context, role, database.GetName(), entry);
-		}
-	}
-	auto server = ServerOf(context, database);
-	return server && role.Can(CatalogType::FOREIGN_SERVER_ENTRY, server->permissions, AclMode::Usage);
-}
-
-static bool HoldsAny(const RoleAccess &role, const ObjectKind &kind, const Permissions &permissions) {
-	if (role.MemberOf(permissions.owner)) {
-		return true;
-	}
-	if (permissions.UsesDefaultAcl() && role.capabilities == RoleCapability::None) {
-		return (kind.public_privileges & kind.privileges) != AclMode::NoRights;
-	}
-	return role.CanAny(kind.acl_class, permissions, kind.privileges);
-}
-
-static optional_ptr<CatalogEntry> ContainingSchema(ClientContext &context, CatalogEntry &entry) {
+static optional_ptr<CatalogEntry> ContainingSchema(ClientContext &context, const CatalogEntry &entry) {
 	if (!entry.ParentSchemaOid()) {
 		return nullptr;
 	}
@@ -107,446 +71,582 @@ static optional_ptr<CatalogEntry> ContainingSchema(ClientContext &context, Catal
 		return entry.ParentSchema(context);
 	}
 	auto &parent = *entry.Cast<SchemaCatalogEntry>().GetSchemaInfo()->parent;
-	return parent.versions->GetVisible(entry.ParentCatalog().GetCatalogTransaction(context).view);
+	auto &catalog = Catalog::GetCatalog(context, entry.ParentCatalog().GetName());
+	return parent.versions->GetVisible(catalog.GetCatalogTransaction(context).view);
 }
 
-bool EntryVisible(ClientContext &context, const RoleAccess &role, CatalogEntry &entry) {
-	if (role.is_superuser) {
+static bool VisitHolders(const ObjectKind &kind, const Permissions &permissions, absl::FunctionRef<bool(idx_t)> visit) {
+	if (visit(permissions.owner)) {
 		return true;
 	}
-	if (entry.type == CatalogType::DATABASE_ENTRY) {
-		return CanConnect(context, role, entry.name, SystemEntry(context, CatalogType::DATABASE_ENTRY, entry.name));
+	if (permissions.UsesDefaultAcl()) {
+		return (kind.public_privileges & kind.privileges) != AclMode::NoRights && visit(ACL_ID_PUBLIC);
 	}
-	if (entry.internal || IsUnowned(entry)) {
-		return true;
-	}
-	if (auto schema = ContainingSchema(context, entry)) {
-		if (!EntryVisible(context, role, *schema)) {
-			return false;
-		}
-		if (role.MemberOf(schema->permissions.owner)) {
-			return true;
-		}
-	}
-	const auto kind = ObjectKindOf(entry.type);
+	return absl::c_any_of(permissions.acl, [&](const AclItem &item) {
+		return (item.privs & kind.privileges) != AclMode::NoRights && visit(item.grantee);
+	});
+}
+
+static bool VisitSeers(const CatalogEntry &entry, absl::FunctionRef<bool(idx_t)> visit) {
+	const auto &kind = ObjectKindOf(entry.type);
+	const auto holders = [&](const Permissions &permissions) {
+		return VisitHolders(kind, permissions, visit);
+	};
 	switch (entry.type) {
 	case CatalogType::SCHEMA_ENTRY:
 	case CatalogType::SEQUENCE_ENTRY:
 	case CatalogType::TYPE_ENTRY:
 	case CatalogType::JOB_ENTRY:
 	case CatalogType::FOREIGN_SERVER_ENTRY:
-		return HoldsAny(role, kind, entry.permissions);
+		return holders(entry.permissions);
 	case CatalogType::SUBSCRIPTION_ENTRY:
-		return role.MemberOf(entry.permissions.owner);
+		return visit(entry.permissions.owner);
 	case CatalogType::TABLE_ENTRY:
 	case CatalogType::VIEW_ENTRY:
-		return HoldsAny(role, kind, entry.permissions) ||
+		return holders(entry.permissions) ||
 		       AnyColumnAcl(entry.Cast<StandardEntry>(), [&](std::span<const AclItem> acl) {
-			       return !acl.empty() && (role.HeldModes(acl) & ACL_COLUMN_PRIVILEGES) != AclMode::NoRights;
+			       return absl::c_any_of(acl, [&](const AclItem &item) {
+				       return (item.privs & ACL_COLUMN_PRIVILEGES) != AclMode::NoRights && visit(item.grantee);
+			       });
 		       });
 	case CatalogType::MACRO_ENTRY:
 	case CatalogType::TABLE_MACRO_ENTRY: {
 		auto &macro = entry.Cast<MacroCatalogEntry>();
 		return absl::c_any_of(macro.macros, [&](const unique_ptr<MacroFunction> &overload) {
-			return HoldsAny(role, kind, macro.OverloadPermissions(*overload));
+			return holders(macro.OverloadPermissions(*overload));
 		});
-	}
-	case CatalogType::INDEX_ENTRY: {
-		auto &index = entry.Cast<IndexCatalogEntry>();
-		auto relation = index.GetRelation(index.ParentCatalog().GetCatalogTransaction(context));
-		return !relation || EntryVisible(context, role, *relation);
-	}
-	case CatalogType::TRIGGER_ENTRY: {
-		auto &trigger = entry.Cast<TriggerCatalogEntry>();
-		auto transaction = trigger.ParentCatalog().GetCatalogTransaction(context);
-		auto relation = trigger.ParentSchema(transaction)
-		                    .GetEntry(transaction, CatalogType::TABLE_ENTRY, trigger.base_table->Table());
-		return relation && EntryVisible(context, role, *relation);
 	}
 	default:
-		return true;
+		return visit(ACL_ID_PUBLIC);
 	}
 }
 
-static constexpr uint64_t PUBLIC_BIT = uint64_t(1) << 63;
-
-static uint64_t RoleBit(idx_t role) {
-	return role == ACL_ID_PUBLIC ? PUBLIC_BIT : uint64_t(1) << (Hash(uint64_t(role)) % 63);
+bool ForEachSeer(const CatalogEntry &entry, absl::FunctionRef<bool(idx_t)> visit) {
+	if (entry.internal || PermissionsOf(entry).owner == 0) {
+		return visit(ACL_ID_PUBLIC);
+	}
+	return VisitSeers(entry, visit);
 }
 
-static uint64_t GranteeBits(std::span<const AclItem> acl, AclMode privileges) {
-	uint64_t bits = 0;
-	for (auto &item : acl) {
-		if ((item.privs & privileges) != AclMode::NoRights) {
-			bits |= RoleBit(item.grantee);
-		}
-	}
-	return bits;
-}
-
-static uint64_t HolderBits(const ObjectKind &kind, const Permissions &permissions) {
-	if (permissions.owner == 0) {
-		return VISIBLE_TO_ALL;
-	}
-	auto bits = RoleBit(permissions.owner);
-	if (!permissions.UsesDefaultAcl()) {
-		return bits | GranteeBits(permissions.acl, kind.privileges);
-	}
-	return (kind.public_privileges & kind.privileges) != AclMode::NoRights ? bits | PUBLIC_BIT : bits;
-}
-
-static uint64_t OwnBits(const CatalogEntry &entry) {
-	if (entry.internal) {
-		return VISIBLE_TO_ALL;
-	}
-	const auto kind = ObjectKindOf(entry.type);
-	switch (entry.type) {
-	case CatalogType::SCHEMA_ENTRY:
-	case CatalogType::SEQUENCE_ENTRY:
-	case CatalogType::TYPE_ENTRY:
-	case CatalogType::JOB_ENTRY:
-		return HolderBits(kind, entry.permissions);
-	case CatalogType::TABLE_ENTRY:
-	case CatalogType::VIEW_ENTRY: {
-		auto bits = HolderBits(kind, entry.permissions);
-		AnyColumnAcl(entry.Cast<StandardEntry>(), [&](std::span<const AclItem> acl) {
-			bits |= GranteeBits(acl, ACL_COLUMN_PRIVILEGES);
-			return false;
+bool AnyRoleReference(const CatalogEntry &entry, absl::FunctionRef<bool(const RoleReference &)> visit) {
+	const auto acl = [&](std::span<const AclItem> items, RoleReference reference) {
+		reference.use = RoleUse::Acl;
+		return absl::c_any_of(items, [&](const AclItem &item) {
+			reference.role = item.grantee;
+			if (visit(reference)) {
+				return true;
+			}
+			reference.role = item.grantor;
+			return visit(reference);
 		});
-		return bits;
-	}
+	};
+	const auto held = [&](const Permissions &permissions, RoleReference reference) {
+		reference.role = permissions.owner;
+		return visit(reference) || acl(permissions.acl, reference);
+	};
+	switch (entry.type) {
 	case CatalogType::MACRO_ENTRY:
 	case CatalogType::TABLE_MACRO_ENTRY: {
 		auto &macro = entry.Cast<MacroCatalogEntry>();
-		uint64_t bits = 0;
-		for (auto &overload : macro.macros) {
-			bits |= HolderBits(kind, macro.OverloadPermissions(*overload));
-		}
-		return bits;
-	}
-	default:
-		return VISIBLE_TO_ALL;
-	}
-}
-
-uint64_t VisibilityBits(const CatalogEntry &entry) {
-	const auto bits = OwnBits(entry);
-	if (bits == VISIBLE_TO_ALL || !entry.ParentSchemaOid()) {
-		return bits;
-	}
-	auto &schema_info = entry.type == CatalogType::SCHEMA_ENTRY
-	                        ? *entry.Cast<SchemaCatalogEntry>().GetSchemaInfo()->parent
-	                        : *entry.Cast<StandardEntry>().schema_info;
-	auto schema = schema_info.versions->GetCommitted();
-	return schema ? bits | RoleBit(schema->permissions.owner) : bits;
-}
-
-uint64_t ViewerBits(const RoleAccess &role) {
-	if (role.is_superuser || role.capabilities != RoleCapability::None) {
-		return VISIBLE_TO_ALL;
-	}
-	auto bits = PUBLIC_BIT | RoleBit(role.role);
-	for (auto member : role.closure) {
-		bits |= RoleBit(member);
-	}
-	return bits;
-}
-
-template <class F>
-static bool AnyRoleReference(const CatalogEntry &entry, F &&named) {
-	auto &permissions = entry.permissions;
-	const auto any_acl = [&](std::span<const AclItem> acl) {
-		return absl::c_any_of(acl, [&](const AclItem &item) { return named(item.grantee) || named(item.grantor); });
-	};
-	if (entry.type == CatalogType::MACRO_ENTRY || entry.type == CatalogType::TABLE_MACRO_ENTRY) {
-		auto &macro = entry.Cast<MacroCatalogEntry>();
 		return absl::c_any_of(macro.macros, [&](const unique_ptr<MacroFunction> &overload) {
-			auto &overload_permissions = macro.OverloadPermissions(*overload);
-			return named(overload_permissions.owner) || any_acl(overload_permissions.acl);
+			return held(macro.OverloadPermissions(*overload), {.overload_oid = macro.OverloadOid(*overload)});
 		});
 	}
-	if (named(permissions.owner) || any_acl(permissions.acl)) {
-		return true;
+	case CatalogType::TABLE_ENTRY: {
+		auto &table = entry.Cast<TableCatalogEntry>();
+		return held(entry.permissions, {}) ||
+		       (table.has_column_acls &&
+		        absl::c_any_of(table.GetColumns().Logical(), [&](const ColumnDefinition &column) {
+			        return acl(column.Acl(), {.column = &column.Name()});
+		        }));
 	}
-	if (entry.type == CatalogType::DATABASE_ENTRY) {
-		return absl::c_any_of(entry.Cast<DatabaseEntry>().DefaultAcls(),
-		                      [&](const DefaultAcl &row) { return named(row.role) || any_acl(row.acl); });
+	case CatalogType::VIEW_ENTRY:
+		return held(entry.permissions, {}) ||
+		       absl::c_any_of(entry.Cast<ViewCatalogEntry>().column_acls,
+		                      [&](const ColumnAcl &column) { return acl(column.acl, {.column = &column.column}); });
+	case CatalogType::DATABASE_ENTRY: {
+		auto &database = entry.Cast<DatabaseEntry>();
+		return held(entry.permissions, {}) ||
+		       absl::c_any_of(database.DefaultAcls(),
+		                      [&](const DefaultAcl &row) {
+			                      return visit({.role = row.role, .default_acl = &row}) ||
+			                             acl(row.acl, {.default_acl = &row});
+		                      }) ||
+		       absl::c_any_of(database.Settings(), [&](const DatabaseSetting &row) {
+			       return visit({.role = row.role, .use = RoleUse::Setting});
+		       });
 	}
-	if (entry.type == CatalogType::ROLE_ENTRY) {
-		return absl::c_any_of(entry.Cast<RoleEntry>().MemberOf(),
-		                      [&](const Membership &edge) { return named(edge.grantor); });
-	}
-	return (entry.type == CatalogType::VIEW_ENTRY || entry.type == CatalogType::TABLE_ENTRY) &&
-	       AnyColumnAcl(entry.Cast<StandardEntry>(), any_acl);
-}
-
-bool ReferencesRole(const CatalogEntry &entry, idx_t role) {
-	return AnyRoleReference(entry, [&](idx_t oid) { return oid == role; });
-}
-
-void ForEachRoleReference(const CatalogEntry &entry, const std::function<void(idx_t role)> &callback) {
-	AnyRoleReference(entry, [&](idx_t oid) {
-		if (oid != ACL_ID_PUBLIC) {
-			callback(oid);
-		}
-		return false;
-	});
-}
-
-string RoleOptionsToSQL(RoleOption set_options, RoleOption clear_options) {
-	string result;
-	for (auto &named : ROLE_OPTIONS) {
-		if (HasOption(set_options, named.option)) {
-			result += " ";
-			result += named.keyword;
-		} else if (HasOption(clear_options, named.option)) {
-			result += " NO";
-			result += named.keyword;
-		}
-	}
-	return result;
-}
-
-static string ObjectNounOf(CatalogType type, optional_ptr<const MacroFunction> overload) {
-	if (overload && overload->is_procedure) {
-		return string(PROCEDURE_NOUN);
-	}
-	const auto noun = ObjectNoun(type);
-	return noun.empty() ? StringUtil::Lower(CatalogTypeToString(type)) : string(noun);
-}
-
-void ThrowPermissionDenied(CatalogType type, std::string_view name, optional_ptr<const MacroFunction> overload) {
-	throw PermissionException("permission denied for %s %s", ObjectNounOf(type, overload), name);
-}
-
-void ThrowPermissionDenied(const CatalogEntry &entry, optional_ptr<const MacroFunction> overload) {
-	ThrowPermissionDenied(entry.type, entry.name.GetIdentifierName(), overload);
-}
-
-static bool IsFunction(const CatalogEntry &entry) {
-	switch (entry.type) {
-	case CatalogType::SCALAR_FUNCTION_ENTRY:
-	case CatalogType::TABLE_FUNCTION_ENTRY:
-	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
-	case CatalogType::PRAGMA_FUNCTION_ENTRY:
-	case CatalogType::WINDOW_FUNCTION_ENTRY:
-	case CatalogType::MACRO_ENTRY:
-	case CatalogType::TABLE_MACRO_ENTRY:
-		return true;
+	case CatalogType::ROLE_ENTRY:
+		return held(entry.permissions, {}) ||
+		       absl::c_any_of(entry.Cast<RoleEntry>().MemberOf(), [&](const Membership &edge) {
+			       return visit({.role = edge.grantor, .use = RoleUse::Grantor});
+		       });
 	default:
+		return held(entry.permissions, {});
+	}
+}
+
+const RoleAccess &AccessIn(ClientContext &context, const RoleAccess &role, const CatalogEntry &entry) {
+	if (entry.type == CatalogType::DATABASE_ENTRY) {
+		return context.security.AccessIn(role, entry.name.GetIdentifierName());
+	}
+	if (ObjectKindOf(entry.type).container == ObjectContainer::CLUSTER) {
+		return role;
+	}
+	return context.security.AccessIn(role, entry.ParentCatalog().GetName().GetIdentifierName());
+}
+
+static void AddRole(vector<idx_t> &roles, idx_t role) {
+	if (role != ACL_ID_PUBLIC && role != DConstants::INVALID_INDEX && !absl::c_linear_search(roles, role)) {
+		roles.push_back(role);
+	}
+}
+
+static void AddAclRoles(vector<idx_t> &roles, std::span<const AclItem> acl) {
+	for (auto &item : acl) {
+		AddRole(roles, item.grantee);
+		AddRole(roles, item.grantor);
+	}
+}
+
+void RecordInheritance(ClientContext &context, AlterPermissionsInfo &info, const Permissions &permissions,
+                       const CatalogEntry &target, std::string_view database) {
+	vector<idx_t> roles;
+	AddRole(roles, permissions.owner);
+	AddAclRoles(roles, permissions.acl);
+	if (target.type == CatalogType::TABLE_ENTRY || target.type == CatalogType::VIEW_ENTRY) {
+		AnyColumnAcl(target.Cast<StandardEntry>(), [&](std::span<const AclItem> acl) {
+			AddAclRoles(roles, acl);
+			return false;
+		});
+	}
+	AddRole(roles, info.grantee_id);
+	for (auto grantee : info.grantee_ids) {
+		AddRole(roles, grantee);
+	}
+	for (auto grantor : info.grantors) {
+		AddRole(roles, grantor);
+	}
+	for (auto role : roles) {
+		auto &access = context.security.AccessIn(Role(context, role), database);
+		for (auto other : roles) {
+			if (other == role || !access.MemberOf(other)) {
+				continue;
+			}
+			bool recorded = false;
+			for (idx_t i = 0; i < info.inheriting_roles.size() && !recorded; i++) {
+				recorded = info.inheriting_roles[i] == role && info.inherited_roles[i] == other;
+			}
+			if (!recorded) {
+				info.inheriting_roles.push_back(role);
+				info.inherited_roles.push_back(other);
+			}
+		}
+	}
+}
+
+static SchemaView ViewOf(ClientContext &context, const RoleAccess &role, const CatalogEntry &schema) {
+	auto &acting = AccessIn(context, role, schema);
+	const bool shown = static_cast<bool>(Check<AclMode::See>(context, acting, schema));
+	return {shown, shown && acting.MemberOf(schema.permissions.owner),
+	        schema.ParentCatalog().GetAttached().IsReadOnly()};
+}
+
+bool PrivilegeCheck::Sees(ClientContext &context, const RoleAccess &role, const PrivilegeTarget &target) {
+	auto &entry = *target.entry;
+	if (entry.type == CatalogType::DATABASE_ENTRY) {
+		return entry.name.GetIdentifierName() == ClientData::Get(context).default_database.GetIdentifierName() ||
+		       (entry.Cast<DatabaseEntry>().AllowConnections() && Holds(role, target, AclMode::Connect));
+	}
+	if (entry.internal || PermissionsOf(target).owner == 0) {
+		return true;
+	}
+	optional_ptr<CatalogEntry> schema;
+	if (!target.schema) {
+		schema = ContainingSchema(context, entry);
+	}
+	if (target.schema || schema) {
+		const auto view = target.schema ? *target.schema : ViewOf(context, role, *schema);
+		if (!view.shown) {
+			return false;
+		}
+		if (view.owned) {
+			return true;
+		}
+	}
+	const auto relation_seen = [&](CatalogEntry &relation) {
+		return target.schema ? Sees(context, role, PrivilegeTarget::In(relation, *target.schema))
+		                     : Sees(context, role, relation);
+	};
+	switch (entry.type) {
+	case CatalogType::INDEX_ENTRY: {
+		auto &schema = entry.ParentSchema(context);
+		auto relation =
+		    entry.Cast<IndexCatalogEntry>().GetRelation(schema.ParentCatalog().GetCatalogTransaction(context));
+		return relation && relation_seen(*relation);
+	}
+	case CatalogType::TRIGGER_ENTRY: {
+		auto &schema = entry.ParentSchema(context);
+		auto relation = schema.GetEntry(schema.ParentCatalog().GetCatalogTransaction(context), CatalogType::TABLE_ENTRY,
+		                                entry.Cast<TriggerCatalogEntry>().base_table->Table());
+		return relation && relation_seen(*relation);
+	}
+	default: {
+		const auto &kind = ObjectKindOf(entry.type);
+		const auto seen = [&](idx_t seer) {
+			return seer == ACL_ID_PUBLIC || role.Uses(seer);
+		};
+		return (role.PredefinedRoleModes(kind.acl_class) & kind.privileges) != AclMode::NoRights ||
+		       (target.of_overload ? VisitHolders(kind, target.permissions, seen) : VisitSeers(entry, seen));
+	}
+	}
+}
+
+bool CatalogEntryRetriever::Shows(const CatalogEntry &entry) const {
+	return static_cast<bool>(Check<AclMode::See>(context, LookupRole(), entry));
+}
+
+bool CatalogEntryRetriever::Shows(const CatalogEntry &entry, const SchemaView &schema) const {
+	return static_cast<bool>(Check<AclMode::See>(context, LookupRole(), PrivilegeTarget::In(entry, schema)));
+}
+
+bool CatalogEntryRetriever::ShowsOverload(const MacroCatalogEntry &macro, const MacroFunction &overload) const {
+	return macro.macros.size() == 1 ||
+	       static_cast<bool>(Check<AclMode::See>(context, LookupRole(), macro.OverloadTarget(overload)));
+}
+
+SchemaView CatalogEntryRetriever::View(const SchemaCatalogEntry &schema) const {
+	return ViewOf(context, LookupRole(), schema);
+}
+
+void CatalogEntryRetriever::VisitSearchSchemas(
+    absl::FunctionRef<void(const Identifier &name, SchemaCatalogEntry &schema)> visit) {
+	auto &role = LookupRole();
+	const auto database = DatabaseManager::TryGetDefaultDatabase(context);
+	for (auto &entry : GetSearchPath().Get()) {
+		if (!entry.GetCatalog().empty() && entry.GetCatalog() != database) {
+			continue;
+		}
+		auto schema =
+		    Catalog::GetSchema(NoCheck, context, entry.GetCatalog(), entry.GetSchema(), OnEntryNotFound::RETURN_NULL);
+		if (schema && Check<AclMode::Usage>(context, role, *schema)) {
+			visit(entry.GetSchema(), *schema);
+		}
+	}
+}
+
+bool CatalogEntryRetriever::Shows(AttachedDatabase &database) const {
+	auto &role = LookupRole();
+	if (role.is_superuser || database.IsSystem() || database.IsTemporary()) {
+		return true;
+	}
+	if (!database.IsReadOnly()) {
+		if (auto entry = SystemEntry(context, CatalogType::DATABASE_ENTRY, database.GetName())) {
+			return static_cast<bool>(Check<AclMode::See>(context, role, *entry));
+		}
+	}
+	auto server = ServerOf(context, database);
+	if (!server || !Check<AclMode::Usage>(context, role, *server)) {
 		return false;
 	}
+	auto holder = SystemEntry(context, CatalogType::DATABASE_ENTRY, server->ParentCatalog().GetName());
+	return !holder || static_cast<bool>(Check<AclMode::See>(context, role, *holder));
+}
+
+static string ObjectNounOf(CatalogType type) {
+	const auto noun = ObjectKindOf(type).noun;
+	return noun.empty() ? StringUtil::Lower(CatalogTypeToString(type)) : string(noun);
 }
 
 static bool Uses(AclMode use, AclMode modes) {
 	return (use & modes) != AclMode::NoRights;
 }
 
-static bool OwnsEntry(const RoleAccess &role, const CatalogEntry &entry, optional_ptr<const MacroFunction> overload) {
-	if (entry.type == CatalogType::ROLE_ENTRY) {
-		return !entry.Cast<RoleEntry>().IsSuperuser() && role.Has(RoleOption::CreateRole) && role.AdminOf(entry.oid);
-	}
-	if (entry.type != CatalogType::MACRO_ENTRY && entry.type != CatalogType::TABLE_MACRO_ENTRY) {
-		return role.MemberOf(entry.permissions.owner);
-	}
-	auto &macro = entry.Cast<MacroCatalogEntry>();
-	if (overload) {
-		return role.MemberOf(macro.OverloadPermissions(*overload).owner);
-	}
-	return absl::c_all_of(macro.macros, [&](const unique_ptr<MacroFunction> &function) {
-		return role.MemberOf(macro.OverloadPermissions(*function).owner);
-	});
+static bool HoldsRequiredRole(const RoleAccess &role, RoleCapability required) {
+	return role.owns_builtins || (required != RoleCapability::Superuser && role.Uses(required));
 }
 
-bool Allowed(const RoleAccess &role, const CatalogEntry &entry, AclMode use,
-             optional_ptr<const MacroFunction> overload) {
-	D_ASSERT(!Uses(use, AclMode::Drop));
-	if (role.is_superuser) {
-		return true;
+template <class F>
+static bool OnColumns(const PrivilegeTarget &target, F &&granted) {
+	if (!target.entry) {
+		auto &list = *target.column_list;
+		if (target.columns.empty()) {
+			return absl::c_any_of(list.Logical(),
+			                      [&](const ColumnDefinition &column) { return granted(column.Acl()); });
+		}
+		return absl::c_all_of(target.columns,
+		                      [&](LogicalIndex column) { return granted(list.GetColumn(column).Acl()); });
 	}
-	if (Uses(use, AclMode::Execute) && IsFunction(entry) && (!overload || IsUnowned(entry))) {
-		const auto capability = entry.Cast<FunctionEntry>().required_capability;
-		return capability == RoleCapability::None || role.Has(capability) || role.owns_builtins;
+	auto &relation = target.entry->Cast<StandardEntry>();
+	if (target.columns.empty()) {
+		return AnyColumnAcl(relation, granted);
 	}
-	if (Uses(use, AclMode::Own | AclMode::Rename) && !OwnsEntry(role, entry, overload)) {
-		return false;
+	return absl::c_all_of(target.columns, [&](LogicalIndex column) { return granted(ColumnAclOf(relation, column)); });
+}
+
+static bool HoldsRole(const RoleAccess &role, idx_t other, AclMode use) {
+	const auto wanted = use & (AclMode::Usage | AclMode::Member | AclMode::Admin);
+	auto held = AclMode::NoRights;
+	if (Uses(wanted, AclMode::Usage) && role.MemberOf(other)) {
+		held |= AclMode::Usage;
 	}
-	if (Uses(use, AclMode::Admin) && !role.AdminOf(entry.oid)) {
-		return false;
+	if (Uses(wanted, AclMode::Member) && role.BelongsTo(other)) {
+		held |= AclMode::Member;
 	}
-	if (Uses(use, AclMode::SetRole) && !role.CanSet(entry.oid)) {
-		return false;
+	if (Uses(wanted, AclMode::Admin) && role.AdminOf(other)) {
+		held |= AclMode::Admin;
+	}
+	return Uses(use, AclMode::Any) && wanted != AclMode::NoRights ? held != AclMode::NoRights : held == wanted;
+}
+
+bool PrivilegeCheck::Holds(const RoleAccess &role, const PrivilegeTarget &target, AclMode use) {
+	if (target.type == CatalogType::ROLE_ENTRY) {
+		return HoldsRole(role, target.oid, use);
 	}
 	const auto modes = use & ACL_GRANTABLE;
+	const bool any = Uses(use, AclMode::Any);
+	if (Uses(use, AclMode::GrantOption)) {
+		auto &permissions = PermissionsOf(target);
+		if (role.MemberOf(permissions.owner)) {
+			return true;
+		}
+		const auto grantable = [&](std::span<const AclItem> acl) {
+			const auto held = role.GrantableModes(acl) & modes;
+			return any ? held != AclMode::NoRights : held == modes;
+		};
+		return target.of_columns ? OnColumns(target, grantable) : grantable(permissions.acl);
+	}
+	if (target.of_columns) {
+		return OnColumns(target, [&](std::span<const AclItem> acl) {
+			return any ? (role.HeldModes(acl) & modes) != AclMode::NoRights
+			           : role.Can(CatalogType::TABLE_ENTRY, acl, modes);
+		});
+	}
+	auto &permissions = PermissionsOf(target);
+	if (Uses(use, AclMode::Execute) && permissions.owner == 0 && target.entry && ObjectKindOf(target.type).routine) {
+		const auto required = target.entry->Cast<FunctionEntry>().required_capability;
+		return required == RoleCapability::None || HoldsRequiredRole(role, required);
+	}
 	if (modes == AclMode::NoRights) {
 		return true;
 	}
-	auto &permissions = overload ? entry.Cast<MacroCatalogEntry>().OverloadPermissions(*overload) : entry.permissions;
-	return role.Can(ObjectKindOf(entry.type).acl_class, permissions, modes);
+	const auto type = ObjectKindOf(target.type).acl_class;
+	return any ? role.CanAny(type, permissions, modes) : role.Can(type, permissions, modes);
 }
 
-[[noreturn]] static void ThrowNotOwner(const CatalogEntry &entry, optional_ptr<const StatementNaming> naming) {
-	if (naming) {
-		throw PermissionException("must be owner of %s %s", naming->noun,
-		                          StringUtil::Join(naming->name.Path(), ".",
-		                                           [](const Identifier &part) { return part.GetIdentifierName(); }));
+PrivilegeCheck PrivilegeCheck::Decide(ClientContext &context, const RoleAccess &role, const PrivilegeTarget &target,
+                                      AclMode use) {
+	auto &acting = target.entry ? AccessIn(context, role, *target.entry) : role;
+	if ((use & RULES) != AclMode::NoRights) {
+		return Rules(context, acting, target, use);
 	}
-	throw PermissionException("must be owner of %s %s", ObjectNounOf(entry.type, nullptr),
-	                          entry.name.GetIdentifierName());
+	if (Holds(acting, target, use)) {
+		return {};
+	}
+	return {Denial::Privilege, target.entry};
 }
 
-static void RequireOwnership(const RoleAccess &role, CatalogEntry &entry, optional_ptr<const MacroFunction> overload,
-                             optional_ptr<const StatementNaming> naming) {
-	if (entry.type == CatalogType::ROLE_ENTRY) {
-		auto &target = entry.Cast<RoleEntry>();
-		string detail;
-		if (target.IsSuperuser()) {
-			detail = "The current user must have the SUPERUSER attribute.";
-		} else if (!role.Has(RoleOption::CreateRole)) {
-			detail = "The current user must have the CREATEROLE attribute.";
-		} else if (!role.AdminOf(target.oid)) {
-			detail = StringUtil::Format("The current user must have the ADMIN option on role \"%s\".",
-			                            target.name.GetIdentifierName());
-		} else {
-			return;
-		}
-		throw PermissionException({{"detail", detail}}, "permission denied");
-	}
-	if (!OwnsEntry(role, entry, overload)) {
-		ThrowNotOwner(entry, naming);
-	}
+const RoleAccess &Role(ExpressionState &state) {
+	return Role(state.GetContext(), state.expr.Cast<BoundFunctionExpression>().BoundRole());
 }
 
-static void RequireCreateIn(ClientContext &context, const RoleAccess &role, CatalogEntry &container) {
-	if (container.ParentCatalog().GetAttached().IsTemporary()) {
-		auto &database = ClientData::Get(context).default_database;
-		auto entry = SystemEntry(context, CatalogType::DATABASE_ENTRY, database);
-		if (entry && !Allowed(role, *entry, AclMode::CreateTemp)) {
-			throw PermissionException("permission denied to create temporary tables in database \"%s\"",
-			                          database.GetIdentifierName());
-		}
-		return;
+const RoleAccess &Role(ClientContext &context, idx_t owner, const CatalogEntry &owned) {
+	auto &role = Role(context, optional_idx(owner));
+	if (owner != PredefinedRoleOid(RoleCapability::DatabaseOwner) || &AccessIn(context, role, owned) == &role) {
+		return role;
 	}
-	if (!Allowed(role, container, AclMode::Create)) {
-		ThrowPermissionDenied(container);
-	}
+	throw PermissionException("permission denied for %s %s", ObjectKindOf(owned.type).noun,
+	                          owned.name.GetIdentifierName());
 }
 
-void Require(ClientContext &context, const RoleAccess &role, CatalogEntry &entry, AclMode use,
-             optional_ptr<const MacroFunction> overload, optional_ptr<const StatementNaming> naming) {
-	D_ASSERT(!Uses(use, AclMode::Admin | AclMode::SetRole));
-	if (role.is_superuser) {
-		return;
+PrivilegeCheck PrivilegeCheck::Ownership(const RoleAccess &role, const PrivilegeTarget &target) {
+	if (target.type != CatalogType::ROLE_ENTRY) {
+		return role.MemberOf(target.permissions.owner) ? PrivilegeCheck()
+		                                               : PrivilegeCheck(Denial::NotOwner, target.entry);
+	}
+	auto &entry = *target.entry;
+	if (entry.Cast<RoleEntry>().IsSuperuser()) {
+		return {Denial::SuperuserRole, entry};
+	}
+	if (!role.Has(RoleOption::CreateRole)) {
+		return {Denial::NoCreateRole, entry};
+	}
+	return role.AdminOf(entry.oid) ? PrivilegeCheck() : PrivilegeCheck(Denial::NoAdminOption, entry);
+}
+
+PrivilegeCheck PrivilegeCheck::CreateIn(ClientContext &context, const RoleAccess &role, const CatalogEntry &container,
+                                        Denial denied) {
+	if (!container.ParentCatalog().GetAttached().IsTemporary()) {
+		return Holds(role, container, AclMode::Create) ? PrivilegeCheck() : PrivilegeCheck(denied, container);
+	}
+	auto database = SystemEntry(context, CatalogType::DATABASE_ENTRY, ClientData::Get(context).default_database);
+	if (!database || Holds(role, *database, AclMode::CreateTemp)) {
+		return {};
+	}
+	return {Denial::NoTemporaryTables, *database};
+}
+
+PrivilegeCheck PrivilegeCheck::Rules(ClientContext &context, const RoleAccess &role, const PrivilegeTarget &target,
+                                     AclMode use) {
+	if (Uses(use, AclMode::See)) {
+		return Sees(context, role, target) ? PrivilegeCheck() : PrivilegeCheck(Denial::Hidden, target.entry);
+	}
+	const auto container = ObjectKindOf(target.type).container;
+	if (Uses(use, AclMode::SetRole) && !role.CanSet(target.oid)) {
+		return {Denial::NoSetRole, target.entry};
 	}
 	if (Uses(use, AclMode::Own | AclMode::Rename)) {
-		RequireOwnership(role, entry, overload, naming);
+		if (auto check = Ownership(role, target); !check) {
+			return check;
+		}
 	}
-	if (Uses(use, AclMode::Own) && entry.type == CatalogType::SUBSCRIPTION_ENTRY &&
-	    !entry.GetInfo()->Cast<CreateSubscriptionInfo>().password_required) {
-		throw PermissionException(
-		    unordered_map<string, string> {{"hint", "Subscriptions with the password_required option set to false "
-		                                            "may only be created or modified by the superuser."}},
-		    "password_required=false is superuser-only");
-	}
-	if (Uses(use, AclMode::Rename)) {
-		const auto container = ObjectKindOf(entry.type).container;
-		if (container == ObjectContainer::DATABASE) {
-			if (auto database = SystemEntry(context, CatalogType::DATABASE_ENTRY, entry.ParentCatalog().GetName())) {
-				Require(context, role, *database, AclMode::Create);
+	if (Uses(use, AclMode::Rename) && container != ObjectContainer::CLUSTER) {
+		auto &entry = *target.entry;
+		auto parent = container == ObjectContainer::DATABASE
+		                  ? SystemEntry(context, CatalogType::DATABASE_ENTRY, entry.ParentCatalog().GetName())
+		                  : optional_ptr<CatalogEntry>(entry.ParentSchema(context));
+		if (parent) {
+			if (auto check = CreateIn(context, role, *parent, Denial::ParentPrivilege); !check) {
+				return check;
 			}
-		} else if (container != ObjectContainer::CLUSTER) {
-			RequireCreateIn(context, role, entry.ParentSchema(context));
 		}
 	}
-	if (Uses(use, AclMode::Drop)) {
-		const auto container = ObjectKindOf(entry.type).container;
-		const bool in_schema = container != ObjectContainer::DATABASE && container != ObjectContainer::CLUSTER;
-		if (!in_schema || !role.MemberOf(entry.ParentSchema(context).permissions.owner)) {
-			RequireOwnership(role, entry, overload, naming);
+	if (Uses(use, AclMode::Drop) && (container == ObjectContainer::DATABASE || container == ObjectContainer::CLUSTER ||
+	                                 !role.MemberOf(target.entry->ParentSchema(context).permissions.owner))) {
+		if (auto check = Ownership(role, target); !check) {
+			return check;
 		}
 	}
-	if (entry.type == CatalogType::SCHEMA_ENTRY && Uses(use, AclMode::Create)) {
-		RequireCreateIn(context, role, entry);
+	if (target.entry && target.type == CatalogType::SCHEMA_ENTRY && Uses(use, AclMode::Create) &&
+	    !Uses(use, AclMode::GrantOption)) {
+		auto check = CreateIn(context, role, *target.entry, Denial::Privilege);
 		use = use & ~AclMode::Create;
-	}
-	if (!Allowed(role, entry, use & ACL_GRANTABLE, overload)) {
-		ThrowPermissionDenied(entry, overload);
-	}
-}
-
-string RoleName(ClientContext &context, idx_t role) {
-	auto &system = Catalog::GetSystemCatalog(context);
-	auto entry = system.LookupOwner(system.GetCatalogTransaction(context), role);
-	return entry && entry->type == CatalogType::ROLE_ENTRY ? entry->name.GetIdentifierName() : string();
-}
-
-static bool StoresPermissions(Catalog &catalog) {
-	auto &database = catalog.GetAttached();
-	if (database.ForeignServer().IsValid()) {
-		return false;
-	}
-	return !catalog.IsDuckCatalog() || database.IsTemporary() ||
-	       IsSereneDBStorageVersion(database.GetStorageManager().GetStorageVersion());
-}
-
-void AssignOwner(ClientContext &context, Permissions &permissions, Catalog &catalog, CatalogType objtype,
-                 optional_ptr<SchemaCatalogEntry> schema, idx_t owner) {
-	if (!StoresPermissions(catalog)) {
-		return;
-	}
-	auto database = SystemEntry(context, CatalogType::DATABASE_ENTRY, catalog.GetName());
-	permissions.AssignOwner(owner, objtype,
-	                        database ? database->Cast<DatabaseEntry>().DefaultAcls() : std::span<const DefaultAcl>(),
-	                        schema ? optional_idx(schema->oid) : optional_idx());
-}
-
-void RequireUserSchema(const SchemaCatalogEntry &schema, const Identifier &name) {
-	if (schema.internal && (!schema.catalog.IsDuckCatalog() || DefaultSchemaGenerator::IsDefaultSchema(schema.name))) {
-		throw PermissionException(
-		    unordered_map<string, string> {{"detail", "System catalog modifications are currently disallowed."}},
-		    StringUtil::Format("permission denied to create \"%s.%s\"", schema.name.GetIdentifierName(),
-		                       name.GetIdentifierName()));
-	}
-}
-
-void RequireTypeUsage(ClientContext &context, const RoleAccess &role, const LogicalType &type, Catalog &catalog) {
-	if (role.is_superuser) {
-		return;
-	}
-	if (auto extension = type.GetExtensionInfo()) {
-		auto oid = extension->properties.find(ExtensionTypeInfo::CATALOG_OID_PROPERTY);
-		if (oid != extension->properties.end()) {
-			auto entry = catalog.LookupOwner(catalog.GetCatalogTransaction(context), oid->second.GetValue<idx_t>());
-			if (entry && entry->type == CatalogType::TYPE_ENTRY && !IsUnowned(*entry)) {
-				Require(context, role, *entry, AclMode::Usage);
-			}
-			return;
+		const bool others = Uses(use, ACL_GRANTABLE);
+		if (Uses(use, AclMode::Any) ? check || !others : !check || !others) {
+			return check;
 		}
 	}
-	if (!type.HasParameters()) {
-		return;
+	if (Holds(role, target, use & ~(AclMode::Own | AclMode::Drop | AclMode::Rename | AclMode::SetRole))) {
+		return {};
 	}
-	switch (type.id()) {
-	case LogicalTypeId::LIST:
-		return RequireTypeUsage(context, role, ListType::GetChildType(type), catalog);
-	case LogicalTypeId::ARRAY:
-		return RequireTypeUsage(context, role, ArrayType::GetChildType(type), catalog);
-	case LogicalTypeId::MAP:
-		RequireTypeUsage(context, role, MapType::KeyType(type), catalog);
-		return RequireTypeUsage(context, role, MapType::ValueType(type), catalog);
-	case LogicalTypeId::STRUCT:
-		for (auto &child : StructType::GetChildTypes(type)) {
-			RequireTypeUsage(context, role, child.second, catalog);
-		}
-		return;
-	case LogicalTypeId::UNION:
-		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
-			RequireTypeUsage(context, role, UnionType::GetMemberType(type, i), catalog);
-		}
-		return;
-	default:
-		return;
+	return {Denial::Privilege, target.entry};
+}
+
+struct StatementRequirement {
+	RoleOption option = RoleOption::None;
+	RoleCapability capability = RoleCapability::None;
+	const char *message = "permission denied: superuser required";
+	bool named = false;
+	const char *detail = nullptr;
+	const char *hint = nullptr;
+};
+
+static constexpr StatementRequirement STATEMENT_RULES[] = {
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {.message = "permission denied to create tablespace \"%s\"",
+     .named = true,
+     .hint = "Must be superuser to create a tablespace."},
+    {.option = RoleOption::CreateDb, .message = "permission denied to create database"},
+    {.option = RoleOption::CreateDb, .message = "permission denied to change owner of database"},
+    {.capability = RoleCapability::CreateSubscription,
+     .message = "permission denied to create subscription",
+     .detail = "Only roles with privileges of the \"pg_create_subscription\" role may create subscriptions."},
+    {.option = RoleOption::CreateRole,
+     .message = "permission denied to create role",
+     .detail = "Only roles with the CREATEROLE attribute may create roles."},
+    {.option = RoleOption::Superuser,
+     .message = "permission denied to create role",
+     .detail = "Only roles with the SUPERUSER attribute may create roles with the SUPERUSER attribute."},
+    {.option = RoleOption::CreateDb,
+     .message = "permission denied to create role",
+     .detail = "Only roles with the CREATEDB attribute may create roles with the CREATEDB attribute."},
+    {.option = RoleOption::Replication,
+     .message = "permission denied to create role",
+     .detail = "Only roles with the REPLICATION attribute may create roles with the REPLICATION attribute."},
+    {.option = RoleOption::BypassRls,
+     .message = "permission denied to create role",
+     .detail = "Only roles with the BYPASSRLS attribute may create roles with the BYPASSRLS attribute."},
+    {.option = RoleOption::CreateRole,
+     .message = "permission denied to drop role",
+     .detail = "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles."},
+    {.message = "permission denied to set session authorization \"%s\"", .named = true},
+};
+
+static_assert(std::size(STATEMENT_RULES) == static_cast<idx_t>(StatementRule::SetSessionAuthorization) + 1);
+
+PrivilegeCheck PrivilegeCheck::Runs(const RoleAccess &role, StatementRule rule) {
+	auto &requirement = STATEMENT_RULES[static_cast<idx_t>(rule)];
+	if ((requirement.option != RoleOption::None && role.Has(requirement.option)) ||
+	    (requirement.capability != RoleCapability::None && role.Uses(requirement.capability))) {
+		return {};
 	}
+	PrivilegeCheck check(Denial::Statement, nullptr);
+	check.rule = rule;
+	return check;
+}
+
+void PrivilegeCheck::Throw(optional_ptr<const StatementNaming> naming) const {
+	if (denial == Denial::Statement) {
+		auto &statement = STATEMENT_RULES[static_cast<idx_t>(rule)];
+		const auto message = statement.named
+		                         ? StringUtil::Format(statement.message, naming->name.back().GetIdentifierName())
+		                         : string(statement.message);
+		if (statement.detail) {
+			throw PermissionException::WithDetail(statement.detail, message);
+		}
+		if (statement.hint) {
+			throw PermissionException::WithHint(statement.hint, message);
+		}
+		throw PermissionException(message);
+	}
+	const auto named = [&]() {
+		if (!naming) {
+			return StringUtil::Format("%s %s", ObjectNounOf(object->type), object->name.GetIdentifierName());
+		}
+		return StringUtil::Format(
+		    "%s %s", naming->noun,
+		    StringUtil::Join(naming->name, ".", [](const Identifier &part) { return part.GetIdentifierName(); }));
+	};
+	switch (denial) {
+	case Denial::Privilege:
+		throw PermissionException("permission denied for %s", named());
+	case Denial::NotOwner:
+		throw PermissionException("must be owner of %s", named());
+	case Denial::NoSetRole:
+		throw PermissionException("must be able to SET ROLE \"%s\"", object->name.GetIdentifierName());
+	case Denial::SuperuserRole:
+		throw PermissionException::WithDetail("The current user must have the SUPERUSER attribute.",
+		                                      "permission denied");
+	case Denial::NoCreateRole:
+		throw PermissionException::WithDetail("The current user must have the CREATEROLE attribute.",
+		                                      "permission denied");
+	case Denial::NoAdminOption:
+		throw PermissionException::WithDetail(
+		    StringUtil::Format("The current user must have the ADMIN option on role \"%s\".",
+		                       object->name.GetIdentifierName()),
+		    "permission denied");
+	case Denial::NoTemporaryTables:
+		throw PermissionException("permission denied to create temporary tables in database \"%s\"",
+		                          object->name.GetIdentifierName());
+	case Denial::ParentPrivilege:
+		throw PermissionException("permission denied for %s %s", ObjectNounOf(object->type),
+		                          object->name.GetIdentifierName());
+	case Denial::Hidden:
+		throw InternalException("a visibility check was asked to throw");
+	case Denial::Statement:
+	case Denial::None:
+		break;
+	}
+	throw InternalException("a privilege check that allows was asked to throw");
 }
 
 } // namespace duckdb

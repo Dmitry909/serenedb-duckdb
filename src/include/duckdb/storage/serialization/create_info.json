@@ -369,10 +369,11 @@
         "default": "vector<ColumnAcl>()"
       },
       {
-        "id": 16588,
-        "name": "name_bindings",
-        "type": "vector<NameBinding>",
-        "default": "vector<NameBinding>()"
+        "id": 16589,
+        "name": "immutable_indexes",
+        "type": "bool",
+        "default": "false",
+        "version": "sdb_v1"
       }
     ],
     "constructor": [
@@ -604,13 +605,6 @@
         "type": "TriggerFiring",
         "default": "TriggerFiring::ORIGIN",
         "version": "sdb_v1"
-      },
-      {
-        "id": 16596,
-        "name": "name_bindings",
-        "type": "vector<NameBinding>",
-        "default": "vector<NameBinding>()",
-        "version": "sdb_v1"
       }
     ],
     "methods": {
@@ -688,6 +682,11 @@
         "id": 201,
         "name": "options",
         "type": "case_insensitive_map_t<Value>"
+      },
+      {
+        "id": 202,
+        "name": "settings",
+        "type": "vector<DatabaseSetting>"
       },
       {
         "id": 203,
@@ -781,52 +780,6 @@
     "enum": "FOREIGN_DATA_WRAPPER_ENTRY",
     "includes": [
       "duckdb/parser/parsed_data/create_foreign_data_wrapper_info.hpp"
-    ],
-    "members": [
-      {
-        "id": 200,
-        "name": "name",
-        "serialize_property": "qualified_name.Name()",
-        "type": "Identifier"
-      }
-    ],
-    "methods": {
-      "SetName": [
-        "name"
-      ]
-    }
-  },
-  {
-    "class": "CreateDbRoleSettingInfo",
-    "base": "CreateInfo",
-    "enum": "DB_ROLE_SETTING_ENTRY",
-    "includes": [
-      "duckdb/parser/parsed_data/create_db_role_setting_info.hpp"
-    ],
-    "members": [
-      {
-        "id": 200,
-        "name": "database",
-        "type": "idx_t"
-      },
-      {
-        "id": 201,
-        "name": "role",
-        "type": "idx_t"
-      },
-      {
-        "id": 202,
-        "name": "config",
-        "type": "vector<string>"
-      }
-    ]
-  },
-  {
-    "class": "CreateParameterInfo",
-    "base": "CreateInfo",
-    "enum": "PARAMETER_ENTRY",
-    "includes": [
-      "duckdb/parser/parsed_data/create_parameter_info.hpp"
     ],
     "members": [
       {

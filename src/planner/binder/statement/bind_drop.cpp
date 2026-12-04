@@ -2,10 +2,13 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/permissions.hpp"
 #include "duckdb/catalog/standard_entry.hpp"
 #include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/exception/catalog_exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_data/extra_drop_info.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
@@ -26,14 +29,67 @@ void Binder::BindDropTrigger(DropInfo &info, StatementProperties &properties) {
 	// resolve the (possibly nested) catalog/schema qualification of the base table
 	base_table_ref.SetQualifiedName(BindTableName(base_table_ref.GetQualifiedName()));
 	// IF EXISTS only guards the trigger, not the table (PostgreSQL-compatible behavior).
-	auto &table_entry = entry_retriever.GetEntry<TableCatalogEntry>(base_table_ref.GetQualifiedName(), AclMode::Own);
+	auto &table_entry = entry_retriever.GetEntry<TableCatalogEntry>(AclMode::Own, base_table_ref.GetQualifiedName());
+	base_table_ref.SetQualifiedName(table_entry.GetQualifiedName(table_entry.name));
 	// the trigger lives in the same (possibly nested) schema as its base table
 	auto &trigger = info.objects.front().name;
 	trigger = table_entry.GetQualifiedName(trigger.Name());
 	properties.RegisterDBModify(table_entry.ParentCatalog(), context, DatabaseModificationType::DROP_CATALOG_ENTRY);
 }
 
-void Binder::BindDrop(const DropInfo &info, ObjectReference &object, StatementProperties &properties) {
+static string RelationKind(CatalogType type) {
+	switch (type) {
+	case CatalogType::VIEW_ENTRY:
+		return "view";
+	case CatalogType::INDEX_ENTRY:
+		return "index";
+	case CatalogType::SEQUENCE_ENTRY:
+		return "sequence";
+	default:
+		return "table";
+	}
+}
+
+static string WithArticle(const string &kind) {
+	return (kind == "index" ? "an " : "a ") + kind;
+}
+
+static void RequireRelationKind(CatalogEntryRetriever &retriever, CatalogType type, const QualifiedName &name,
+                                optional_ptr<CatalogEntry> entry) {
+	auto holder = entry;
+	for (idx_t i = 0; !holder && i < std::size(RELATION_KINDS); i++) {
+		if (RELATION_KINDS[i] != type) {
+			holder = retriever.GetEntry(AclMode::NoRights, EntryLookupInfo(RELATION_KINDS[i], name),
+			                            OnEntryNotFound::RETURN_NULL);
+		}
+	}
+	if (!holder || holder->type == type) {
+		return;
+	}
+	auto extra_info = Exception::InitializeExtraInfo("WRONG_OBJECT_TYPE", optional_idx());
+	auto actual_kind = RelationKind(holder->type);
+	extra_info["hint"] =
+	    StringUtil::Format("Use DROP %s to remove %s.", StringUtil::Upper(actual_kind), WithArticle(actual_kind));
+	throw CatalogException(extra_info, StringUtil::Format("\"%s\" is not %s", name.Name().GetIdentifierName(),
+	                                                      WithArticle(RelationKind(type))));
+}
+
+bool Binder::BindDropCatalogLevel(const DropInfo &info, const ObjectReference &object) {
+	auto found =
+	    entry_retriever.Find(AclMode::Drop, EntryLookupInfo(info.type, object.name), OnEntryNotFound::RETURN_NULL);
+	if (found.entry && found.entry->type == CatalogType::TABLESPACE_ENTRY && found.entry->internal) {
+		throw PermissionException("permission denied for tablespace %s", found.entry->name.GetIdentifierName());
+	}
+	if (found.entry || !found.hidden) {
+		return true;
+	}
+	if (info.if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+		throw CatalogException::MissingObject(info.type, object.name.Name());
+	}
+	return false;
+}
+
+bool Binder::BindDrop(const DropInfo &info, ObjectReference &object, StatementProperties &properties) {
 	object.type = info.type;
 	switch (info.type) {
 	case CatalogType::SCHEMA_ENTRY: {
@@ -45,9 +101,15 @@ void Binder::BindDrop(const DropInfo &info, ObjectReference &object, StatementPr
 		auto &path = object.name.Path();
 		auto &catalog = Catalog::GetCatalog(context, path.front());
 		properties.RegisterDBModify(catalog, context, DatabaseModificationType::DROP_CATALOG_ENTRY);
-		entry_retriever.GetSchema(path.front(), vector<Identifier>(path.begin() + 1, path.end()), AclMode::Drop,
-		                          OnEntryNotFound::RETURN_NULL);
-		break;
+		const vector<Identifier> schema_path(path.begin() + 1, path.end());
+		auto found = entry_retriever.FindSchema(AclMode::Drop, path.front(), schema_path, OnEntryNotFound::RETURN_NULL);
+		if (found.schema || !found.hidden) {
+			return true;
+		}
+		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return false;
+		}
+		throw CatalogException::MissingEntry(EntryLookupInfo(info.type, object.name), string());
 	}
 	case CatalogType::VIEW_ENTRY:
 	case CatalogType::SEQUENCE_ENTRY:
@@ -58,9 +120,6 @@ void Binder::BindDrop(const DropInfo &info, ObjectReference &object, StatementPr
 	case CatalogType::TYPE_ENTRY:
 	case CatalogType::JOB_ENTRY:
 	case CatalogType::TOKENIZER_ENTRY: {
-		// Resolve the catalog + (possibly nested) schema path. A leading component is the catalog when it names an
-		// attached database, and otherwise the outermost schema of a nested schema path. The entry lookup below
-		// navigates whatever qualification comes out of this.
 		object.name = BindTableName(object.name);
 		auto catalog = Catalog::GetCatalogEntry(context, object.name.Catalog());
 		if (catalog) {
@@ -70,26 +129,30 @@ void Binder::BindDrop(const DropInfo &info, ObjectReference &object, StatementPr
 		optional_ptr<CatalogEntry> entry;
 		if (info.type == CatalogType::MACRO_ENTRY || info.type == CatalogType::TABLE_MACRO_ENTRY) {
 			// We also support "DROP MACRO" (instead of "DROP MACRO TABLE") for table macros
-			entry = BindRoutine({object.name, object.func_parameters, object.has_func_args,
-			                     info.is_routine || !info.is_procedure, info.is_routine || info.is_procedure, info.type,
-			                     info.is_macro && !object.has_func_args},
-			                    AclMode::Drop, info.if_not_found, true)
-			            .entry;
-			if (entry && entry->type == CatalogType::TABLE_MACRO_ENTRY) {
+			object.include_functions = info.is_routine || !info.is_procedure;
+			object.include_procedures = info.is_routine || info.is_procedure;
+			entry = BindRoutine(object.name, object, AclMode::Drop, info.if_not_found, info.type,
+			                    info.is_macro && !object.has_func_args, true);
+			if (!entry) {
+				return false;
+			}
+			if (entry->type == CatalogType::TABLE_MACRO_ENTRY) {
 				// Change type to table macro so future lookups get the correct one
 				object.type = CatalogType::TABLE_MACRO_ENTRY;
 			}
 		} else {
-			EntryLookupInfo entry_lookup(info.type, object.name, AclMode::Drop);
-			auto if_not_found = info.if_not_found;
+			const EntryLookupInfo lookup(info.type, object.name);
+			entry = entry_retriever.Find(AclMode::Drop, lookup, OnEntryNotFound::RETURN_NULL).entry;
 			if (catalog && catalog->Compatibility() == SqlCompatibility::POSTGRES &&
 			    Catalog::InRelationNamespace(info.type)) {
-				if_not_found = OnEntryNotFound::RETURN_NULL;
+				RequireRelationKind(entry_retriever, info.type, object.name, entry);
 			}
-			entry = entry_retriever.GetEntry(entry_lookup, if_not_found);
+			if (!entry && info.if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+				entry = entry_retriever.GetEntry(AclMode::Drop, lookup, OnEntryNotFound::THROW_EXCEPTION);
+			}
 		}
 		if (!entry) {
-			break;
+			return false;
 		}
 		if (entry->internal) {
 			throw CatalogException("Cannot drop internal catalog entry %s!", entry->name);
@@ -102,23 +165,22 @@ void Binder::BindDrop(const DropInfo &info, ObjectReference &object, StatementPr
 			// we can only drop temporary schema entries in read-only mode
 			properties.RegisterDBModify(entry->ParentCatalog(), context, DatabaseModificationType::DROP_CATALOG_ENTRY);
 		}
-		break;
+		return true;
 	}
 	case CatalogType::ROLE_ENTRY:
+		Check<StatementRule::DropRole>(CheckAs()).Require();
 		BindDropRole(object.name.Name());
-		break;
+		return true;
 	case CatalogType::FOREIGN_SERVER_ENTRY:
 	case CatalogType::SUBSCRIPTION_ENTRY: {
 		auto &catalog = Catalog::GetCatalog(context, BindCatalog(object.name.Catalog()));
 		object.name = QualifiedName(catalog.GetName(), Identifier(), object.name.Name());
 		properties.RegisterDBModify(catalog, context, DatabaseModificationType::DROP_CATALOG_ENTRY);
-		entry_retriever.GetEntry(EntryLookupInfo(info.type, object.name, AclMode::Drop), OnEntryNotFound::RETURN_NULL);
-		break;
+		return BindDropCatalogLevel(info, object);
 	}
 	case CatalogType::TABLESPACE_ENTRY:
 	case CatalogType::DATABASE_ENTRY:
-		entry_retriever.GetEntry(EntryLookupInfo(info.type, object.name, AclMode::Drop), OnEntryNotFound::RETURN_NULL);
-		break;
+		return BindDropCatalogLevel(info, object);
 	default:
 		throw BinderException("Unknown catalog type for drop statement: '%s'", CatalogTypeToString(info.type));
 	}
@@ -136,7 +198,7 @@ BoundStatement Binder::Bind(DropStatement &stmt) {
 		properties.requires_valid_transaction = false;
 		break;
 	case CatalogType::SECRET_ENTRY:
-		RequireSuperuser(CheckAs());
+		Check<StatementRule::DropSecret>(CheckAs()).Require();
 		//! Secrets are stored in the secret manager; they can always be dropped
 		properties.requires_valid_transaction = false;
 		break;
@@ -146,8 +208,7 @@ BoundStatement Binder::Bind(DropStatement &stmt) {
 	default: {
 		vector<ObjectReference> visible;
 		for (auto &object : info.objects) {
-			BindDrop(info, object, properties);
-			if (ActsOnVisibleTarget(info.type, object.name, info.if_not_found)) {
+			if (BindDrop(info, object, properties)) {
 				visible.push_back(std::move(object));
 			}
 		}

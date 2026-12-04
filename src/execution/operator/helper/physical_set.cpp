@@ -72,7 +72,7 @@ void PhysicalSet::SetCustomVariable(ClientContext &context, const Identifier &na
 
 void PhysicalSet::SetVariable(ClientContext &context, const Identifier &name, SetScope scope, const Value &value,
                               bool check_access, optional_ptr<const RoleAccess> role) {
-	auto &checked_as = role ? *role : context.CurrentRole();
+	auto &checked_as = role ? *role : Role(context);
 	auto &config = DBConfig::GetConfig(context);
 	config.CheckLock(name);
 	auto option = DBConfig::GetOptionByName(name);
@@ -90,7 +90,7 @@ void PhysicalSet::SetVariable(ClientContext &context, const Identifier &name, Se
 		}
 		const auto variable_scope = GetSettingScope(extension_option, scope);
 		if (check_access) {
-			Settings::CheckChange(context, checked_as, name, extension_option.access, variable_scope);
+			Settings::CheckChange(checked_as, name, extension_option.access, variable_scope);
 		}
 		if (value.IsNull() && extension_option.refuses_null) {
 			throw InvalidInputException("%s setting cannot be NULL", name.GetIdentifierName());
@@ -108,7 +108,7 @@ void PhysicalSet::SetVariable(ClientContext &context, const Identifier &name, Se
 	}
 	SetScope variable_scope = GetSettingScope(*option, scope);
 	if (check_access) {
-		Settings::CheckChange(context, checked_as, name, option->access, variable_scope);
+		Settings::CheckChange(checked_as, name, option->access, variable_scope);
 	}
 	Value input_val = value.CastAs(context, DBConfig::ParseLogicalType(option->parameter_type));
 	context.OnSettingChange(
@@ -189,15 +189,19 @@ SetScope PhysicalSet::GetSettingScope(const ConfigurationOption &option, SetScop
 
 SourceResultType PhysicalSet::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                               OperatorSourceInput &input) const {
-	if (scope == SetScope::LOCAL && context.client.transaction.IsAutoCommit()) {
-		const char *msg = "SET LOCAL can only be used in transaction blocks";
-		if (!context.client.EmitWarning(msg, "NO_ACTIVE_SQL_TRANSACTION")) {
-			throw InvalidInputException(msg);
-		}
-	}
-	const auto role = context.client.CallerAccess(caller_role);
-	SetVariable(context.client, Identifier(std::string_view(name.data(), name.size())), scope, value, true, &role);
+	WarnOutsideTransaction(context.client, scope, "SET LOCAL");
+	SetVariable(context.client, Identifier(std::string_view(name.data(), name.size())), scope, value, false);
 	return SourceResultType::FINISHED;
+}
+
+void PhysicalSet::WarnOutsideTransaction(ClientContext &context, SetScope scope, const char *statement) {
+	if (scope != SetScope::LOCAL || !context.transaction.IsAutoCommit()) {
+		return;
+	}
+	const auto msg = StringUtil::Format("%s can only be used in transaction blocks", statement);
+	if (!context.EmitWarning(msg.c_str(), "NO_ACTIVE_SQL_TRANSACTION")) {
+		throw InvalidInputException(msg);
+	}
 }
 
 } // namespace duckdb

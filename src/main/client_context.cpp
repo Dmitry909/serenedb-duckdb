@@ -7,6 +7,7 @@
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/catalog/permissions.hpp"
 #include "duckdb/common/chrono.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
@@ -1063,59 +1064,13 @@ static absl::Duration TimeLeft(const optional_idx &deadline) {
 	return absl::Nanoseconds(TimePoint::ToNanos(left));
 }
 
-void ClientContext::ResolveCurrentRole() {
-	if (current_role_id == DConstants::INVALID_INDEX) {
-		current_role = &RoleAccess::System();
-		return;
+const RoleAccess &Role(ClientContext &context, optional_idx bound) {
+	if (!bound.IsValid()) {
+		return context.security.CurrentRole();
 	}
-	current_role = security ? security->Access(current_role_id) : nullptr;
-	if (!current_role) {
-		unknown_role = RoleAccess {.role = current_role_id};
-		current_role = &unknown_role;
-	}
-}
-
-RoleAccess ClientContext::AccessOf(idx_t role) const {
-	return security ? security->AccessOf(role) : RoleAccess {.role = role};
-}
-
-RoleAccess ClientContext::CallerAccess(optional_idx caller) const {
-	return caller.IsValid() ? AccessOf(caller.GetIndex()) : CurrentRole();
-}
-
-void ClientContext::SetCurrentRole(idx_t role) {
-	current_role_id = role;
-	InstallSecurity(db->GetSecurity());
-}
-
-void ClientContext::InstallSecurity(shared_ptr<const SecuritySnapshot> snapshot) {
-	security_database = client_data->default_database;
-	auto database = snapshot ? snapshot->ForDatabase(security_database) : nullptr;
-	security_base = std::move(snapshot);
-	security = database ? std::move(database) : security_base;
-	ResolveCurrentRole();
-}
-
-void ClientContext::RefreshSecurity() {
-	if (transaction.HasActiveTransaction()) {
-		auto &meta = MetaTransaction::Get(*this);
-		auto &cluster = Catalog::GetSystemCatalog(*this);
-		auto cluster_transaction = meta.TryGetTransaction(cluster.GetAttached());
-		if (cluster_transaction && !cluster_transaction->IsReadOnly()) {
-			const auto version = cluster.GetCatalogVersion(*this).GetIndex();
-			if (!local_security || local_security_version != version) {
-				local_security_version = version;
-				local_security = SecuritySnapshot::Build(cluster, cluster.GetCatalogTransaction(*this));
-			}
-			if (security_base != local_security || security_database != client_data->default_database) {
-				InstallSecurity(local_security);
-			}
-			return;
-		}
-	}
-	if (db->CurrentSecurity() != security_base.get() || security_database != client_data->default_database) {
-		InstallSecurity(db->GetSecurity());
-	}
+	static const RoleAccess NOBODY;
+	auto access = context.security.snapshot ? context.security.snapshot->Access(bound.GetIndex()) : nullptr;
+	return access ? *access : NOBODY;
 }
 
 bool ClientContext::FileSecretsVisible() const {
@@ -1131,9 +1086,9 @@ void ClientContext::CheckFileAccess(const string &requested, RoleCapability suff
 		return;
 	}
 	const auto holds = [&](const RoleAccess &role) {
-		return role.is_superuser || (role.capabilities & sufficient) != RoleCapability::None;
+		return role.is_superuser || role.Uses(sufficient);
 	};
-	if (!access_scope && holds(CurrentRole())) {
+	if (!access_scope && holds(security.CurrentRole())) {
 		return;
 	}
 	const auto path = DBConfig::GetConfig(*this).SanitizeAllowedPath(requested);
@@ -1156,7 +1111,7 @@ void ClientContext::CheckFileAccess(const string &requested, RoleCapability suff
 	bool allowed;
 	if (access_scope) {
 		auto properties = access_scope->properties.get_mutable();
-		auto &role = access_scope->role ? *access_scope->role : CurrentRole();
+		auto &role = access_scope->role ? *access_scope->role : security.CurrentRole();
 		allowed = access_scope->catalog || absl::c_any_of(access_scope->storage_locations, covers);
 		if (!allowed && holds(role)) {
 			allowed = true;
@@ -1175,13 +1130,11 @@ void ClientContext::CheckFileAccess(const string &requested, RoleCapability suff
 		allowed = properties && (stored(*properties) || absl::c_any_of(properties->file_grants, granted));
 	}
 	if (!allowed) {
-		throw PermissionException(
-		    {{"detail", sufficient == RoleCapability::WriteServerFiles
-		                    ? "Only roles with privileges of the \"pg_write_server_files\" role may write to server "
-		                      "files and URLs."
-		                    : "Only roles with privileges of the \"pg_read_server_files\" role may read server files "
-		                      "and URLs."}},
-		    StringUtil::Format("permission denied to access \"%s\"", requested));
+		throw PermissionException::WithDetail(
+		    sufficient == RoleCapability::WriteServerFiles
+		        ? "Only roles with privileges of the \"pg_write_server_files\" role may write to server files and URLs."
+		        : "Only roles with privileges of the \"pg_read_server_files\" role may read server files and URLs.",
+		    "permission denied to access \"%s\"", requested);
 	}
 }
 
@@ -1571,7 +1524,7 @@ unique_ptr<QueryResult> ClientContext::Execute(const shared_ptr<Relation> &relat
 	return ErrorResult<QueryResult>(ErrorData(err_str));
 }
 
-SettingLookupResult ClientContext::TryGetCurrentSetting(const Identifier &key, Value &result) const {
+SettingLookupResult ClientContext::TryGetCurrentSetting(NoCheckTag, const Identifier &key, Value &result) const {
 	optional_ptr<const ConfigurationOption> option;
 	// try to get the setting index
 	auto &db_config = DBConfig::GetConfig(*this);
@@ -1598,6 +1551,18 @@ SettingLookupResult ClientContext::TryGetCurrentSetting(const Identifier &key, V
 	}
 	// setting is not set - get the default value
 	return DBConfig::TryGetDefaultValue(option, result);
+}
+
+SettingLookupResult ClientContext::TryGetFileSetting(const Identifier &key, Value &result) const {
+	if (!FileSecretsVisible() && DBConfig::GetConfig(*this).credential_settings.count(key)) {
+		return SettingLookupResult();
+	}
+	return TryGetCurrentSetting(NoCheck, key, result);
+}
+
+SettingLookupResult ClientContext::TryGetCurrentSetting(const RoleAccess &role, const Identifier &key, Value &result) {
+	Settings::CheckRead(*this, key, role);
+	return TryGetCurrentSetting(NoCheck, key, result);
 }
 
 SettingLookupResult ClientContext::TryGetCurrentUserSetting(idx_t setting_index, Value &result) const {

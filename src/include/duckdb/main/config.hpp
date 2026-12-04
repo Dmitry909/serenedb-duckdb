@@ -244,8 +244,7 @@ public:
 	//! Database configuration variables as controlled by SET
 	GlobalUserSettings user_settings;
 	identifier_set_t hidden_settings;
-	idx_t bootstrap_role = 0;
-	idx_t database_owner_role = 0;
+	identifier_set_t credential_settings;
 
 public:
 	DUCKDB_API static DBConfig &GetConfig(ClientContext &context);

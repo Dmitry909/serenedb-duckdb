@@ -74,10 +74,7 @@ public:
 	BoundAggregateFunction &GetBoundFunction() const {
 		return bound_function;
 	}
-	bool HasBinder() const {
-		return binder != nullptr;
-	}
-	Binder &GetBinder();
+	DUCKDB_API const RoleAccess &Role() const;
 
 private:
 	BoundAggregateFunction &bound_function;

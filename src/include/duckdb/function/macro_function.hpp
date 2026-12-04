@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "duckdb/catalog/permissions.hpp"
+#include "duckdb/catalog/acl.hpp"
 #include "duckdb/common/enums/sql_compatibility.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -18,6 +18,7 @@
 namespace duckdb {
 class Binder;
 class FunctionExpression;
+class MacroCatalogEntry;
 
 class ScalarMacroFunction;
 
@@ -85,13 +86,14 @@ public:
 	void FinalizeDeserialization();
 
 	static MacroBindResult BindMacroFunction(
-	    Binder &binder, const vector<unique_ptr<MacroFunction>> &macro_functions, const Identifier &name,
-	    SqlCompatibility compatibility, FunctionExpression &function_expr,
+	    Binder &binder, const MacroCatalogEntry &macro, FunctionExpression &function_expr,
 	    vector<unique_ptr<ParsedExpression>> &positional_arguments,
 	    InsertionOrderPreservingMap<unique_ptr<ParsedExpression>, Identifier, identifier_map_t<idx_t>> &named_arguments,
 	    idx_t depth, optional_ptr<vector<DummyBinding>> lambda_bindings = nullptr,
 	    optional_ptr<ExpressionBinder> argument_binder = nullptr,
 	    optional_ptr<MacroBoundArguments> bound_arguments = nullptr);
+	static optional_idx Cost(ClientContext &context, const MacroCatalogEntry &macro,
+	                         const vector<LogicalType> &arguments);
 	static unique_ptr<DummyBinding>
 	CreateDummyBinding(const MacroFunction &macro_def, const Identifier &name,
 	                   vector<unique_ptr<ParsedExpression>> &positional_arguments,
