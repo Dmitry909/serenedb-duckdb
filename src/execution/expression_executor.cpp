@@ -166,6 +166,8 @@ bool ExpressionExecutor::TryEvaluateScalar(ClientContext &context, const Express
 }
 
 void ExpressionExecutor::Verify(const Expression &expr, Vector &vector, idx_t count) {
+#ifdef D_ASSERT_IS_ENABLED
+	DUCKDB_DEBUG_VERIFY_GUARD();
 	D_ASSERT(expr.GetReturnType().id() == vector.GetType().id());
 	vector.Verify();
 	if (expr.GetVerificationStats()) {
@@ -227,6 +229,7 @@ void ExpressionExecutor::Verify(const Expression &expr, Vector &vector, idx_t co
 			vector.Verify();
 		}
 	}
+#endif
 }
 
 unique_ptr<ExpressionState> ExpressionExecutor::InitializeState(const Expression &expr,
@@ -258,13 +261,12 @@ void ExpressionExecutor::Execute(const Expression &expr, ExpressionState *state,
 #ifdef DEBUG
 	// The result vector must be used for the first time, or must be reset.
 	// Otherwise, the validity mask can contain previous (now incorrect) data.
-	if (result.GetVectorType() == VectorType::FLAT_VECTOR) {
-		// We do not initialize vector caches for these expressions.
-		if (expr.GetExpressionClass() != ExpressionClass::BOUND_REF &&
-		    expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
-		    expr.GetExpressionClass() != ExpressionClass::BOUND_PARAMETER) {
-			D_ASSERT(FlatVector::ValidityMutable(result).CheckAllValid(count));
-		}
+	// We do not initialize vector caches for these expressions.
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_REF &&
+	    expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+	    expr.GetExpressionClass() != ExpressionClass::BOUND_PARAMETER &&
+	    result.GetVectorType() == VectorType::FLAT_VECTOR) {
+		D_ASSERT(FlatVector::ValidityMutable(result).CheckAllValid(count));
 	}
 #endif
 
