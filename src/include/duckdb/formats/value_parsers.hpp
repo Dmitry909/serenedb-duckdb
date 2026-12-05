@@ -12,7 +12,10 @@
 #include "duckdb/common/operator/decimal_cast_operators.hpp"
 #include "duckdb/common/operator/double_cast_operator.hpp"
 #include "duckdb/common/operator/integer_cast_operator.hpp"
+#include "duckdb/common/swar.hpp"
+#include "duckdb/common/types/cast_helpers.hpp"
 #include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/scalar/strftime_format.hpp"
@@ -21,25 +24,9 @@
 
 namespace duckdb {
 
-inline constexpr uint64_t VALUE_POWERS_OF_TEN[] = {1,
-                                                   10,
-                                                   100,
-                                                   1000,
-                                                   10000,
-                                                   100000,
-                                                   1000000,
-                                                   10000000,
-                                                   100000000,
-                                                   1000000000,
-                                                   10000000000,
-                                                   100000000000,
-                                                   1000000000000,
-                                                   10000000000000,
-                                                   100000000000000,
-                                                   1000000000000000,
-                                                   10000000000000000,
-                                                   100000000000000000,
-                                                   1000000000000000000};
+inline uint64_t PowerOfTen(idx_t exponent) {
+	return static_cast<uint64_t>(NumericHelper::POWERS_OF_TEN[exponent]);
+}
 
 inline bool DigitsAreValid(uint64_t chunk) {
 	const uint64_t high = chunk & 0xF0F0F0F0F0F0F0F0ULL;
@@ -84,7 +71,7 @@ inline bool ScalarDigits(const char *value, idx_t count, uint64_t &out) {
 }
 
 [[gnu::always_inline]] inline idx_t FindByte(const char *value, idx_t size, const char *limit, char byte) {
-	const uint64_t pattern = 0x0101010101010101ULL * static_cast<uint8_t>(byte);
+	const uint64_t pattern = SwarWord::Repeat(static_cast<uint8_t>(byte));
 	for (idx_t pos = 0; pos < size; pos += 8) {
 		if (value + pos + 8 > limit) {
 			for (; pos < size; pos++) {
@@ -96,13 +83,20 @@ inline bool ScalarDigits(const char *value, idx_t count, uint64_t &out) {
 		}
 		uint64_t chunk;
 		memcpy(&chunk, value + pos, sizeof(chunk));
-		const uint64_t matched = chunk ^ pattern;
-		const uint64_t found = (matched - 0x0101010101010101ULL) & ~matched & 0x8080808080808080ULL;
+		const uint64_t found = SwarWord::MaybeZeroBytes(chunk ^ pattern);
 		if (found) {
 			return MinValue<idx_t>(pos + (std::countr_zero(found) >> 3), size);
 		}
 	}
 	return size;
+}
+
+[[gnu::always_inline]] inline void MakeString(const char *value, idx_t size, const char *limit, string_t &out) {
+	if (size <= string_t::INLINE_LENGTH && limit - value >= static_cast<std::ptrdiff_t>(string_t::INLINE_BYTES)) {
+		out.SetInlined(value, static_cast<uint32_t>(size));
+		return;
+	}
+	out = string_t(value, UnsafeNumericCast<uint32_t>(size));
 }
 
 [[gnu::always_inline]] inline bool ParseDigits(const char *value, idx_t count, const char *limit, uint64_t &out) {
@@ -150,54 +144,88 @@ template <class T>
 	return true;
 }
 
-template <class T>
-[[gnu::always_inline]] inline bool FastDecimal(const char *value, idx_t size, const char *limit, T &out, char separator,
-                                               uint8_t width, uint8_t scale) {
-	if (size == 0 || width > 18) {
+struct SplitNumber {
+	const char *digits;
+	idx_t remaining;
+	idx_t integer_digits;
+	idx_t fraction_digits;
+	bool negative;
+	bool dot;
+};
+
+[[gnu::always_inline]] inline bool SplitDecimalDigits(const char *value, idx_t size, const char *limit, char separator,
+                                                      SplitNumber &split) {
+	if (size == 0) {
 		return false;
 	}
 	idx_t pos = 0;
-	bool negative = false;
+	split.negative = false;
 	if (value[0] == '-') {
-		negative = true;
+		split.negative = true;
 		pos = 1;
 	}
-	const char *digits = value + pos;
-	const idx_t remaining = size - pos;
-	const idx_t integer_digits = FindByte(digits, remaining, limit, separator);
-	const bool dot = integer_digits < remaining;
-	const idx_t fraction_digits = dot ? remaining - integer_digits - 1 : 0;
-	if (integer_digits == 0 || integer_digits > static_cast<idx_t>(width - scale) || fraction_digits > scale ||
-	    (dot && fraction_digits == 0)) {
-		return false;
-	}
-	if (dot && remaining <= 9 && digits + 8 <= limit) {
+	split.digits = value + pos;
+	split.remaining = size - pos;
+	split.integer_digits = FindByte(split.digits, split.remaining, limit, separator);
+	split.dot = split.integer_digits < split.remaining;
+	split.fraction_digits = split.dot ? split.remaining - split.integer_digits - 1 : 0;
+	return split.integer_digits != 0 && !(split.dot && split.fraction_digits == 0);
+}
+
+[[gnu::always_inline]] inline bool JoinedDigits(const SplitNumber &split, const char *limit, uint64_t &out) {
+	const char *digits = split.digits;
+	if (split.dot && split.remaining <= 9 && digits + 8 <= limit) {
 		uint64_t chunk;
 		memcpy(&chunk, digits, sizeof(chunk));
-		const uint64_t integer_bytes = ~uint64_t(0) >> (64 - 8 * integer_digits);
+		const uint64_t integer_bytes = ~uint64_t(0) >> (64 - 8 * split.integer_digits);
 		chunk = (chunk & integer_bytes) | ((chunk >> 8) & ~integer_bytes);
-		if (remaining == 9) {
+		if (split.remaining == 9) {
 			chunk = (chunk & 0x00FFFFFFFFFFFFFFULL) | (static_cast<uint64_t>(static_cast<uint8_t>(digits[8])) << 56);
 		}
-		uint64_t joined;
-		if (!ChunkDigits(chunk, remaining - 1, joined)) {
-			return false;
-		}
-		const auto result = static_cast<int64_t>(joined * VALUE_POWERS_OF_TEN[scale - fraction_digits]);
-		out = static_cast<T>(negative ? -result : result);
-		return true;
+		return ChunkDigits(chunk, split.remaining - 1, out);
 	}
 	uint64_t integer;
-	if (!ParseDigits(digits, integer_digits, limit, integer)) {
+	if (!ParseDigits(digits, split.integer_digits, limit, integer)) {
 		return false;
 	}
 	uint64_t fraction = 0;
-	if (fraction_digits && !ParseDigits(digits + integer_digits + 1, fraction_digits, limit, fraction)) {
+	if (split.dot && !ParseDigits(digits + split.integer_digits + 1, split.fraction_digits, limit, fraction)) {
 		return false;
 	}
-	const auto result = static_cast<int64_t>(integer * VALUE_POWERS_OF_TEN[scale] +
-	                                         fraction * VALUE_POWERS_OF_TEN[scale - fraction_digits]);
-	out = static_cast<T>(negative ? -result : result);
+	out = integer * PowerOfTen(split.fraction_digits) + fraction;
+	return true;
+}
+
+template <class T>
+[[gnu::always_inline]] inline bool FastDecimal(const char *value, idx_t size, const char *limit, T &out, char separator,
+                                               uint8_t width, uint8_t scale) {
+	SplitNumber split;
+	if (width > 18 || !SplitDecimalDigits(value, size, limit, separator, split) ||
+	    split.integer_digits > static_cast<idx_t>(width - scale) || split.fraction_digits > scale) {
+		return false;
+	}
+	uint64_t joined;
+	if (!JoinedDigits(split, limit, joined)) {
+		return false;
+	}
+	const auto result = static_cast<int64_t>(joined * PowerOfTen(scale - split.fraction_digits));
+	out = static_cast<T>(split.negative ? -result : result);
+	return true;
+}
+
+[[gnu::always_inline]] inline bool FastDouble(const char *value, idx_t size, const char *limit, double &out,
+                                              char separator) {
+	SplitNumber split;
+	if (!SplitDecimalDigits(value, size, limit, separator, split) ||
+	    split.integer_digits + split.fraction_digits > 15) {
+		return false;
+	}
+	uint64_t mantissa;
+	if (!JoinedDigits(split, limit, mantissa)) {
+		return false;
+	}
+	const double magnitude = static_cast<double>(mantissa) / NumericHelper::DOUBLE_POWERS_OF_TEN[split.fraction_digits];
+	out = split.negative ? -magnitude : magnitude;
 	return true;
 }
 
@@ -225,6 +253,20 @@ template <class T>
 	if (year == 0 || month == 0 || month > 12 || day == 0) {
 		return false;
 	}
+	const auto shifted = static_cast<uint32_t>(year - (Date::EPOCH_YEAR - Date::YEAR_INTERVAL));
+	if (shifted < 2 * Date::YEAR_INTERVAL) {
+		const bool late = shifted >= Date::YEAR_INTERVAL;
+		const uint32_t index = late ? shifted - Date::YEAR_INTERVAL : shifted;
+		const int32_t year_days = Date::CUMULATIVE_YEAR_DAYS[index];
+		const bool leap_year = Date::CUMULATIVE_YEAR_DAYS[index + 1] - year_days == 366;
+		const int32_t *cumulative = leap_year ? Date::CUMULATIVE_LEAP_DAYS : Date::CUMULATIVE_DAYS;
+		if (day > static_cast<uint32_t>(cumulative[month] - cumulative[month - 1])) {
+			return false;
+		}
+		const int32_t year_start = late ? year_days : year_days - Date::DAYS_PER_YEAR_INTERVAL;
+		out = date_t(year_start + cumulative[month - 1] + static_cast<int32_t>(day) - 1);
+		return true;
+	}
 	const bool leap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
 	static constexpr uint8_t DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
 	if (day > DAYS[month - 1] + (month == 2 && leap)) {
@@ -239,15 +281,71 @@ template <class T>
 	return true;
 }
 
+inline bool IsIsoDateFormat(const StrpTimeFormat &format) {
+	return format.format_specifier == "%Y-%m-%d";
+}
+
+[[gnu::always_inline]] inline bool FastTimestamp(const char *value, idx_t size, timestamp_t &out) {
+	static constexpr idx_t SECONDS_END = 19;
+	static constexpr idx_t MAX_FRACTION = 6;
+	if (size < SECONDS_END || (size > SECONDS_END && (size == SECONDS_END + 1 || value[SECONDS_END] != '.' ||
+	                                                  size > SECONDS_END + 1 + MAX_FRACTION))) {
+		return false;
+	}
+	if (value[10] != ' ' && value[10] != 'T') {
+		return false;
+	}
+	date_t date;
+	if (!FastDate(value, 10, date)) {
+		return false;
+	}
+	uint64_t clock;
+	memcpy(&clock, value + 11, sizeof(clock));
+	static constexpr uint64_t COLONS = 0x0000FF0000FF0000ULL;
+	if ((clock & COLONS) != 0x00003A00003A0000ULL) {
+		return false;
+	}
+	const uint64_t digits = (clock & ~COLONS) | 0x0000300000300000ULL;
+	if (!DigitsAreValid(digits)) {
+		return false;
+	}
+	const uint64_t numbers = digits & 0x0F0F0F0F0F0F0F0FULL;
+	const auto hour = static_cast<int64_t>((numbers & 0xFF) * 10 + ((numbers >> 8) & 0xFF));
+	const auto minute = static_cast<int64_t>(((numbers >> 24) & 0xFF) * 10 + ((numbers >> 32) & 0xFF));
+	const auto second = static_cast<int64_t>(((numbers >> 48) & 0xFF) * 10 + (numbers >> 56));
+	if (hour > 23 || minute > 59 || second > 59) {
+		return false;
+	}
+	int64_t micros = 0;
+	idx_t pos = SECONDS_END + 1;
+	for (; pos < size; pos++) {
+		const auto digit = static_cast<uint8_t>(value[pos] - '0');
+		if (digit > 9) {
+			return false;
+		}
+		micros = micros * 10 + digit;
+	}
+	static constexpr int64_t SCALE[] = {1000000, 100000, 10000, 1000, 100, 10, 1};
+	micros *= SCALE[size > SECONDS_END ? size - SECONDS_END - 1 : 0];
+	out = timestamp_t(static_cast<int64_t>(date.days) * Interval::MICROS_PER_DAY +
+	                  ((hour * 60 + minute) * 60 + second) * Interval::MICROS_PER_SEC + micros);
+	return true;
+}
+
 template <class T>
 struct ParsedAs {
 	using type = T;
 };
 
+[[gnu::always_inline]] inline bool StrictRefusesFast(const char *value, idx_t size, bool strict) {
+	return strict && size > 1 && value[0] == '0' && value[1] >= '0' && value[1] <= '9';
+}
+
 template <class T>
 struct SignedParser {
 	[[gnu::always_inline]] bool operator()(const char *value, idx_t size, T &out) const {
-		return (!strict && FastInteger<T>(value, size, limit, out)) || Slow(value, size, out);
+		return (!StrictRefusesFast(value, size, strict) && FastInteger<T>(value, size, limit, out)) ||
+		       Slow(value, size, out);
 	}
 	[[gnu::noinline]] bool Slow(const char *value, idx_t size, T &out) const {
 		return TrySimpleIntegerCast<T>(value, size, out, strict);
@@ -259,7 +357,8 @@ struct SignedParser {
 template <class T>
 struct UnsignedParser {
 	[[gnu::always_inline]] bool operator()(const char *value, idx_t size, T &out) const {
-		return (!strict && FastInteger<T>(value, size, limit, out)) || Slow(value, size, out);
+		return (!StrictRefusesFast(value, size, strict) && FastInteger<T>(value, size, limit, out)) ||
+		       Slow(value, size, out);
 	}
 	[[gnu::noinline]] bool Slow(const char *value, idx_t size, T &out) const {
 		return TrySimpleIntegerCast<T, false>(value, size, out, strict);
@@ -283,6 +382,24 @@ struct DecimalParser {
 	char separator;
 	uint8_t width;
 	uint8_t scale;
+	bool strict;
+};
+
+template <class T>
+struct DoubleParser {
+	[[gnu::always_inline]] bool operator()(const char *value, idx_t size, T &out) const {
+		if constexpr (std::is_same<T, double>::value) {
+			if (!StrictRefusesFast(value, size, strict) && FastDouble(value, size, limit, out, separator)) {
+				return true;
+			}
+		}
+		return Slow(value, size, out);
+	}
+	[[gnu::noinline]] bool Slow(const char *value, idx_t size, T &out) const {
+		return TryDoubleCast<T>(value, size, out, strict, separator);
+	}
+	const char *limit;
+	char separator;
 	bool strict;
 };
 
@@ -329,17 +446,13 @@ bool WithValueParser(const LogicalType &type, const ValueParseContext &context, 
 			return TryCast::Operation<string_t, uhugeint_t>(string_t(value, NumericCast<uint32_t>(size)), out, strict);
 		});
 	case LogicalTypeId::DOUBLE:
-		return fn(ParsedAs<double>(), [separator, strict](const char *value, idx_t size, double &out) {
-			return TryDoubleCast<double>(value, size, out, strict, separator);
-		});
+		return fn(ParsedAs<double>(), DoubleParser<double> {limit, separator, strict});
 	case LogicalTypeId::FLOAT:
-		return fn(ParsedAs<float>(), [separator, strict](const char *value, idx_t size, float &out) {
-			return TryDoubleCast<float>(value, size, out, strict, separator);
-		});
+		return fn(ParsedAs<float>(), DoubleParser<float> {limit, separator, strict});
 	case LogicalTypeId::DATE: {
 		const auto format = context.date_format;
 		if (!format->Empty()) {
-			const bool iso = format->format_specifier == "%Y-%m-%d";
+			const bool iso = IsIsoDateFormat(*format);
 			return fn(ParsedAs<date_t>(), [format, iso](const char *value, idx_t size, date_t &out) {
 				return (iso && FastDate(value, size, out)) || format->TryParseDate(value, size, out);
 			});
@@ -368,6 +481,9 @@ bool WithValueParser(const LogicalType &type, const ValueParseContext &context, 
 			});
 		}
 		return fn(ParsedAs<timestamp_t>(), [tz, strict](const char *value, idx_t size, timestamp_t &out) {
+			if (!tz && FastTimestamp(value, size, out)) {
+				return true;
+			}
 			return Timestamp::TryConvertTimestamp(value, size, out, tz, nullptr, strict) ==
 			       TimestampCastResult::SUCCESS;
 		});
@@ -390,11 +506,19 @@ bool WithValueParser(const LogicalType &type, const ValueParseContext &context, 
 		}
 	}
 	default:
-		throw InternalException("No value parser for %s", type.ToString());
+		return unsupported();
 	}
 }
 
+template <class FORM, class FN>
+bool WithValueParser(const LogicalType &type, const ValueParseContext &context, FN &&fn) {
+	return VisitValueParser<FORM>(type, context, std::forward<FN>(fn), [&]() -> bool {
+		throw InternalException("No value parser for %s", type.ToString());
+	});
+}
+
 bool HasValueParser(const LogicalType &type);
+bool ParsesTextDirectly(const LogicalType &type, char thousands_separator, bool zone_names);
 bool ValueParses(const LogicalType &type, const char *value, idx_t size, const ValueParseContext &context);
 
 } // namespace duckdb

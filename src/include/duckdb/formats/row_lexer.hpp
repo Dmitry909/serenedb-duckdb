@@ -45,6 +45,7 @@ struct RowDialect {
 	bool reopen = false;
 	bool empty_space = false;
 	bool quoted_spaces = false;
+	bool physical_lines = false;
 	char line_break = '\n';
 	NewLineIdentifier new_line = NewLineIdentifier::NOT_SET;
 };
@@ -67,27 +68,50 @@ struct RowEvent {
 
 struct RowFields {
 	void Clear() {
+		rows = row_store.get();
+		ends = end_store.get();
 		row_count = 0;
 		end_count = 0;
+		base = 0;
 		anomalies.clear();
+		anomaly_head = 0;
 		extras.clear();
 		open_extras = 0;
 		events.clear();
+		event_head = 0;
 	}
 	void Reserve(idx_t more);
+	bool Fits(idx_t rows_used, idx_t ends_used, idx_t more) const;
 	void Drop(idx_t rows, idx_t ends);
+	void Truncate(idx_t rows, idx_t ends, idx_t columns);
 	void Rebase(uint32_t delta);
 	const RowAnomaly *Anomaly(idx_t row) const;
+	bool HasAnomalies() const {
+		return anomaly_head < anomalies.size();
+	}
 
-	unsafe_unique_array<uint32_t> rows;
-	unsafe_unique_array<uint32_t> ends;
+	uint32_t *rows = nullptr;
+	uint32_t *ends = nullptr;
+	unsafe_unique_array<uint32_t> row_store;
+	unsafe_unique_array<uint32_t> end_store;
 	idx_t capacity = 0;
 	idx_t row_count = 0;
 	idx_t end_count = 0;
+	idx_t base = 0;
 	vector<RowAnomaly> anomalies;
+	idx_t anomaly_head = 0;
 	vector<uint32_t> extras;
 	idx_t open_extras = 0;
 	vector<RowEvent> events;
+	idx_t event_head = 0;
+};
+
+struct RowQuoteScan {
+	idx_t pos = 0;
+	uint64_t in_quotes = 0;
+	uint64_t after_delimiter = 0;
+	uint64_t after_term = 1;
+	uint64_t after_closer = 0;
 };
 
 struct RowCursor {
@@ -147,6 +171,7 @@ struct RowCursor {
 	bool unfinished = false;
 	bool settled = false;
 	bool unterminated = false;
+	bool open_quote = false;
 	bool check_arity = true;
 	bool ok = true;
 };
@@ -183,13 +208,21 @@ public:
 	idx_t Lookahead() const {
 		return dialect.delimiter_size - 1;
 	}
+	bool SettlesAlone() const {
+		return settle_length || dialect.quoting == RowQuoting::NONE;
+	}
 	void Start(RowCursor &cursor, idx_t begin, bool settled, bool check_arity = true) const;
+	void RestartShapes(RowCursor &cursor, idx_t stop, bool quotes, bool ever_quoted, idx_t empty_lines,
+	                   idx_t line_start, idx_t lines) const;
+	bool ScansQuotes() const;
+	bool ScanQuotes(RowQuoteScan &scan, const char *data, idx_t base, idx_t end, bool &end_quoted) const;
 	bool Feed(RowCursor &cursor, const char *data, idx_t base, idx_t end, bool last, RowFields *fields) const;
 	bool Finish(RowCursor &cursor, const char *data, idx_t base, idx_t end, bool eof, RowFields *fields,
 	            CSVState origin_state, CsvRangeEntry &entry) const;
 	idx_t CountLines(const char *data, idx_t base, idx_t begin, idx_t end) const;
 	void CountRows(RowCursor &cursor, const char *data, idx_t base, idx_t end, bool last, RowShapes &shapes) const;
 	void FinishCount(RowCursor &cursor, vector<RowCount> &rows) const;
+	static void UsePortableRuns(bool portable);
 
 private:
 	template <bool EXTRACT, bool SHAPE = false>
@@ -210,6 +243,7 @@ private:
 	bool settle_strict;
 	bool settle_length;
 	bool lean;
+	bool plain_lean;
 	bool lean_shapes;
 	vector<uint64_t> patterns;
 };

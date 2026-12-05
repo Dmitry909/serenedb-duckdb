@@ -1,6 +1,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/types/cast_helpers.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/interval.hpp"
@@ -403,14 +404,8 @@ timestamp_t Timestamp::FromString(const string &str, bool use_offset) {
 }
 
 string Timestamp::ToString(timestamp_t timestamp) {
-	if (!timestamp.IsFinite()) {
-		return Date::ToInfinity(timestamp);
-	}
-
-	date_t date;
-	dtime_t time;
-	Timestamp::Convert(timestamp, date, time);
-	return Date::ToString(date) + " " + Time::ToString(time);
+	char buffer[TimestampToStringCast::MAX_LENGTH];
+	return string(buffer, TimestampToStringCast::Write(timestamp, buffer));
 }
 
 date_t Timestamp::GetDate(timestamp_t timestamp) {
@@ -512,12 +507,8 @@ timestamp_t Timestamp::GetCurrentTimestamp() {
 }
 
 timestamp_t Timestamp::FromEpochSecondsPossiblyInfinite(int64_t sec) {
-	timestamp_t input(sec);
-	if (!input.IsFinite()) {
-		return input;
-	}
 	int64_t result;
-	if (!TryMultiplyOperator::Operation(sec, Interval::MICROS_PER_SEC, result)) {
+	if (!TryFromEpochUnits(sec, Interval::MICROS_PER_SEC, result)) {
 		throw ConversionException("Could not convert Timestamp(S) to Timestamp(US)");
 	}
 	return timestamp_t(result);
@@ -530,7 +521,7 @@ timestamp_t Timestamp::FromEpochSeconds(int64_t sec) {
 
 timestamp_t Timestamp::FromEpochMsPossiblyInfinite(int64_t ms) {
 	int64_t result;
-	if (!TryMultiplyOperator::Operation(ms, Interval::MICROS_PER_MSEC, result)) {
+	if (!TryFromEpochUnits(ms, Interval::MICROS_PER_MSEC, result)) {
 		throw ConversionException("Could not convert Timestamp(MS) to Timestamp(US)");
 	}
 	return timestamp_t(result);

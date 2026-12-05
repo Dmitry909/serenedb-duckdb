@@ -10,6 +10,7 @@
 
 #include "duckdb/common/column_index.hpp"
 #include "duckdb/common/optional_ptr.hpp"
+#include "duckdb/formats/value_codecs.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/scalar/strftime_format.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
@@ -18,7 +19,6 @@
 namespace duckdb {
 
 struct DateFormatMap;
-class JSONReader;
 
 //! Options for error handling while transforming JSON
 struct JSONTransformOptions {
@@ -40,6 +40,7 @@ public:
 
 	//! Whether to delay the error when transforming (e.g., when non-strict casting or reading from file)
 	bool delay_error = false;
+	ValueRendering rendering = ValueRendering::NATIVE;
 	//! Date format used for parsing (can be NULL)
 	optional_ptr<const DateFormatMap> date_format_map = nullptr;
 	//! String to store errors in
@@ -70,7 +71,6 @@ struct TryParseTimeStamp {
 	}
 };
 
-//! The scratch memory and the writer a transform uses
 struct JSONTransformScratch {
 	ArenaAllocator &arena;
 	JSONStringWriter &writer;
@@ -85,6 +85,9 @@ struct JSONTransform {
 	                            bool error_unknown_key);
 	static bool GetStringVector(const JSONNode *vals[], const idx_t count, const LogicalType &target,
 	                            Vector &string_vector, JSONTransformOptions &options);
+	static bool TransformStrings(Vector &string_vector, Vector &result, const idx_t count,
+	                             JSONTransformOptions &options);
+	static bool ParsesFromString(const LogicalType &type);
 };
 
 } // namespace duckdb

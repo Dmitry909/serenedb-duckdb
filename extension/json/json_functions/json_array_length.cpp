@@ -1,3 +1,4 @@
+#include "duckdb/formats/json_ranges.hpp"
 #include "json_executors.hpp"
 
 namespace duckdb {
@@ -7,15 +8,28 @@ static inline optional<uint64_t> GetArrayLength(const JSONNode *val, JSONFunctio
 }
 
 static void UnaryArrayLengthFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::UnaryExecute<uint64_t>(args, state, result, GetArrayLength);
+	auto &lstate = JSONFunctionLocalState::ResetAndGet(state);
+	UnaryExecutor::Execute<string_t, uint64_t>(args.data[0], result, [&](string_t input) -> optional<uint64_t> {
+		const auto data = input.GetData();
+		const auto size = input.GetSize();
+		const idx_t root = JsonContainerStart(data, size);
+		optional_idx root_size;
+		if (root < size && lstate.parser.IsPlain(data, size, root_size)) {
+			if (data[root] != '[') {
+				return 0;
+			}
+			return root_size.IsValid() ? root_size.GetIndex() : JsonArrayLength(data + root, size - root);
+		}
+		return GetArrayLength(&JSONCommon::ReadBorrowedDocument(lstate.parser, input), lstate, result);
+	});
 }
 
 static void BinaryArrayLengthFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::BinaryExecute<uint64_t>(args, state, result, GetArrayLength);
+	JSONExecutors::ExecutePath<JSONPathOutput::LENGTH>(args, state, result, GetArrayLength);
 }
 
 static void ManyArrayLengthFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::ExecuteMany<uint64_t>(args, state, result, GetArrayLength);
+	JSONExecutors::ExecutePaths<JSONPathOutput::LENGTH>(args, state, result);
 }
 
 static void GetArrayLengthFunctionsInternal(ScalarFunctionSet &set, const LogicalType &input_type) {

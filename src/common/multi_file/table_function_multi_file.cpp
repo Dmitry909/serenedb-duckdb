@@ -89,6 +89,7 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	file_input.multi_file_scan = options.multi_file_scan;
 	file_input.schema_only = schema_only;
 	file_input.file_bind_data = file_bind_data;
+	file_input.copy_rules = options.copy_rules;
 	if (!options.expected_names.empty()) {
 		// the schema of the scan is known upfront - bind this file against that schema
 		file_input.expected_names = options.expected_names;
@@ -445,7 +446,9 @@ unique_ptr<MultiFileReaderInterface> TableFunctionMultiFileWrapper::CreateInterf
 }
 
 unique_ptr<MultiFileReaderInterface> TableFunctionMultiFileWrapper::Copy() {
-	return make_uniq<TableFunctionMultiFileWrapper>(function, settings);
+	auto result = make_uniq<TableFunctionMultiFileWrapper>(function, settings);
+	result->copy_rules = copy_rules;
+	return std::move(result);
 }
 
 FileGlobInput TableFunctionMultiFileWrapper::GetGlobInput() {
@@ -546,6 +549,7 @@ void TableFunctionMultiFileWrapper::FinalizeCopyBind(ClientContext &context, Bas
 	auto &options = options_p.Cast<TableFunctionFileReaderOptions>();
 	options.expected_names = expected_names;
 	options.expected_types = expected_types;
+	options.copy_rules = copy_rules;
 }
 
 unique_ptr<TableFunctionData>
@@ -826,6 +830,21 @@ unique_ptr<FunctionData> TableFunctionMultiFileWrapper::MultiFileBindCopyWith(
 	    make_uniq<TableFunctionMultiFileWrapper>(std::move(single_file_function), std::move(settings)));
 }
 
+unique_ptr<FunctionData> TableFunctionMultiFileWrapper::MultiFileBindCopyRules(ClientContext &context,
+                                                                               CopyFromFunctionBindInput &input,
+                                                                               vector<Identifier> &expected_names,
+                                                                               vector<LogicalType> &expected_types,
+                                                                               shared_ptr<const CopyFromRules> rules) {
+	auto &info = input.tf.function_info->Cast<TableFunctionMultiFileInfo>();
+	auto interface = make_uniq<TableFunctionMultiFileWrapper>(info.function, info.settings);
+	interface->copy_rules = std::move(rules);
+	auto parsed = input.info.Copy();
+	parsed->options.clear();
+	CopyFromFunctionBindInput parsed_input(*parsed, input.tf);
+	return TableFunctionMultiFileFunction::MultiFileBindCopyInterface(context, parsed_input, expected_names,
+	                                                                  expected_types, std::move(interface));
+}
+
 //! Report the metrics of the scan: the shared multi-file ones, plus those the wrapped function keeps for each of
 //! the files that have been opened
 static void TableFunctionMultiFileGetMetrics(TableFunctionGetMetricsInput &input) {
@@ -861,6 +880,33 @@ static void TableFunctionMultiFileGetMetrics(TableFunctionGetMetricsInput &input
 	input.operator_metrics.total_row_groups_to_scan = scan_state.collected_total;
 }
 
+class ScannedFilePartition final : public PartitionRowGroup {
+public:
+	ScannedFilePartition(const MultiFileBindData &bind_data_p, shared_ptr<PartitionRowGroup> file_p)
+	    : bind_data(bind_data_p), file(std::move(file_p)) {
+	}
+
+	optionally_owned_ptr<const BaseStatistics> GetColumnStatistics(const StorageIndex &storage_index) final {
+		if (bind_data.IsHivePartitioningColumn(storage_index.GetPrimaryIndex())) {
+			return {};
+		}
+		return file->GetColumnStatistics(storage_index);
+	}
+
+	bool MinMaxIsExact(const StorageIndex &storage_index) final {
+		return !bind_data.IsHivePartitioningColumn(storage_index.GetPrimaryIndex()) &&
+		       file->MinMaxIsExact(storage_index);
+	}
+
+	bool HasPendingWrites() final {
+		return file->HasPendingWrites();
+	}
+
+private:
+	const MultiFileBindData &bind_data;
+	const shared_ptr<PartitionRowGroup> file;
+};
+
 vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(ClientContext &context,
                                                                              GetPartitionStatsInput &input) {
 	vector<PartitionStatistics> result;
@@ -875,7 +921,17 @@ vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(Cli
 	}
 	BoundTableFunction bound_function(function);
 	GetPartitionStatsInput file_input(bound_function, reader.bind_data.get());
-	return function.get_partition_stats(context, file_input);
+	result = function.get_partition_stats(context, file_input);
+	if (bind_data.reader_bind.hive_partitioning_indexes.empty()) {
+		return result;
+	}
+	for (auto &partition : result) {
+		if (partition.partition_row_group) {
+			partition.partition_row_group =
+			    make_shared_ptr<ScannedFilePartition>(bind_data, std::move(partition.partition_row_group));
+		}
+	}
+	return result;
 }
 
 static vector<column_t> TableFunctionMultiFileGetRowIdColumns(ClientContext &, optional_ptr<FunctionData>) {

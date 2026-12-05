@@ -29,10 +29,11 @@
 #include "column_writer.hpp"
 #include "parquet_field_id.hpp"
 #include "parquet_shredding.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
 #include "parquet_types.h"
+#include "thrift_compact_writer.hpp"
 #include "parquet_geometry.hpp"
 #include "writer/parquet_write_stats.hpp"
-#include "thrift/protocol/TCompactProtocol.h"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/shared_ptr_ipp.hpp"
@@ -44,16 +45,6 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/planner/expression.hpp"
-
-namespace duckdb_apache {
-namespace thrift {
-class TBase;
-
-namespace protocol {
-class TProtocol;
-} // namespace protocol
-} // namespace thrift
-} // namespace duckdb_apache
 
 namespace duckdb {
 class FileSystem;
@@ -210,21 +201,34 @@ public:
 
 	static duckdb_parquet::Type::type DuckDBTypeToParquetType(const LogicalType &duckdb_type,
 	                                                          bool write_timestamp_as_int96);
-	static void SetSchemaProperties(const LogicalType &duckdb_type, duckdb_parquet::SchemaElement &schema_ele,
-	                                bool allow_geometry, ClientContext &context, bool write_timestamp_as_int96,
-	                                TimeStampIsAdjustedToUTC timestamp_is_adjusted_to_utc);
+	void SetSchemaProperties(const LogicalType &duckdb_type, duckdb_parquet::SchemaElement &schema_ele,
+	                         bool allow_geometry, ClientContext &context, bool write_timestamp_as_int96,
+	                         TimeStampIsAdjustedToUTC timestamp_is_adjusted_to_utc);
 
 	ClientContext &GetContext() {
 		return context;
 	}
-	duckdb_apache::thrift::protocol::TProtocol *GetProtocol() {
-		return protocol.get();
+	std::string_view KeepString(std::string_view value) {
+		lock_guard<mutex> guard(arena_lock);
+		return ArenaString(arena, value);
+	}
+	template <class T>
+	void Append(ArenaSpan<T> &list, const T &value) {
+		lock_guard<mutex> guard(arena_lock);
+		list.push_back(arena, value);
+	}
+	template <class T>
+	ArenaSpan<T> KeepList(const vector<T> &values) {
+		lock_guard<mutex> guard(arena_lock);
+		auto result = ArenaSpan<T>::Allocate(arena, values.size());
+		std::copy(values.begin(), values.end(), result.begin());
+		return result;
 	}
 	duckdb_parquet::CompressionCodec::type GetCodec() {
 		return options.codec;
 	}
 	duckdb_parquet::Type::type GetType(idx_t schema_idx) {
-		return file_meta_data.schema[schema_idx].type;
+		return schema[schema_idx].type;
 	}
 	LogicalType GetSQLType(idx_t schema_idx) const {
 		return options.sql_types[schema_idx];
@@ -254,7 +258,7 @@ public:
 		return options.compression_level;
 	}
 	idx_t NumberOfRowGroups() const {
-		return file_meta_data.row_groups.size();
+		return row_groups.size();
 	}
 	ParquetVersion GetParquetVersion() const {
 		return options.parquet_version;
@@ -273,9 +277,16 @@ public:
 	}
 	void AnalyzeSchema(ColumnDataCollection &buffer, vector<unique_ptr<ColumnWriter>> &column_writers);
 
-	uint32_t Write(const duckdb_apache::thrift::TBase &object);
+	template <class T>
+	uint32_t Write(const T &object) {
+		const auto bytes = ThriftSerialize(object);
+		return WriteData(const_data_ptr_cast(bytes.data()), NumericCast<uint32_t>(bytes.size()));
+	}
 	uint32_t WriteData(const const_data_ptr_t buffer, const uint32_t buffer_size);
-	unique_ptr<AsyncWriteBuffer> PrepareWrite(const duckdb_apache::thrift::TBase &object);
+	template <class T>
+	unique_ptr<AsyncWriteBuffer> PrepareWrite(const T &object) {
+		return PrepareWriteBytes(ThriftSerialize(object));
+	}
 	unique_ptr<AsyncWriteBuffer> PrepareWriteData(unique_ptr<AsyncWriteBuffer> buffer);
 	uint32_t WriteData(unique_ptr<AsyncWriteBuffer> buffer);
 
@@ -294,6 +305,8 @@ public:
 	void InitializeSchemaElements();
 
 private:
+	unique_ptr<AsyncWriteBuffer> PrepareWriteBytes(string bytes);
+	unique_ptr<AsyncWriteBuffer> PrepareEncrypted(const_data_ptr_t data, idx_t size);
 	void GatherWrittenStatistics();
 	void InitializeColumnOrders(idx_t unique_columns);
 	void InitializeStatsUnifiers();
@@ -313,9 +326,13 @@ private:
 	shared_ptr<EncryptionUtil> encryption_util;
 
 	unique_ptr<AsyncFileWriter> writer;
-	std::shared_ptr<duckdb_apache::thrift::protocol::TProtocol> protocol;
 	duckdb_parquet::FileMetaData file_meta_data;
+	vector<duckdb_parquet::SchemaElement> schema;
+	vector<duckdb_parquet::RowGroup> row_groups;
+	vector<duckdb_parquet::KeyValue> key_values;
 	mutex lock;
+	mutex arena_lock;
+	ArenaAllocator arena;
 
 	vector<unique_ptr<ColumnWriter>> column_writers;
 

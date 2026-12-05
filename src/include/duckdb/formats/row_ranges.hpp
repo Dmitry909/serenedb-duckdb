@@ -8,22 +8,33 @@
 
 #pragma once
 
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/types/vector_buffer.hpp"
+#include "duckdb/formats/row_chain.hpp"
 #include "duckdb/formats/row_lexer.hpp"
+#include "duckdb/parallel/interrupt.hpp"
+
+#include <functional>
 
 namespace duckdb {
+
+struct TableFunctionInput;
 
 class RowBuffer {
 public:
 	virtual ~RowBuffer() = default;
+
+	virtual char *Append(const char *end, idx_t count) {
+		return nullptr;
+	}
 };
 
 struct RowBytes {
 	shared_ptr<RowBuffer> buffer;
-	unsafe_unique_array<char> owned;
+	AllocatedData owned;
 	idx_t capacity = 0;
 	const char *data = nullptr;
 	idx_t offset = 0;
@@ -39,16 +50,77 @@ private:
 	shared_ptr<RowBytes> bytes;
 };
 
+class RowBufferHolder : public AuxiliaryDataHolder {
+public:
+	explicit RowBufferHolder(shared_ptr<RowBuffer> buffer_p) : buffer(std::move(buffer_p)) {
+	}
+
+private:
+	shared_ptr<RowBuffer> buffer;
+};
+
+struct RowMemory {
+	shared_ptr<RowBuffer> buffer;
+	const char *data = nullptr;
+};
+
+struct RowView {
+	shared_ptr<RowBuffer> owner;
+	const char *data = nullptr;
+	idx_t offset = 0;
+	idx_t size = 0;
+};
+
+class RowSourceCursor {
+public:
+	virtual ~RowSourceCursor() = default;
+
+	virtual idx_t Read(char *data, idx_t count, idx_t offset) = 0;
+};
+
 class RowSource {
 public:
 	virtual ~RowSource() = default;
 
 	virtual idx_t Read(char *data, idx_t count, idx_t offset) const = 0;
+	virtual unique_ptr<RowSourceCursor> Cursor() const {
+		return nullptr;
+	}
+	virtual RowMemory Memory() const {
+		return {};
+	}
+	virtual idx_t PieceStart(idx_t offset) const {
+		return offset;
+	}
+	virtual bool Viewable() const {
+		return false;
+	}
+	virtual idx_t View(idx_t offset, idx_t want, vector<RowView> &views) const {
+		return 0;
+	}
+	virtual void Want(idx_t begin, idx_t end) {
+	}
+	virtual void ReadInPlace(idx_t begin, idx_t end) {
+	}
+	virtual void Done(idx_t begin, idx_t end) {
+	}
 	virtual void Release(idx_t position) {
 	}
 	virtual optional_idx End() const {
 		return optional_idx();
 	}
+	virtual bool Live() const {
+		return false;
+	}
+	virtual bool Available(idx_t offset) const {
+		return true;
+	}
+	virtual void Nudge() {
+	}
+	idx_t ReadFully(char *data, idx_t count, idx_t offset) const;
+
+protected:
+	idx_t ReadViews(char *data, idx_t count, idx_t offset) const;
 };
 
 struct RowRangeBounds {
@@ -56,35 +128,81 @@ struct RowRangeBounds {
 	idx_t end = 0;
 };
 
+struct RowSearch {
+	idx_t searched_to = 0;
+	idx_t scanned_to = 0;
+	bool quoted = false;
+	bool plain = true;
+	bool scan_quotes = false;
+	RowQuoteScan quotes;
+	RowCursor probe;
+};
+
+struct RowClaim {
+	idx_t begin = 0;
+	shared_ptr<RowBytes> carry;
+	vector<RowView> views;
+	idx_t carry_to = 0;
+	CSVState origin = CSVState::NOT_SET;
+	idx_t line_end = DConstants::INVALID_INDEX;
+	bool resumed = false;
+	RowSearch search;
+};
+
 idx_t RowSync(const RowDialect &dialect, const char *bytes, idx_t base, idx_t begin, idx_t end, bool eof);
 
 class RowRanges {
 public:
-	RowRanges(const RowLexer &lexer, RowSource &source, idx_t start, idx_t size, idx_t range_bytes, bool file_start);
+	static constexpr idx_t FEED_BYTES = 1 << 20;
+	static constexpr idx_t RANGES_PER_THREAD = 4;
 
-	void Reset(idx_t size, idx_t range_bytes);
+	RowRanges(Allocator &allocator, const RowLexer &lexer, RowSource &source, idx_t start, idx_t size,
+	          idx_t range_bytes, bool file_start);
+	RowRanges(Allocator &allocator, RowSource &source, idx_t start, idx_t size, idx_t range_bytes,
+	          bool piece_aligned = false);
+
+	static idx_t RangeBytes(idx_t data_size, idx_t threads, idx_t min_bytes, idx_t max_bytes) {
+		return MinValue(MaxValue(data_size / (MaxValue<idx_t>(threads, 1) * RANGES_PER_THREAD), min_bytes), max_bytes);
+	}
+
 	bool Claim(idx_t &range);
+	bool ClaimRead(idx_t range, idx_t &from);
+	void PassRead(idx_t to);
+	bool Idle(idx_t range, idx_t read_to) const;
+	bool ClaimCut(idx_t range, RowClaim &claim);
+	void Cut(idx_t end, shared_ptr<RowBytes> rest, idx_t read_to, CSVState origin, idx_t line_end);
+	void Cut(idx_t end, vector<RowView> rest, idx_t read_to, CSVState origin, idx_t line_end);
+	void CarryOn(shared_ptr<RowBytes> rest, idx_t read_to, const RowSearch &search, bool idle);
+	void CarryOn(vector<RowView> rest, idx_t read_to, const RowSearch &search, bool idle);
+	void FailIntake();
+	bool Failed() const;
 	bool Finish(idx_t range);
 	bool AllFinished() const;
 	void Publish(idx_t range, CSVState origin, const CsvRangeEntry &entry);
 	CsvRangeEntry Entry(idx_t range, CSVState origin) const;
 	void Computing(idx_t range, bool value);
+	template <class COMPUTE>
+	void Speculate(idx_t range, COMPUTE &&compute) {
+		chain.Speculate(range, compute);
+	}
 	CsvRangeStart StartState(idx_t range);
+	bool KnownStart(idx_t range, CsvRangeStart &start) const;
 	idx_t Size() const {
 		return size.load(std::memory_order_acquire);
 	}
 	idx_t RangeCount() const {
 		return range_count.load(std::memory_order_acquire);
 	}
-	bool Dynamic() const {
-		return dynamic;
+	bool Intake() const {
+		return intake;
 	}
 	void FoundEnd(idx_t end);
+	bool Park(TableFunctionInput &input);
 	idx_t RangeBegin(idx_t range, idx_t size_p) const {
-		return MinValue(start + range * range_bytes, size_p);
+		return MinValue(Bound(range), size_p);
 	}
 	idx_t RangeEnd(idx_t range, idx_t size_p) const {
-		return MinValue(start + (range + 1) * range_bytes, size_p);
+		return MinValue(Bound(range + 1), size_p);
 	}
 	idx_t RangeBegin(idx_t range) const {
 		return RangeBegin(range, Size());
@@ -96,57 +214,220 @@ public:
 		return source.Read(data, count, offset);
 	}
 	void ReadInto(RowBytes &bytes, idx_t offset, idx_t count);
+	bool Empty(idx_t range, const RowBytes &bytes) const;
+	void PublishEmpty(idx_t range, const RowBytes &bytes);
 	RowRangeBounds Bounds(idx_t range, RowBytes &bytes);
 	CSVState Origin(const RowBytes &bytes, idx_t begin) const;
 	CsvRangeEntry Transfer(idx_t range, CSVState origin);
 	CsvRangeEntry LexTransfer(const RowBytes &bytes, idx_t begin, idx_t end, CSVState origin) const;
 	idx_t SyncAt(idx_t position);
+	idx_t SyncIn(RowBytes &bytes, idx_t from, idx_t &want, idx_t position);
 	void SetWholeFile(shared_ptr<RowBuffer> buffer, const char *data);
 	bool WholeFile() const {
 		return whole_data != nullptr;
 	}
-	void ViewWholeFile(RowBytes &bytes) const;
+	void ViewWholeFile(RowBytes &bytes, idx_t from) const;
 
 public:
-	const RowLexer &lexer;
+	Allocator &allocator;
+	optional_ptr<const RowLexer> lexer;
 	RowSource &source;
 	const idx_t start;
 	const bool stream;
 	const bool file_start;
+	const bool piece_aligned;
 	idx_t range_bytes;
+	idx_t feed_bytes = FEED_BYTES;
 	string path;
 
 private:
 	void Layout(idx_t range_bytes);
-	void Grow(idx_t count);
+	void ViewMemory();
+	void PassCut(idx_t end, shared_ptr<RowBytes> rest, vector<RowView> views, idx_t read_to, CSVState origin,
+	             idx_t line_end);
+	void PassCarry(shared_ptr<RowBytes> rest, vector<RowView> views, idx_t read_to, const RowSearch &search, bool idle);
 	bool Complete() const;
-	void ReleaseResolved();
+	idx_t Bound(idx_t range) const {
+		return bounds.empty() ? start + range * range_bytes : bounds[MinValue<idx_t>(range, bounds.size() - 1)];
+	}
 
 private:
 	mutable mutex lock;
 	atomic<idx_t> size;
 	atomic<idx_t> range_count;
-	bool dynamic = false;
+	vector<idx_t> bounds;
+	vector<InterruptState> parked;
+	bool intake = false;
 	shared_ptr<RowBuffer> whole_buffer;
 	const char *whole_data = nullptr;
 	idx_t next_range = 0;
 	idx_t finished_ranges = 0;
-	idx_t resolved = 0;
-	idx_t unfinished = 0;
-	idx_t released = 0;
-	vector<CsvRangeTransfer> transfers;
-	vector<uint32_t> computing;
-	vector<bool> done;
-	vector<CsvRangeStart> starts;
+	idx_t intake_begin = 0;
+	shared_ptr<RowBytes> intake_carry;
+	vector<RowView> intake_views;
+	idx_t intake_carry_to = 0;
+	CSVState intake_origin = CSVState::NOT_SET;
+	idx_t intake_line_end = DConstants::INVALID_INDEX;
+	bool intake_resumed = false;
+	RowSearch intake_search;
+	idx_t idle_from = 0;
+	idx_t reading = 0;
+	idx_t read_pos = 0;
+	idx_t serving = 0;
+	bool failed = false;
+	RowChain<CsvRangeStart, CsvRangeEntry, CSV_RANGE_ORIGINS> chain;
 };
 
 enum class RowReadResult : uint8_t { ROWS, FLUSH, COUNTED, DONE };
+
+class RowWindow {
+public:
+	static constexpr idx_t PADDING = 64;
+	static constexpr idx_t PIECE = 1 << 16;
+	static constexpr idx_t PREFETCH_BYTES = 1 << 22;
+	static constexpr idx_t PREFETCH_STEP = 1 << 20;
+	static constexpr idx_t STITCH_BYTES = 1 << 7;
+
+	explicit RowWindow(RowRanges &ranges);
+
+	void Start(idx_t from, bool release);
+	void StartAhead(idx_t from);
+	shared_ptr<RowBytes> Tail(idx_t from) const;
+	void Prepend(shared_ptr<RowBytes> carry, idx_t begin, idx_t from);
+	void Read(idx_t keep_from, idx_t piece = PIECE);
+	bool Waits() const;
+	void StartParts(vector<RowView> views, idx_t begin);
+	void Rewind(idx_t from);
+	bool Parted() const {
+		return parted;
+	}
+	idx_t PartsBegin() const {
+		return parts_begin;
+	}
+	const vector<RowView> &Parts() const {
+		return parts;
+	}
+	idx_t PartsEnd() const {
+		return parts_end;
+	}
+	bool Stitches(idx_t keep_from) const;
+	char At(idx_t position) const;
+	void Copy(idx_t position, idx_t count, char *out) const;
+	idx_t FindLast(char byte, idx_t from) const;
+	bool Contains(char byte, idx_t from, idx_t to) const;
+	bool Odd(char byte, idx_t from, idx_t to) const;
+	vector<RowView> TailViews(idx_t from) const;
+	vector<RowView> Carry(idx_t from) const;
+	void DropParts();
+
+public:
+	RowRanges &ranges;
+	shared_ptr<RowBytes> bytes;
+	idx_t read_to = 0;
+
+private:
+	void Prepare(idx_t keep_from, idx_t need);
+	idx_t ReadSource(char *data, idx_t count, idx_t offset);
+	idx_t PartIndex(idx_t position) const;
+	void Present(idx_t index, idx_t from);
+	void Stitch(idx_t keep_from, idx_t index);
+
+private:
+	shared_ptr<RowBytes> spare;
+	bool release = false;
+	idx_t wanted_to = 0;
+	unique_ptr<RowSourceCursor> cursor;
+	bool cursor_opened = false;
+	vector<RowView> parts;
+	idx_t parts_begin = 0;
+	idx_t parts_end = 0;
+	idx_t stitch_bytes = 0;
+	bool parted = false;
+};
+
+class RowIntake {
+public:
+	explicit RowIntake(RowWindow &window);
+	~RowIntake();
+	RowIntake(const RowIntake &) = delete;
+	RowIntake &operator=(const RowIntake &) = delete;
+
+	bool Start(idx_t range, idx_t want, const std::function<void(const vector<RowView> &)> &read = nullptr);
+	bool StartViews(idx_t range, idx_t want, vector<RowView> &views);
+	void Cut(idx_t end, CSVState origin = CSVState::RECORD_SEPARATOR, idx_t line_end = DConstants::INVALID_INDEX);
+	void CutViews(idx_t end, shared_ptr<RowBytes> rest);
+	void CarryViews(shared_ptr<RowBytes> rest);
+	void CarryOn(const RowSearch &search);
+
+public:
+	RowClaim claim;
+	bool idle = false;
+	idx_t from = 0;
+	idx_t read_to = 0;
+
+private:
+	bool ReadViews(idx_t range, idx_t want, vector<RowView> &views);
+	bool ClaimViews(idx_t range);
+
+private:
+	RowWindow &window;
+	bool open = false;
+};
+
+class RowLookup {
+public:
+	static constexpr idx_t SEGMENT_BYTES = idx_t(1) << 20;
+	static constexpr idx_t STREAM_READ_BYTES = idx_t(1) << 16;
+
+	explicit RowLookup(RowRanges &ranges);
+
+	optional_idx Find(idx_t from, idx_t offset, idx_t want);
+	void Extend(idx_t want);
+	idx_t End() const {
+		return window_offset + (window_end - window_begin);
+	}
+	bool Eof() const {
+		return window_eof;
+	}
+	const char *At(idx_t position) const {
+		return bytes->data + (position - bytes->offset);
+	}
+	template <class RECORD_END>
+	idx_t ReadUntil(idx_t grow, RECORD_END &&record_end) {
+		while (true) {
+			const optional_idx end = record_end();
+			if (end.IsValid()) {
+				return end.GetIndex();
+			}
+			if (Eof()) {
+				return End();
+			}
+			Extend(grow);
+			grow *= 2;
+		}
+	}
+
+public:
+	shared_ptr<RowBytes> bytes;
+
+private:
+	void Read(idx_t from, idx_t want);
+
+private:
+	RowRanges &ranges;
+	idx_t window_begin = 0;
+	idx_t window_end = 0;
+	idx_t window_offset = 0;
+	idx_t row_begin = 0;
+	bool window_eof = false;
+};
 
 class RowRangeReader {
 public:
 	explicit RowRangeReader(RowRanges &ranges);
 
 	void Start(idx_t range, bool extract, bool release, bool validate_count_utf8);
+	bool StartIntake(idx_t range, bool extract, bool release, bool validate_count_utf8);
 	void Adopt(shared_ptr<RowBytes> bytes, const RowCursor &cursor);
 	RowReadResult Advance(idx_t want);
 	idx_t Ready() const {
@@ -177,6 +458,9 @@ public:
 	idx_t Range() const {
 		return range;
 	}
+	idx_t Begin() const {
+		return lex_start;
+	}
 	idx_t Stop() const {
 		return lex_stop;
 	}
@@ -186,7 +470,7 @@ public:
 	const RowLexer &lexer;
 	const RowDialect &dialect;
 	const idx_t columns;
-	shared_ptr<RowBytes> bytes;
+	RowWindow window;
 	RowCursor cursor;
 	RowFields fields;
 	idx_t emitted_rows = 0;
@@ -195,22 +479,38 @@ public:
 
 private:
 	void StartPass(bool second_pass);
+	void StartSearch(RowSearch &search) const;
+	idx_t CutIntake(RowSearch &search, bool idle) const;
+	idx_t CutParts(RowSearch &search, bool idle, idx_t from, CSVState &cut_origin, idx_t &cut_line_end);
+	void PrepareCut(const vector<RowView> &views, idx_t from, idx_t end, bool idle);
+	idx_t LastTerm(idx_t floor, idx_t limit, idx_t end, bool inside);
+	bool PlainSearch() const;
+	idx_t SearchKeep(const RowSearch &search) const;
+	char ByteAt(const RowBytes &bytes, idx_t position) const;
+	bool QuoteParityTerm(const RowBytes &bytes, idx_t from, idx_t read_to, bool quoted, RowCursor &last) const;
+	idx_t LineEndBefore(const RowBytes &bytes, idx_t position, idx_t floor) const;
+	idx_t RowEndBefore(idx_t position) const;
+	bool EscapeParityTerm(const RowBytes &bytes, idx_t from, idx_t limit, idx_t floor, bool open,
+	                      RowCursor &last) const;
+	void PlainTerm(const RowBytes &bytes, idx_t from, idx_t limit, RowCursor &last) const;
+	idx_t IntakeCut(const RowCursor &probe) const;
 	void PublishOwnTransfer();
 	bool FromChain();
+	void FinishEmpty();
 	bool Lex();
 	bool FinishRange();
 	bool Extend();
 	void Rebase();
 	void OpenRowFits();
-	void ReadPiece();
-	void PrepareWindow(idx_t keep_from, idx_t need);
+	void ReadPiece(idx_t piece);
+	bool Waits() const;
 	idx_t KeepFrom() const;
 	bool CheckCountUtf8(idx_t end);
 	bool Recover();
 
 private:
-	shared_ptr<RowBytes> spare;
 	idx_t range = 0;
+	bool intake = false;
 	bool active = false;
 	bool extract = false;
 	bool extract_rows = false;
@@ -218,8 +518,6 @@ private:
 	bool release = false;
 	bool validate_count_utf8 = false;
 	bool probe_only = false;
-	bool beyond = false;
-	bool exact_end = false;
 	bool finished = false;
 	bool second_pass = false;
 	bool extending = false;
@@ -228,13 +526,16 @@ private:
 	CSVState origin = CSVState::NOT_SET;
 	idx_t lex_start = 0;
 	idx_t lex_stop = 0;
-	idx_t read_to = 0;
 	idx_t validated_to = 0;
 	idx_t held_rows = 0;
 	idx_t counted_rows = DConstants::INVALID_INDEX;
 	idx_t range_lines = DConstants::INVALID_INDEX;
 	idx_t lines_at = DConstants::INVALID_INDEX;
 	idx_t lines_counted = 0;
+	bool cut_ready = false;
+	bool cut_odd = false;
+	bool cut_quote = false;
+	idx_t cuts[2] = {DConstants::INVALID_INDEX, DConstants::INVALID_INDEX};
 };
 
 } // namespace duckdb

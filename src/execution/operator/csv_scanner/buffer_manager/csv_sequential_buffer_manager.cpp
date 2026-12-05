@@ -13,8 +13,7 @@ CSVSequentialBufferManager::CSVSequentialBufferManager(ClientContext &context_p,
 
 void CSVSequentialBufferManager::Initialize() {
 	if (cached_buffers.empty()) {
-		cached_buffers.emplace_back(make_shared_ptr<CSVBuffer>(context, buffer_size, *file_handle, global_csv_pos));
-		last_buffer = cached_buffers.front();
+		last_buffer = nullptr;
 	}
 }
 
@@ -32,6 +31,7 @@ shared_ptr<CSVBufferHandle> CSVSequentialBufferManager::GetBuffer(const idx_t po
 	lock_guard<mutex> read_guard(read_lock);
 	while (true) {
 		shared_ptr<CSVBuffer> previous;
+		shared_ptr<CSVBuffer> recycled;
 		{
 			lock_guard<mutex> parallel_lock(main_mutex);
 			if (pos == 0 && done && cached_buffers.empty()) {
@@ -49,20 +49,86 @@ shared_ptr<CSVBufferHandle> CSVSequentialBufferManager::GetBuffer(const idx_t po
 				return nullptr;
 			}
 			previous = last_buffer;
+			if (previous && !previous->IsCSVFileLastBuffer()) {
+				recycled = std::move(spare);
+			}
 		}
 		shared_ptr<CSVBuffer> next;
-		if (!previous->IsCSVFileLastBuffer()) {
-			next = previous->Next(*file_handle, buffer_size, has_seeked);
+		if (!previous) {
+			next = make_shared_ptr<CSVBuffer>(context, buffer_size, *file_handle, global_csv_pos);
+		} else if (!previous->IsCSVFileLastBuffer()) {
+			next = previous->Next(*file_handle, buffer_size, std::move(recycled));
 		}
 		lock_guard<mutex> parallel_lock(main_mutex);
 		if (next) {
 			last_buffer = next;
 			cached_buffers.emplace_back(std::move(next));
+			if (cached_buffers.size() == 2 && reset_when_possible.erase(0)) {
+				ResetFrom(0);
+			}
 		} else {
 			previous->last_buffer = true;
 			MarkDone(*previous);
 		}
 	}
+}
+
+shared_ptr<CSVBufferHandle> CSVSequentialBufferManager::CachedBuffer(const idx_t pos) {
+	lock_guard<mutex> parallel_lock(main_mutex);
+	if (pos >= cached_buffers.size() || !cached_buffers[pos]) {
+		return nullptr;
+	}
+	return PinCached(pos);
+}
+
+shared_ptr<CSVBufferHandle> CSVSequentialBufferManager::PinCached(const idx_t pos) {
+	UnpinPrevious(pos);
+	return cached_buffers[pos]->Pin(*file_handle);
+}
+
+idx_t CSVSequentialBufferManager::ReadInOrder(char *data, idx_t count, idx_t offset) {
+	idx_t read = ReadBuffered(data, count, offset, true);
+	if (read == count) {
+		return read;
+	}
+	lock_guard<mutex> read_guard(read_lock);
+	const idx_t target = offset + read;
+	idx_t position;
+	{
+		lock_guard<mutex> parallel_lock(main_mutex);
+		if (last_buffer && last_buffer->IsCSVFileLastBuffer()) {
+			MarkDone(*last_buffer);
+		}
+		if (!direct_position.IsValid()) {
+			direct_position = last_buffer ? last_buffer->GlobalEnd() : global_csv_pos;
+		}
+		position = direct_position.GetIndex();
+		if (target < position) {
+			file_handle->Reset();
+			position = 0;
+			done = false;
+		} else if (done) {
+			return read;
+		}
+	}
+	data_t skipped[SKIP_BYTES];
+	while (read < count) {
+		const bool skipping = position < target;
+		const idx_t got = skipping ? file_handle->Read(skipped, MinValue<idx_t>(SKIP_BYTES, target - position))
+		                           : file_handle->Read(data + read, count - read);
+		if (got == 0) {
+			lock_guard<mutex> parallel_lock(main_mutex);
+			done = true;
+			known_end = position;
+			break;
+		}
+		if (!skipping) {
+			read += got;
+		}
+		position += got;
+	}
+	direct_position = position;
+	return read;
 }
 
 void CSVSequentialBufferManager::MarkDone(const CSVBuffer &last) {
@@ -114,13 +180,7 @@ void CSVSequentialBufferManager::ResetBuffer(const idx_t buffer_idx) {
 	}
 	D_ASSERT(cached_buffers[buffer_idx]);
 	if (buffer_idx == 0 && cached_buffers.size() > 1) {
-		cached_buffers[buffer_idx].reset();
-		idx_t cur_buffer = buffer_idx + 1;
-		while (reset_when_possible.find(cur_buffer) != reset_when_possible.end()) {
-			cached_buffers[cur_buffer].reset();
-			reset_when_possible.erase(cur_buffer);
-			cur_buffer++;
-		}
+		ResetFrom(0);
 		return;
 	}
 	// We only reset if previous one was also already reset
@@ -134,13 +194,21 @@ void CSVSequentialBufferManager::ResetBuffer(const idx_t buffer_idx) {
 		reset_when_possible.clear();
 		return;
 	}
-	cached_buffers[buffer_idx].reset();
-	idx_t cur_buffer = buffer_idx + 1;
-	while (reset_when_possible.find(cur_buffer) != reset_when_possible.end()) {
-		cached_buffers[cur_buffer].reset();
-		reset_when_possible.erase(cur_buffer);
-		cur_buffer++;
+	ResetFrom(buffer_idx);
+}
+
+void CSVSequentialBufferManager::ResetFrom(idx_t buffer_idx) {
+	Recycle(cached_buffers[buffer_idx]);
+	for (idx_t cur_buffer = buffer_idx + 1; reset_when_possible.erase(cur_buffer); cur_buffer++) {
+		Recycle(cached_buffers[cur_buffer]);
 	}
+}
+
+void CSVSequentialBufferManager::Recycle(shared_ptr<CSVBuffer> &buffer) {
+	if (!spare && buffer.use_count() == 1 && buffer->Reusable()) {
+		spare = std::move(buffer);
+	}
+	buffer.reset();
 }
 
 bool CSVSequentialBufferManager::Done() const {

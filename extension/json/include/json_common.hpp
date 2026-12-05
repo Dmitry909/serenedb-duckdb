@@ -98,6 +98,9 @@ public:
 	JSONPathIterator(const char *ptr, idx_t len, bool binder);
 	//! Get the next path element, returns false when the path is exhausted. Throws on a malformed path.
 	bool Next(JSONPathElement &element);
+	const char *Position() const {
+		return ptr;
+	}
 
 private:
 	const char *ptr;
@@ -111,8 +114,7 @@ public:
 	//! Maximum recursion depth for recursive functions
 	static constexpr idx_t MAX_RECURSION_DEPTH = 128;
 	//! Read/Write flags
-	static constexpr auto READ_FLAG =
-	    JSONReadFlags::ALLOW_INF_AND_NAN | JSONReadFlags::ALLOW_TRAILING_COMMAS | JSONReadFlags::BIGNUM_AS_RAW;
+	static constexpr auto READ_FLAG = JSON_TYPE_READ_FLAGS;
 	static constexpr auto STRICT_READ_FLAG = JSONReadFlags::BIGNUM_AS_RAW;
 	static constexpr auto WRITE_FLAG = JSONWriteFlags::ALLOW_INF_AND_NAN;
 	static constexpr auto WRITE_PRETTY_FLAG = JSONWriteFlags::ALLOW_INF_AND_NAN | JSONWriteFlags::PRETTY;
@@ -182,15 +184,10 @@ public:
 	}
 
 public:
-	//===--------------------------------------------------------------------===//
-	// Document reading / writing
-	//===--------------------------------------------------------------------===//
-	//! Parse a document with the given parser, or nullptr with the error set
 	static inline const JSONNode *ReadDocumentUnsafe(JSONTreeParser &parser, const string_t &input,
 	                                                 JSONParseError &error) {
 		return parser.Parse(input.GetData(), input.GetSize(), error);
 	}
-	//! Parse a document with the given parser - throws on malformed JSON
 	static inline const JSONNode &ReadDocument(JSONTreeParser &parser, const char *data, idx_t size) {
 		JSONParseError error;
 		auto root = parser.Parse(data, size, error);
@@ -215,7 +212,25 @@ public:
 	static void ThrowParseError(const char *data, idx_t length, const JSONParseError &error, const string &extra = "") {
 		throw InvalidInputException(FormatParseError(data, length, error, extra));
 	}
-	//! Write a value with the given writer and add the text to the string heap of the vector
+	static inline string_t WriteDocument(JSONTreeParser &parser, const string_t &input, JSONStringWriter &writer,
+	                                     Vector &vector) {
+		JSONParseError error;
+		string_t result;
+		if (!JSONWriteToVector(vector, input.GetSize(), writer, result,
+		                       [&]() { return parser.Write(input.GetData(), input.GetSize(), writer, error); })) {
+			ThrowParseError(input.GetData(), input.GetSize(), error);
+		}
+		return result;
+	}
+	template <class WRITE>
+	static string_t WriteTo(Vector &vector, idx_t size_hint, JSONStringWriter &writer, WRITE &&write) {
+		string_t result;
+		JSONWriteToVector(vector, size_hint, writer, result, [&]() {
+			write();
+			return true;
+		});
+		return result;
+	}
 	static inline string_t WriteVal(const JSONNode &val, JSONStringWriter &writer, Vector &vector) {
 		writer.Clear();
 		writer.Value(val);
@@ -223,7 +238,6 @@ public:
 	}
 	//! Slow and easy ToString for errors
 	static string ValToString(const JSONNode &val, idx_t max_len = DConstants::INVALID_INDEX);
-	//! Throw an error with the printed value
 	static void ThrowValFormatError(string error_string, const JSONNode &val);
 
 public:
@@ -291,13 +305,14 @@ public:
 	//! Validate JSON Path ($.field[index]... syntax), returns true if there are wildcards in the path
 	static JSONPathType ValidatePath(const char *ptr, const idx_t &len, const bool binder);
 
+	//! Parse a path in any of its argument forms into [path]; its steps are set unless it has wildcards
+	static JSONPathType ParsePath(const char *ptr, idx_t len, bool integral, bool binder, JSONPath &path);
 	//! Parse a JSON path ($.field[index]... syntax, no wildcards) into path elements
 	static vector<JSONPathElement> ParsePathElements(const char *ptr, idx_t len, bool binder);
 
 	//! Get JSON value by walking pre-parsed path elements
 	static const JSONNode *GetPathElements(const JSONNode *val, const vector<JSONPathElement> &elements);
 
-	//! Get JSON pointer (/field/index/... syntax, RFC 6901)
 	static const JSONNode *GetPointer(const JSONNode *val, const char *ptr, idx_t len);
 
 private:

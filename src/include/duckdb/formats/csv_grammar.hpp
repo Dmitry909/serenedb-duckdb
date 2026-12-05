@@ -21,6 +21,10 @@ namespace duckdb {
 struct CsvGrammar {
 	static CsvGrammar For(const CSVStateMachine &state_machine);
 
+	char EscapeProbe() const {
+		return quoted_escape ? escape : quote;
+	}
+
 	char delimiter[4] = {};
 	idx_t delimiter_size = 1;
 	char quote = '\0';
@@ -56,6 +60,8 @@ struct CsvRow {
 	idx_t lines;
 };
 
+struct CsvRangeEntry;
+
 struct CsvRangeStart {
 	CSVState states[2] = {CSVState::NOT_SET, CSVState::NOT_SET};
 	idx_t line_end = DConstants::INVALID_INDEX;
@@ -69,6 +75,13 @@ struct CsvRangeStart {
 			last_position = previous.last_position;
 		}
 	}
+	uint8_t Origin() const {
+		return static_cast<uint8_t>(states[1]);
+	}
+	bool Accepts(const CsvRangeEntry &) const {
+		return true;
+	}
+	CsvRangeStart Next(const CsvRangeEntry &entry) const;
 };
 
 struct CsvRangeEntry {
@@ -78,7 +91,15 @@ struct CsvRangeEntry {
 	bool computed = false;
 };
 
-using CsvRangeTransfer = array<CsvRangeEntry, static_cast<idx_t>(CSVState::MAYBE_QUOTED) + 1>;
+inline CsvRangeStart CsvRangeStart::Next(const CsvRangeEntry &entry) const {
+	auto next = entry.end;
+	next.Inherit(*this);
+	return next;
+}
+
+constexpr idx_t CSV_RANGE_ORIGINS = static_cast<idx_t>(CSVState::MAYBE_QUOTED) + 1;
+
+using CsvRangeTransfer = array<CsvRangeEntry, CSV_RANGE_ORIGINS>;
 
 bool CsvStripsThousands(const LogicalType &type, char separator);
 std::string_view CsvStripThousands(std::string_view value, char separator, char *out);

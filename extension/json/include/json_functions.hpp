@@ -40,9 +40,8 @@ public:
 	const JSONCommon::JSONPathType path_type;
 	const char *ptr;
 	const idx_t len;
-	//! Path elements parsed once at bind time (constant regular '$' paths only)
-	vector<JSONPathElement> elements;
-	bool use_elements = false;
+	JSONPath parsed;
+	JSONPathTrie trie;
 };
 
 struct JSONReadManyFunctionData : public FunctionData {
@@ -56,14 +55,13 @@ public:
 	const vector<string> paths;
 	vector<const char *> ptrs;
 	const vector<idx_t> lens;
-	//! Per-path elements parsed once at bind time (regular '$' paths only)
-	vector<vector<JSONPathElement>> elements;
-	vector<bool> use_elements;
+	vector<JSONPath> parsed;
+	JSONPathTrie trie;
 };
 
 struct JSONFunctionLocalState : public FunctionLocalState {
 public:
-	explicit JSONFunctionLocalState(Allocator &allocator);
+	explicit JSONFunctionLocalState(Allocator &allocator, JSONReadFlags read_flags = JSONCommon::READ_FLAG);
 	explicit JSONFunctionLocalState(ClientContext &context);
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data);
@@ -71,13 +69,9 @@ public:
 	static JSONFunctionLocalState &ResetAndGet(ExpressionState &state);
 
 public:
-	//! Scratch memory of the current chunk
 	ArenaAllocator arena;
-	//! Parses the documents of the function's input, one at a time
 	JSONTreeParser parser;
-	//! Parses a second document per row, for the functions that take two
 	JSONTreeParser second_parser;
-	//! Writes the JSON text of the function's results
 	JSONStringWriter writer;
 };
 

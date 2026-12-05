@@ -16,6 +16,7 @@
 #include "duckdb/execution/operator/csv_scanner/csv_reader_options.hpp"
 #include "duckdb/execution/operator/csv_scanner/header_value.hpp"
 #include "duckdb/execution/operator/csv_scanner/set_columns.hpp"
+#include "duckdb/formats/range_lines.hpp"
 
 namespace duckdb {
 class InternalAppender;
@@ -111,6 +112,13 @@ public:
 	idx_t row_byte_position {};
 	//! Byte Position where error occurred.
 	optional_idx byte_position;
+	string sqlstate;
+	string detail;
+	string hint;
+	string copy_table;
+	string copy_column;
+	string copy_value;
+	bool copy_has_value = false;
 };
 
 class CSVErrorHandler {
@@ -154,16 +162,22 @@ private:
 	idx_t EarliestError() const;
 	//! Return the 1-indexed line number
 	idx_t GetLineInternal(const LinesPerBoundary &error_info);
+	void ThrowEarliestFailure(bool any);
+	void ThrowOverRejectLimit();
+	[[noreturn]] void ThrowCopyError(const CSVError &csv_error);
 	//! CSV Error Handler Mutex
 	mutex main_mutex;
-	//! Map of <boundary indexes> -> lines read
-	unordered_map<idx_t, LinesPerBoundary> lines_per_batch_map;
+	RangeLines lines;
 	idx_t max_line_length = 0;
 	bool ignore_errors = false;
 	idx_t reject_tolerance = 0;
 	bool print_line = true;
 	//! Set of errors
 	vector<CSVError> errors;
+	vector<CSVError> failures;
+
+public:
+	vector<string> CopySkippedRows();
 };
 
 } // namespace duckdb

@@ -47,6 +47,7 @@ public:
 
 	//! Random-access read that bypasses the handle's seek state, only valid for files with known buffer ranges
 	void ReadAt(void *buffer, idx_t nr_bytes, idx_t position);
+	void ReadInPlace(idx_t nr_bytes, idx_t position) const;
 
 	string ReadLine();
 
@@ -69,6 +70,7 @@ private:
 	unique_ptr<FileHandle> file_handle;
 	CSVEncoder encoder;
 	const OpenFileInfo file;
+	const bool postgres_errors;
 	bool can_seek = false;
 	bool on_disk_file = false;
 	bool is_pipe = false;

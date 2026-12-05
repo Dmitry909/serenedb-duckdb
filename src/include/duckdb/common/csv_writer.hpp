@@ -15,8 +15,10 @@
 #include "duckdb/formats/csv_encoder.hpp"
 
 namespace duckdb {
-class AsyncFileWriter;
+class CompressedPiece;
+class CopyFileWriter;
 class MemoryStream;
+class PieceCompressor;
 
 enum class CSVNewLineMode {
 	//! Newlines are written before writing out a new csv line. Ensures we don't write an empty line at the end of
@@ -35,8 +37,7 @@ struct CSVWriterOptions {
 	string newline = "\n";
 	//! The size of the CSV file (in bytes) that we buffer before we flush it to disk
 	idx_t flush_size = 4096ULL * 8ULL;
-	//! For each byte whether the CSV file requires quotes when containing the byte
-	vector<bool> requires_quotes;
+	CsvSpecials specials;
 	//! How to write newlines
 	CSVNewLineMode newline_writing_mode = CSVNewLineMode::WRITE_BEFORE;
 };
@@ -58,18 +59,15 @@ struct CSVWriterState {
 
 	bool require_manual_flush = false;
 	CsvEncodeScratch scratch;
+	unique_ptr<PieceCompressor> compressor;
+	unique_ptr<CompressedPiece> piece;
 };
 
 class CSVWriter {
 public:
 	//! Create a CSVWriter that writes to a (non-owned) WriteStream
 	CSVWriter(WriteStream &stream, vector<Identifier> name_list, bool shared = true);
-	//! Create a CSVWriter with the full set of options that writes to a (non-owned) AsyncFileWriter
-	CSVWriter(CSVReaderOptions &options, AsyncFileWriter &file_writer, bool shared = true);
-
-	//! Create a CSVWriter that writes to a file
-	CSVWriter(CSVReaderOptions &options, FileSystem &fs, const string &file_path, FileCompressionType compression,
-	          QueryContext context = QueryContext(), bool shared = true);
+	CSVWriter(CSVReaderOptions &options, CopyFileWriter &copy_file, bool shared = true);
 	~CSVWriter();
 
 	//! Writes header and prefix if necessary
@@ -88,21 +86,14 @@ public:
 
 	//! Flushes all data in the local write state
 	void Flush(CSVWriterState &local_state);
+	void Compress(CSVWriterState &local_state);
 	//! (Non-shared only) variant of Flush
 	void Flush();
 
-	//! Resets the state of the writer. Warning: the file_writer is not reset
+	//! Resets the state of the writer
 	void Reset(optional_ptr<CSVWriterState> local_state);
 
-	//! Closes the writer, optionally writes a postfix
-	void Close();
-
 	vector<unique_ptr<Expression>> string_casts;
-
-	idx_t BytesWritten();
-
-	//! BytesWritten + OriginalSize;
-	idx_t FileSize();
 
 	bool WrittenAnything() {
 		return written_anything;
@@ -126,15 +117,10 @@ protected:
 	//! If we've written any rows yet, allows us to prevent a trailing comma when writing JSON ARRAY
 	bool written_anything = false;
 
-	//! (optional) The owned file writer of this CSVWriter
-	unique_ptr<BufferedFileWriter> file_writer;
-	//! (optional) The non-owned async file writer of this CSVWriter
-	optional_ptr<AsyncFileWriter> async_file_writer;
+	optional_ptr<CopyFileWriter> copy_file;
 
 	//! The WriteStream to write the CSV data to
-	WriteStream &write_stream;
-
-	idx_t bytes_written = 0;
+	optional_ptr<WriteStream> write_stream;
 
 	bool should_initialize;
 

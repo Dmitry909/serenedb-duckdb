@@ -11,7 +11,13 @@ add_library_unity(
   test_cast.cpp
   test_checked_integer.cpp
   test_checksum.cpp
+  test_copy_fields.cpp
+  test_copy_from.cpp
+  test_csv_encoder.cpp
   test_csv_splitter.cpp
+  test_encoding_util.cpp
+  test_json_document.cpp
+  test_json_ranges.cpp
   test_row_ranges.cpp
   test_column_data_allocator.cpp
   test_compression_type.cpp
@@ -29,6 +35,8 @@ add_library_unity(
   test_numeric_utils.cpp
   test_owner_role_spec.cpp
   test_page_residency.cpp
+  test_protobuf.cpp
+  test_arena_span.cpp
   test_parse_expression.cpp
   test_parse_load_statement.cpp
   test_parse_external_resource_source.cpp
@@ -40,6 +48,7 @@ add_library_unity(
   test_logical_type_is_complete.cpp
   test_logical_type_immutable.cpp
   test_utf.cpp
+  test_value_parsers.cpp
   test_allocator_debug_info.cpp
   test_buffer_pool_reservation.cpp
   test_storage_fuzz.cpp

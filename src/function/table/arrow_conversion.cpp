@@ -12,10 +12,10 @@
 #include "duckdb/common/types/arrow_aux_data.hpp"
 #include "duckdb/common/types/arrow_string_view_type.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/types/uuid.hpp"
+#include "duckdb/formats/value_parsers.hpp"
 #include "duckdb/function/table/arrow.hpp"
-#include "duckdb/storage/table/column_segment.hpp"
-
-#include "duckdb/common/bswap.hpp"
 
 #include "simdutf.h"
 
@@ -425,7 +425,7 @@ static void ArrowToDuckDBMapVerify(const Vector &vector, idx_t count) {
 }
 
 static void VerifyUtf8(const char *data, idx_t size) {
-	if (!simdutf::validate_utf8(data, size)) {
+	if (!Utf8Proc::IsValid(data, size)) {
 		throw InvalidInputException("Invalid string encoding found in Arrow data: value \"%s\" is not valid UTF8!",
 		                            Blob::ToString(string_t(data, UnsafeNumericCast<uint32_t>(size))));
 	}
@@ -460,8 +460,10 @@ static void SetVectorString(Vector &vector, idx_t size, char *cdata, T *offsets,
 		utf8 = false;
 	}
 	auto strings = FlatVector::GetDataMutable<string_t>(vector);
+	const auto &validity = FlatVector::Validity(vector);
+	const char *limit = ROWS::SELECTED || size == 0 ? cdata : cdata + offsets[size];
 	for (idx_t row_idx = 0; row_idx < size; row_idx++) {
-		if (FlatVector::IsNull(vector, row_idx)) {
+		if (!validity.RowIsValid(row_idx)) {
 			continue;
 		}
 		auto source_idx = rows[row_idx];
@@ -473,7 +475,7 @@ static void SetVectorString(Vector &vector, idx_t size, char *cdata, T *offsets,
 		if (utf8) {
 			VerifyUtf8(cptr, str_len);
 		}
-		strings[row_idx] = string_t(cptr, UnsafeNumericCast<uint32_t>(str_len));
+		MakeString(cptr, str_len, limit, strings[row_idx]);
 	}
 }
 
@@ -594,22 +596,14 @@ static void UUIDConversion(Vector &vector, const ArrowArray &array, idx_t chunk_
 	               GetEffectiveOffset(array, parent_offset, chunk_offset, nested_offset);
 	if (validity_mask.CannotHaveNull()) {
 		for (idx_t row = 0; row < size; row++) {
-			auto &source = src_ptr[rows[row]];
-			tgt_ptr[row].lower = static_cast<uint64_t>(BSwapIfLE(source.upper));
-			// flip Upper MSD
-			tgt_ptr[row].upper =
-			    static_cast<int64_t>(static_cast<uint64_t>(BSwapIfLE(source.lower)) ^ (static_cast<uint64_t>(1) << 63));
+			tgt_ptr[row] = BaseUUID::FromBlob(const_data_ptr_cast(src_ptr + rows[row]));
 		}
 	} else {
 		for (idx_t row = 0; row < size; row++) {
 			if (!validity_mask.RowIsValid(row)) {
 				continue;
 			}
-			auto &source = src_ptr[rows[row]];
-			tgt_ptr[row].lower = static_cast<uint64_t>(BSwapIfLE(source.upper));
-			// flip Upper MSD
-			tgt_ptr[row].upper =
-			    static_cast<int64_t>(static_cast<uint64_t>(BSwapIfLE(source.lower)) ^ (static_cast<uint64_t>(1) << 63));
+			tgt_ptr[row] = BaseUUID::FromBlob(const_data_ptr_cast(src_ptr + rows[row]));
 		}
 	}
 }
@@ -623,7 +617,7 @@ static void TimestampTZConversion(Vector &vector, ArrowArray &array, idx_t chunk
 	    ArrowBufferData<int64_t>(array, 1) + GetEffectiveOffset(array, parent_offset, chunk_offset, nested_offset);
 	if (validity_mask.CannotHaveNull()) {
 		for (idx_t row = 0; row < size; row++) {
-			if (!TryMultiplyOperator::Operation(src_ptr[rows[row]], conversion, tgt_ptr[row].value)) {
+			if (!Timestamp::TryFromEpochUnits(src_ptr[rows[row]], conversion, tgt_ptr[row].value)) {
 				throw ConversionException("Could not convert TimestampTZ to Microsecond");
 			}
 		}
@@ -632,7 +626,7 @@ static void TimestampTZConversion(Vector &vector, ArrowArray &array, idx_t chunk
 			if (!validity_mask.RowIsValid(row)) {
 				continue;
 			}
-			if (!TryMultiplyOperator::Operation(src_ptr[rows[row]], conversion, tgt_ptr[row].value)) {
+			if (!Timestamp::TryFromEpochUnits(src_ptr[rows[row]], conversion, tgt_ptr[row].value)) {
 				throw ConversionException("Could not convert TimestampTZ to Microsecond");
 			}
 		}
@@ -1793,22 +1787,19 @@ static void ArrowScanColumnToDuckDB(ArrowScanLocalState &scan_state, const arrow
 idx_t ArrowTableFunction::ArrowToDuckDBFiltered(ArrowScanLocalState &scan_state,
                                                 const arrow_column_map_t &arrow_convert_data, DataChunk &output,
                                                 idx_t size, optional_ptr<const SelectionVector> rows, idx_t count) {
-	for (auto &filter : scan_state.scan_filters) {
-		ArrowScanColumnToDuckDB(scan_state, arrow_convert_data, output, filter.column, size, rows, count);
+	auto &filters = scan_state.scan_filters;
+	for (idx_t i = 0; i < filters.Count(); i++) {
+		ArrowScanColumnToDuckDB(scan_state, arrow_convert_data, output, filters.Column(i), size, rows, count);
 	}
-	idx_t approved = count;
 	auto &selection = scan_state.filter_selection;
 	selection.Initialize(nullptr);
-	for (idx_t i = 0; i < scan_state.scan_filters.size() && approved > 0; i++) {
-		auto &filter = scan_state.scan_filters[i];
-		ColumnSegment::FilterSelection(selection, output.data[filter.column], *filter.state, count, approved);
-	}
+	const auto approved = filters.Apply(selection, output, count, count);
 	if (approved == 0) {
 		return 0;
 	}
 	if (approved < count) {
-		for (auto &filter : scan_state.scan_filters) {
-			output.data[filter.column].Slice(selection, approved);
+		for (idx_t i = 0; i < filters.Count(); i++) {
+			output.data[filters.Column(i)].Slice(selection, approved);
 		}
 		if (rows) {
 			for (idx_t i = 0; i < approved; i++) {

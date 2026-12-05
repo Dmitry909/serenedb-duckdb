@@ -20,6 +20,8 @@
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/scalar/nested_functions.hpp"
 #include "duckdb/formats/value_parsers.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "json_direct.hpp"
 #include "json_functions.hpp"
 #include "json_scan.hpp"
 
@@ -37,8 +39,8 @@ JSONTransformOptions::JSONTransformOptions(bool strict_cast_p, bool error_duplic
 JSONTransformOptions::JSONTransformOptions(const JSONTransformOptions &other)
     : strict_cast(other.strict_cast), error_duplicate_key(other.error_duplicate_key),
       error_missing_key(other.error_missing_key), error_unknown_key(other.error_unknown_key),
-      delay_error(other.delay_error), date_format_map(other.date_format_map), error_message(other.error_message),
-      object_index(other.object_index), parameters(other.parameters) {
+      delay_error(other.delay_error), rendering(other.rendering), date_format_map(other.date_format_map),
+      error_message(other.error_message), object_index(other.object_index), parameters(other.parameters) {
 	parameters.error_message = &error_message;
 }
 
@@ -48,6 +50,7 @@ JSONTransformOptions &JSONTransformOptions::operator=(const JSONTransformOptions
 	error_missing_key = other.error_missing_key;
 	error_unknown_key = other.error_unknown_key;
 	delay_error = other.delay_error;
+	rendering = other.rendering;
 	date_format_map = other.date_format_map;
 	error_message = other.error_message;
 	object_index = other.object_index;
@@ -158,10 +161,6 @@ static inline bool GetValueNumerical(const JSONNode &val, T &result, JSONTransfo
 	default:
 		throw InternalException("Unknown JSON value type in GetValueNumerical");
 	}
-	if (!success && options.strict_cast) {
-		options.error_message =
-		    StringUtil::Format("Failed to cast value to numerical: %s", JSONCommon::ValToString(val, 50));
-	}
 	return success;
 }
 
@@ -193,10 +192,6 @@ static inline bool GetValueDecimal(const JSONNode &val, T &result, uint8_t w, ui
 		break;
 	default:
 		throw InternalException("Unknown JSON value type in GetValueDecimal");
-	}
-	if (!success && options.strict_cast) {
-		options.error_message =
-		    StringUtil::Format("Failed to cast value to decimal: %s", JSONCommon::ValToString(val, 50));
 	}
 	return success;
 }
@@ -244,6 +239,8 @@ static bool TransformNumerical(const JSONNode *vals[], Vector &result, const idx
 		} else if (!GetValueNumerical<T>(*val, data[i], options)) {
 			validity.SetInvalid(i);
 			if (success && options.strict_cast) {
+				options.error_message =
+				    StringUtil::Format("Failed to cast value to numerical: %s", JSONCommon::ValToString(*val, 50));
 				options.object_index = i;
 				success = false;
 			}
@@ -266,6 +263,8 @@ static bool TransformDecimal(const JSONNode *vals[], Vector &result, const idx_t
 		} else if (!GetValueDecimal<T>(*val, data[i], width, scale, options)) {
 			validity.SetInvalid(i);
 			if (success && options.strict_cast) {
+				options.error_message =
+				    StringUtil::Format("Failed to cast value to decimal: %s", JSONCommon::ValToString(*val, 50));
 				options.object_index = i;
 				success = false;
 			}
@@ -307,23 +306,34 @@ bool JSONTransform::GetStringVector(const JSONNode *vals[], const idx_t count, c
 	return success;
 }
 
-static bool TransformFromString(const JSONNode *vals[], Vector &result, const idx_t count,
-                                JSONTransformOptions &options) {
-	Vector string_vector(LogicalTypeId::VARCHAR, count);
-
-	bool success = true;
-	if (!JSONTransform::GetStringVector(vals, count, result.GetType(), string_vector, options)) {
-		success = false;
+static bool CastValues(Vector &source, Vector &result, const idx_t count, JSONTransformOptions &options, bool success) {
+	auto context = options.parameters.context;
+	bool cast;
+	if (context && options.rendering != ValueRendering::NATIVE && source.GetType().id() == LogicalTypeId::VARCHAR) {
+		ErrorData error;
+		cast = MakeValueDecoder(*context, result.GetType(), options.rendering)->Decode(source, result, 0, count, error);
+		if (!cast) {
+			options.error_message = error.RawMessage();
+		}
+	} else if (context) {
+		cast = VectorOperations::TryCast(*context, source, result, count, &options.error_message);
+	} else {
+		cast = VectorOperations::DefaultTryCast(source, result, count, &options.error_message);
 	}
-
-	if (!VectorOperations::DefaultTryCast(string_vector, result, count, &options.error_message) &&
-	    options.strict_cast) {
+	if (!cast && options.strict_cast) {
 		options.object_index = 0; // Can't get line number information here
 		options.error_message +=
 		    "\n If this error occurred during read_json, line/object number information is approximate";
 		success = false;
 	}
 	return success;
+}
+
+static bool TransformFromString(const JSONNode *vals[], Vector &result, const idx_t count,
+                                JSONTransformOptions &options) {
+	Vector string_vector(LogicalTypeId::VARCHAR, count);
+	const bool success = JSONTransform::GetStringVector(vals, count, result.GetType(), string_vector, options);
+	return CastValues(string_vector, result, count, options, success);
 }
 
 //! GEOMETRY accepts both WKT strings and GeoJSON geometry fragments. A JSON object is never valid WKT, so the two
@@ -426,14 +436,8 @@ static bool TransformStringWithFormat(const Vector &string_vector, const StrpTim
 	return success;
 }
 
-static bool TransformFromStringWithFormat(const JSONNode *vals[], Vector &result, const idx_t count,
-                                          JSONTransformOptions &options) {
-	Vector string_vector(LogicalTypeId::VARCHAR, count);
-	bool success = true;
-	if (!JSONTransform::GetStringVector(vals, count, result.GetType(), string_vector, options)) {
-		success = false;
-	}
-
+static bool FormatStringVector(const Vector &string_vector, Vector &result, const idx_t count,
+                               JSONTransformOptions &options, bool success) {
 	const auto result_type_id = result.GetType().id();
 	D_ASSERT(result_type_id == LogicalTypeId::DATE || result_type_id == LogicalTypeId::TIMESTAMP);
 	const auto &formats = options.date_format_map->GetFormats(result_type_id);
@@ -442,7 +446,7 @@ static bool TransformFromStringWithFormat(const JSONNode *vals[], Vector &result
 	auto &target_validity = FlatVector::ValidityMutable(result);
 	vector<bool> iso_dates;
 	for (auto &format : formats) {
-		iso_dates.push_back(result_type_id == LogicalTypeId::DATE && format.format_specifier == "%Y-%m-%d");
+		iso_dates.push_back(result_type_id == LogicalTypeId::DATE && IsIsoDateFormat(format));
 	}
 
 	// Probe first non-null value to find the most-specific matching format for this vector
@@ -486,6 +490,71 @@ static bool TransformFromStringWithFormat(const JSONNode *vals[], Vector &result
 	return success;
 }
 
+static bool UsesDateFormats(const LogicalType &type, const JSONTransformOptions &options) {
+	return (type == LogicalTypeId::TIMESTAMP || type == LogicalTypeId::DATE) && options.date_format_map &&
+	       options.date_format_map->HasFormats(type.id());
+}
+
+static bool TransformFromStringWithFormat(const JSONNode *vals[], Vector &result, const idx_t count,
+                                          JSONTransformOptions &options) {
+	Vector string_vector(LogicalTypeId::VARCHAR, count);
+	const bool success = JSONTransform::GetStringVector(vals, count, result.GetType(), string_vector, options);
+	return FormatStringVector(string_vector, result, count, options, success);
+}
+
+static bool FastDates(const Vector &string_vector, Vector &result, const idx_t count) {
+	const auto strings = FlatVector::GetData<string_t>(string_vector);
+	const auto &string_validity = FlatVector::Validity(string_vector);
+	auto dates = FlatVector::GetDataMutable<date_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		if (!string_validity.RowIsValid(i)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		if (!FastDate(strings[i].GetData(), strings[i].GetSize(), dates[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool JSONTransform::TransformStrings(Vector &string_vector, Vector &result, const idx_t count,
+                                     JSONTransformOptions &options) {
+	if (UsesDateFormats(result.GetType(), options)) {
+		return FormatStringVector(string_vector, result, count, options, true);
+	}
+	if (result.GetType() == LogicalType::DATE && FastDates(string_vector, result, count)) {
+		return true;
+	}
+	return CastValues(string_vector, result, count, options, true);
+}
+
+bool JSONTransform::ParsesFromString(const LogicalType &type) {
+	if (type.IsJSONType()) {
+		return false;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::ENUM:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::BIT:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static bool TransformToString(const JSONNode *vals[], JSONTransformScratch &scratch, Vector &result,
                               const idx_t count) {
 	auto data = FlatVector::GetDataMutable<string_t>(result);
@@ -505,6 +574,44 @@ static bool TransformToString(const JSONNode *vals[], JSONTransformScratch &scra
 template <class T>
 static T *AllocateScratch(JSONTransformScratch &scratch, idx_t count) {
 	return reinterpret_cast<T *>(scratch.arena.AllocateAligned(sizeof(T) * MaxValue<idx_t>(count, 1)));
+}
+
+static bool TransformAliased(const JSONNode *vals[], JSONTransformScratch &scratch, Vector &result, const idx_t count,
+                             JSONTransformOptions &options) {
+	idx_t strings = 0;
+	idx_t others = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (!IsNull(vals[i])) {
+			vals[i]->type == JSONValueType::STRING ? strings++ : others++;
+		}
+	}
+	if (others == 0) {
+		Vector string_vector(LogicalTypeId::VARCHAR, count);
+		TransformToString(vals, scratch, string_vector, count);
+		return CastValues(string_vector, result, count, options, true);
+	}
+	const auto storage_type = result.GetType().WithAlias("");
+	if (strings == 0) {
+		Vector storage(storage_type, count);
+		const bool success = JSONTransform::Transform(vals, scratch, storage, count, options, nullptr);
+		return CastValues(storage, result, count, options, success);
+	}
+	auto string_vals = AllocateScratch<const JSONNode *>(scratch, count);
+	auto other_vals = AllocateScratch<const JSONNode *>(scratch, count);
+	for (idx_t i = 0; i < count; i++) {
+		const bool string = !IsNull(vals[i]) && vals[i]->type == JSONValueType::STRING;
+		string_vals[i] = string ? vals[i] : nullptr;
+		other_vals[i] = string ? nullptr : vals[i];
+	}
+	Vector from_strings(result.GetType(), count);
+	bool success = TransformAliased(string_vals, scratch, from_strings, count, options);
+	success = TransformAliased(other_vals, scratch, result, count, options) && success;
+	for (idx_t i = 0; i < count; i++) {
+		if (string_vals[i]) {
+			result.SetValue(i, from_strings.GetValue(i));
+		}
+	}
+	return success;
 }
 
 bool JSONTransform::TransformObject(const JSONNode *objects[], JSONTransformScratch &scratch, const idx_t count,
@@ -535,6 +642,7 @@ bool JSONTransform::TransformObject(const JSONNode *objects[], JSONTransformScra
 	auto found_keys = AllocateScratch<uint8_t>(scratch, column_count);
 
 	bool success = true;
+	vector<optional_idx> predicted;
 
 	for (idx_t i = 0; i < count; i++) {
 		const auto &obj = objects[i];
@@ -563,22 +671,34 @@ bool JSONTransform::TransformObject(const JSONNode *objects[], JSONTransformScra
 
 		found_key_count = 0;
 		memset(found_keys, 0, column_count);
+		idx_t position = 0;
 		for (auto &key : obj->Keys()) {
 			auto val = &key + 1;
 			auto key_ptr = key.str;
 			auto key_len = key.size;
 			optional_idx found_col;
 			uint8_t match_strength = 2;
-			auto it = key_map.find({key_ptr, key_len});
-			if (it != key_map.end()) {
-				found_col = it->second;
+			if (position < predicted.size() && predicted[position].IsValid() &&
+			    names[predicted[position].GetIndex()].size() == key_len &&
+			    memcmp(names[predicted[position].GetIndex()].data(), key_ptr, key_len) == 0) {
+				found_col = predicted[position];
 			} else {
-				auto ci_it = ci_key_map.find({key_ptr, key_len});
-				if (ci_it != ci_key_map.end()) {
-					found_col = ci_it->second;
-					match_strength = 1;
+				auto it = key_map.find({key_ptr, key_len});
+				if (it != key_map.end()) {
+					found_col = it->second;
+				} else {
+					auto ci_it = ci_key_map.find({key_ptr, key_len});
+					if (ci_it != ci_key_map.end()) {
+						found_col = ci_it->second;
+						match_strength = 1;
+					}
 				}
+				if (position >= predicted.size()) {
+					predicted.resize(position + 1);
+				}
+				predicted[position] = match_strength == 2 ? found_col : optional_idx();
 			}
+			position++;
 			if (found_col.IsValid()) {
 				const auto col_idx = found_col.GetIndex();
 				if (found_keys[col_idx] == match_strength) {
@@ -1061,14 +1181,21 @@ static bool TransformValueIntoUnion(const JSONNode **vals, JSONTransformScratch 
 bool JSONTransform::Transform(const JSONNode *vals[], JSONTransformScratch &scratch, Vector &result, const idx_t count,
                               JSONTransformOptions &options, optional_ptr<const ColumnIndex> column_index) {
 	auto result_type = result.GetType();
-	if ((result_type == LogicalTypeId::TIMESTAMP || result_type == LogicalTypeId::DATE) && options.date_format_map &&
-	    options.date_format_map->HasFormats(result_type.id())) {
-		// Auto-detected date/timestamp format during sampling
+	if (UsesDateFormats(result_type, options)) {
 		return TransformFromStringWithFormat(vals, result, count, options);
 	}
 
 	if (result_type.IsJSONType()) {
 		return TransformToJSON(vals, scratch, result, count);
+	}
+	if (options.rendering != ValueRendering::NATIVE && options.parameters.context &&
+	    result_type.id() != LogicalTypeId::VARCHAR && !result_type.IsNested()) {
+		Vector text(LogicalTypeId::VARCHAR, count);
+		TransformToString(vals, scratch, text, count);
+		return CastValues(text, result, count, options, true);
+	}
+	if (result_type.HasAlias()) {
+		return TransformAliased(vals, scratch, result, count, options);
 	}
 
 	switch (result_type.id()) {
@@ -1134,6 +1261,11 @@ bool JSONTransform::Transform(const JSONNode *vals[], JSONTransformScratch &scra
 		return TransformFromString(vals, result, count, options);
 	case LogicalTypeId::GEOMETRY:
 		return TransformGeometry(vals, result, count, options);
+	case LogicalTypeId::BIGNUM: {
+		Vector strings(LogicalTypeId::VARCHAR, count);
+		TransformToString(vals, scratch, strings, count);
+		return CastValues(strings, result, count, options, true);
+	}
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 		return TransformToString(vals, scratch, result, count);
@@ -1154,25 +1286,132 @@ bool JSONTransform::Transform(const JSONNode *vals[], JSONTransformScratch &scra
 	}
 }
 
+namespace {
+
+static_assert(JSONTreeParser::PADDING >= simdjson::SIMDJSON_PADDING);
+
+struct JSONTransformLocalState : public JSONFunctionLocalState {
+	explicit JSONTransformLocalState(Allocator &allocator) : JSONFunctionLocalState(allocator), memory(allocator) {
+		document_parser.set_allocator(&memory.callbacks);
+	}
+	explicit JSONTransformLocalState(ClientContext &context)
+	    : JSONFunctionLocalState(context), memory(BufferAllocator::Get(context)) {
+		document_parser.set_allocator(&memory.callbacks);
+	}
+
+	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
+	                                           FunctionData *bind_data) {
+		return make_uniq<JSONTransformLocalState>(state.GetContext());
+	}
+	static unique_ptr<FunctionLocalState> InitCast(CastLocalStateParameters &parameters) {
+		return parameters.context ? make_uniq<JSONTransformLocalState>(*parameters.context)
+		                          : make_uniq<JSONTransformLocalState>(Allocator::DefaultAllocator());
+	}
+
+	vector<JsonDirectNode> nodes;
+	idx_t root = DConstants::INVALID_INDEX;
+	JSONParserBuffers memory;
+	simdjson::ondemand::parser document_parser;
+	vector<char> documents;
+};
+
+bool DecodesDirectly(const LogicalType &type) {
+	if (type.HasAlias()) {
+		return false;
+	}
+	return (type.id() == LogicalTypeId::STRUCT && StructType::GetChildCount(type) != 0) ||
+	       type.id() == LogicalTypeId::LIST ||
+	       (type.id() == LogicalTypeId::MAP && MapType::KeyType(type).id() == LogicalTypeId::VARCHAR &&
+	        !MapType::KeyType(type).HasAlias());
+}
+
+bool TransformDirect(const UnifiedVectorFormat &input_data, const string_t *inputs, const idx_t count, Vector &result,
+                     JSONTransformLocalState &lstate, JSONTransformOptions &options, JSONTransformScratch &scratch) {
+	namespace ondemand = simdjson::ondemand;
+	constexpr idx_t padding = JSONTreeParser::PADDING;
+	if (lstate.root == DConstants::INVALID_INDEX) {
+		lstate.root = PlanJsonNode(lstate.nodes, result.GetType(), nullptr);
+		for (auto &node : lstate.nodes) {
+			if (node.kind == JsonDirectKind::VALUE && node.fast == JsonDirectFast::STRING) {
+				node.fast = JsonDirectFast::NONE;
+			}
+		}
+	}
+	idx_t total = 0;
+	for (idx_t i = 0; i < count; i++) {
+		const auto idx = input_data.sel->get_index(i);
+		if (input_data.validity.RowIsValid(idx)) {
+			total += inputs[idx].GetSize() + padding;
+		}
+	}
+	if (lstate.documents.size() < total) {
+		lstate.documents.resize(total);
+	}
+	Vector direct(result.GetType(), count);
+	JsonDirectDecoder decoder(lstate.nodes, options, lstate.parser, lstate.writer);
+	decoder.Bind(lstate.root, direct, count);
+	decoder.readable_end = lstate.documents.data() + total;
+	char *document_data = lstate.documents.data();
+	for (idx_t i = 0; i < count; i++) {
+		const auto idx = input_data.sel->get_index(i);
+		if (!input_data.validity.RowIsValid(idx)) {
+			decoder.Null(lstate.root, i);
+			continue;
+		}
+		const auto size = inputs[idx].GetSize();
+		memcpy(document_data, inputs[idx].GetData(), size);
+		if (size >= 3 && memcmp(document_data, "\xEF\xBB\xBF", 3) == 0) {
+			return false;
+		}
+		ondemand::document document;
+		auto code = lstate.document_parser.iterate(document_data, size, size + padding).get(document);
+		if (code == simdjson::MEMALLOC && lstate.memory.error.HasError()) {
+			auto allocation_error = std::move(lstate.memory.error);
+			lstate.memory.error = ErrorData();
+			allocation_error.Throw();
+		}
+		ondemand::value value;
+		if (code || document.get_value().get(value) || !decoder.Decode(lstate.root, value, i) || !document.at_end()) {
+			return false;
+		}
+		document_data += size + padding;
+	}
+	if (!decoder.Finish(lstate.root, count, scratch, lstate.documents.data() + total)) {
+		return false;
+	}
+	result.Reference(direct);
+	return true;
+}
+
+} // namespace
+
 static bool TransformFunctionInternal(const Vector &input, const idx_t count, Vector &result,
-                                      JSONFunctionLocalState &lstate, JSONTransformOptions &options) {
+                                      JSONTransformLocalState &lstate, JSONTransformOptions &options) {
 	UnifiedVectorFormat input_data;
 	input.ToUnifiedFormat(input_data);
 	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
 
-	// Read documents: every document of the chunk stays alive until the transform is done
 	JSONTransformScratch scratch {lstate.arena, lstate.writer};
-	auto roots = AllocateScratch<idx_t>(scratch, count);
-	auto vals = AllocateScratch<const JSONNode *>(scratch, count);
-	auto &result_validity = FlatVector::ValidityMutable(result);
 	auto &parser = lstate.parser;
-	if (TypeVisitor::Contains(result.GetType(), LogicalTypeId::DECIMAL)) {
+	if (TypeVisitor::Contains(result.GetType(), LogicalTypeId::DECIMAL) ||
+	    TypeVisitor::Contains(result.GetType(), LogicalTypeId::BIGNUM)) {
 		parser.SetFlags(JSONReadFlags::ALLOW_INF_AND_NAN | JSONReadFlags::ALLOW_TRAILING_COMMAS |
 		                JSONReadFlags::NUMBER_AS_RAW);
 	} else {
 		parser.SetFlags(JSONCommon::READ_FLAG);
 	}
 	parser.Clear();
+	if (DecodesDirectly(result.GetType())) {
+		if (TransformDirect(input_data, inputs, count, result, lstate, options, scratch)) {
+			return true;
+		}
+		parser.Clear();
+		options.error_message.clear();
+		options.object_index = DConstants::INVALID_INDEX;
+	}
+	auto roots = AllocateScratch<idx_t>(scratch, count);
+	auto vals = AllocateScratch<const JSONNode *>(scratch, count);
+	auto &result_validity = FlatVector::ValidityMutable(result);
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = input_data.sel->get_index(i);
 		if (!input_data.validity.RowIsValid(idx)) {
@@ -1195,9 +1434,10 @@ static bool TransformFunctionInternal(const Vector &input, const idx_t count, Ve
 
 template <bool strict>
 static void TransformFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &lstate = JSONFunctionLocalState::ResetAndGet(state);
+	auto &lstate = JSONFunctionLocalState::ResetAndGet(state).Cast<JSONTransformLocalState>();
 
 	JSONTransformOptions options(strict, strict, strict, false);
+	options.parameters.context = &state.GetContext();
 	if (!TransformFunctionInternal(args.data[0], args.size(), result, lstate, options)) {
 		throw InvalidInputException(options.error_message);
 	}
@@ -1205,7 +1445,7 @@ static void TransformFunction(DataChunk &args, ExpressionState &state, Vector &r
 
 static void GetTransformFunctionInternal(ScalarFunctionSet &set, const LogicalType &input_type) {
 	ScalarFunction fun({}, LogicalType::ANY, TransformFunction<false>, JSONTransformBind, nullptr,
-	                   JSONFunctionLocalState::Init);
+	                   JSONTransformLocalState::Init);
 	fun.GetSignature().AddParameter("json", input_type).AddParameter("structure", LogicalType::VARCHAR);
 	set.AddFunction(fun);
 }
@@ -1220,7 +1460,7 @@ ScalarFunctionSet JSONFunctions::GetTransformFunction() {
 
 static void GetTransformStrictFunctionInternal(ScalarFunctionSet &set, const LogicalType &input_type) {
 	ScalarFunction fun({}, LogicalType::ANY, TransformFunction<true>, JSONTransformBind, nullptr,
-	                   JSONFunctionLocalState::Init);
+	                   JSONTransformLocalState::Init);
 	fun.GetSignature().AddParameter("json", input_type).AddParameter("structure", LogicalType::VARCHAR);
 	set.AddFunction(fun);
 }
@@ -1234,11 +1474,12 @@ ScalarFunctionSet JSONFunctions::GetTransformStrictFunction() {
 }
 
 static bool JSONToAnyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	auto &lstate = parameters.local_state->Cast<JSONFunctionLocalState>();
+	auto &lstate = parameters.local_state->Cast<JSONTransformLocalState>();
 	lstate.arena.Reset();
 
 	JSONTransformOptions options(true, true, true, true);
 	options.delay_error = true;
+	options.parameters.context = parameters.context;
 
 	auto success = TransformFunctionInternal(source, count, result, lstate, options);
 	if (!success) {
@@ -1248,7 +1489,7 @@ static bool JSONToAnyCast(Vector &source, Vector &result, idx_t count, CastParam
 }
 
 static BoundCastInfo JSONToAnyCastBind(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
-	return BoundCastInfo(JSONToAnyCast, nullptr, JSONFunctionLocalState::InitCastLocalState);
+	return BoundCastInfo(JSONToAnyCast, nullptr, JSONTransformLocalState::InitCast);
 }
 
 void JSONFunctions::RegisterJSONTransformCastFunctions(ExtensionLoader &loader) {

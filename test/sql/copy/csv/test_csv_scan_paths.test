@@ -277,6 +277,32 @@ SELECT count(*) FROM read_csv('{TEMP_DIR}/unterminated_tail.csv', auto_detect = 
 ----
 Value with unterminated quote found.
 
+query II
+SELECT * FROM read_csv('{TEMP_DIR}/unterminated_tail.csv', auto_detect = false, header = false, strict_mode = false, columns = {'i': 'INTEGER', 's': 'VARCHAR'}) ORDER BY i;
+----
+1	a
+2	b
+3	abc
+
+statement ok
+COPY (SELECT encode('1,"ab"' || chr(10) || '2,"ab"""' || chr(10) || '3,"ab""')) TO '{TEMP_DIR}/unterminated_doubled.csv' (FORMAT blob);
+
+query II
+SELECT i, s FROM read_csv('{TEMP_DIR}/unterminated_doubled.csv', auto_detect = false, header = false, strict_mode = false, columns = {'i': 'INTEGER', 's': 'VARCHAR'}) ORDER BY i;
+----
+1	ab
+2	ab"
+3	ab"
+
+statement ok
+COPY (SELECT encode('1,"ab\\"' || chr(10) || '2,"ab\"')) TO '{TEMP_DIR}/unterminated_escaped.csv' (FORMAT blob);
+
+query II
+SELECT i, s FROM read_csv('{TEMP_DIR}/unterminated_escaped.csv', auto_detect = false, header = false, strict_mode = false, escape = '\', columns = {'i': 'INTEGER', 's': 'VARCHAR'}) ORDER BY i;
+----
+1	ab\
+2	ab"
+
 statement ok
 COPY (SELECT encode('a,b' || chr(10) || '1,x') || '\xFF'::BLOB) TO '{TEMP_DIR}/invalid_utf8_tail.csv' (FORMAT blob);
 
@@ -287,6 +313,14 @@ SELECT count(*) FROM read_csv('{TEMP_DIR}/invalid_utf8_tail.csv', auto_detect = 
 
 statement error
 SELECT count(b) FROM read_csv('{TEMP_DIR}/invalid_utf8_tail.csv', auto_detect = false, header = true, columns = {'a': 'VARCHAR', 'b': 'VARCHAR'});
+----
+Invalid unicode (byte sequence mismatch) detected
+
+statement ok
+COPY (SELECT encode('a,b' || chr(10) || '"' || repeat('x', 200)) || '\xFF'::BLOB || encode(repeat('y', 200) || '",1' || chr(10) || '2,z' || chr(10))) TO '{TEMP_DIR}/invalid_utf8_quoted.csv' (FORMAT blob);
+
+statement error
+SELECT count(*) FROM read_csv('{TEMP_DIR}/invalid_utf8_quoted.csv', auto_detect = false, header = true, columns = {'a': 'VARCHAR', 'b': 'VARCHAR'});
 ----
 Invalid unicode (byte sequence mismatch) detected
 
@@ -447,3 +481,40 @@ SELECT count(a), max(b) FROM read_csv('{TEMP_DIR}/{file}.csv', auto_detect = fal
 1	2
 
 endloop
+
+statement ok
+COPY (SELECT repeat('x', 80) || CASE WHEN i = 5000 THEN ',y,z' ELSE ',y' END AS line FROM range(10000) t(i)) TO '{TEMP_DIR}/batch_arity.csv' (HEADER false, QUOTE '', DELIMITER '|');
+
+statement error
+SELECT count(*) FROM read_csv('{TEMP_DIR}/batch_arity.csv', columns = {'a': 'VARCHAR', 'b': 'VARCHAR'}, auto_detect = false, header = false, delim = ',');
+----
+Expected Number of Columns: 2 Found: 3
+
+query I
+SELECT count(*) FROM read_csv('{TEMP_DIR}/batch_arity.csv', columns = {'a': 'VARCHAR', 'b': 'VARCHAR'}, auto_detect = false, header = false, delim = ',', ignore_errors = true);
+----
+9999
+
+statement ok
+COPY (SELECT CASE WHEN i % 10 = 5 THEN '' ELSE i::VARCHAR || ',"' || (i * 2)::VARCHAR || '"' END AS line FROM range(3000) t(i)) TO '{TEMP_DIR}/empty_lines.csv' (HEADER false, QUOTE '', DELIMITER '|');
+
+query II
+SELECT count(*), sum(column0) FROM read_csv('{TEMP_DIR}/empty_lines.csv', max_line_size = 100);
+----
+2700	4048500
+
+statement ok
+COPY (SELECT i AS a, '[x' || i::VARCHAR || ', y]' AS j FROM range(5000) t(i)) TO '{TEMP_DIR}/list_column.csv' (HEADER false, DELIMITER '|', QUOTE '');
+
+query I
+SELECT count(*) FROM read_csv('{TEMP_DIR}/list_column.csv', columns = {'a': 'INTEGER', 'j': 'VARCHAR[]'}, header = false, auto_detect = false, delim = '|', quote = '') WHERE a > 10 AND len(j) = 2;
+----
+4989
+
+statement ok
+COPY (SELECT 'a,b' AS line FROM range(8)) TO '{TEMP_DIR}/eight.csv.gz' (HEADER false, QUOTE '', DELIMITER '|', COMPRESSION gzip);
+
+statement error
+SELECT count(*) FROM read_csv('{TEMP_DIR}/eight.csv.gz', skip = 100, buffer_size = 32, max_line_size = 16);
+----
+Error when sniffing file

@@ -18,6 +18,8 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/multi_file/multi_file_options.hpp"
 #include "duckdb/execution/operator/csv_scanner/set_columns.hpp"
+#include "duckdb/formats/copy_from.hpp"
+#include "duckdb/formats/value_codecs.hpp"
 
 namespace duckdb {
 
@@ -56,6 +58,8 @@ struct CSVReaderOptions {
 	idx_t rejects_limit = 0;
 	//! Rejects line size limit (0 = no limit)
 	idx_t rejects_line_size_limit = 10000;
+	ValueRendering rendering = ValueRendering::NATIVE;
+	shared_ptr<const CopyFromRules> copy_rules;
 	//! Number of samples to buffer
 	idx_t buffer_sample_size = static_cast<idx_t>(STANDARD_VECTOR_SIZE * 50);
 	//! Specifies the strings that represents a null value
@@ -103,6 +107,9 @@ struct CSVReaderOptions {
 	unordered_set<string> force_not_null_names;
 	//! True, if column with that index must skip null check
 	vector<bool> force_not_null;
+	unordered_set<string> force_null_names;
+	vector<bool> force_null;
+	bool escape_sequences = false;
 	//! Result size of sniffing phases
 	static constexpr idx_t sniff_size = 2048;
 

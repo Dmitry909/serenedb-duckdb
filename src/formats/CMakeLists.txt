@@ -1,13 +1,27 @@
 add_library_unity(
   duckdb_formats
   OBJECT
+  copy_encoding.cpp
+  copy_fields.cpp
+  copy_file_writer.cpp
+  copy_from.cpp
+  copy_options.cpp
   csv_encoder.cpp
   csv_grammar.cpp
   csv_scan.cpp
   csv_sniff.cpp
+  json_ranges.cpp
+  nested_text.cpp
+  pushed_filters.cpp
+  range_lines.cpp
+  raw_predicates.cpp
+  row_input.cpp
   row_lexer.cpp
   row_ranges.cpp
+  value_codecs.cpp
   value_parsers.cpp)
+add_library(duckdb_formats_avx512 OBJECT row_lexer_avx512.cpp)
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_formats>
+    $<TARGET_OBJECTS:duckdb_formats_avx512>
     PARENT_SCOPE)

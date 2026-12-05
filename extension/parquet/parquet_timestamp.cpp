@@ -6,6 +6,7 @@
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/exception/conversion_exception.hpp"
 
 namespace duckdb {
 
@@ -50,11 +51,7 @@ timestamp_t ParquetTimestampMicrosToTimestamp(const int64_t &raw_ts) {
 }
 
 timestamp_t ParquetTimestampMsToTimestamp(const int64_t &raw_ts) {
-	timestamp_t input(raw_ts);
-	if (!input.IsFinite()) {
-		return input;
-	}
-	return Timestamp::FromEpochMs(raw_ts);
+	return Timestamp::FromEpochMsPossiblyInfinite(raw_ts);
 }
 
 timestamp_ns_t ParquetTimestampNsToTimestampNs(const int64_t &raw_ns) {

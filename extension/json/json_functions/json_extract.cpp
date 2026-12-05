@@ -19,19 +19,19 @@ static inline optional<string_t> ExtractStringFromVal(const JSONNode *val, JSONF
 }
 
 static void ExtractFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::BinaryExecute<string_t>(args, state, result, ExtractFromVal);
+	JSONExecutors::ExecutePath<JSONPathOutput::JSON>(args, state, result, ExtractFromVal);
 }
 
 static void ExtractManyFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::ExecuteMany<string_t>(args, state, result, ExtractFromVal);
+	JSONExecutors::ExecutePaths<JSONPathOutput::JSON>(args, state, result);
 }
 
 static void ExtractStringFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::BinaryExecute<string_t>(args, state, result, ExtractStringFromVal);
+	JSONExecutors::ExecutePath<JSONPathOutput::TEXT>(args, state, result, ExtractStringFromVal);
 }
 
 static void ExtractStringManyFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::ExecuteMany<string_t>(args, state, result, ExtractStringFromVal);
+	JSONExecutors::ExecutePaths<JSONPathOutput::TEXT>(args, state, result);
 }
 
 static void GetExtractFunctionsInternal(ScalarFunctionSet &set, const LogicalType &input_type) {
