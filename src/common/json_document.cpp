@@ -232,12 +232,10 @@ struct JSONTreeParserState {
 	explicit JSONTreeParserState(Allocator &allocator)
 	    : buffers(allocator), nodes(JSONStateAllocator<JSONNode>(allocator)), strings(allocator) {
 		parser.set_allocator(&buffers.callbacks);
-		value_parser.set_allocator(&buffers.callbacks);
 	}
 
 	JSONParserBuffers buffers;
 	ondemand::parser parser;
-	ondemand::parser value_parser;
 	AllocatedData input;
 	std::string_view utf8_replacement = "\xEF\xBF\xBD";
 	string cleaned;
@@ -1264,7 +1262,7 @@ static bool JSONVisitable(JSONReadFlags flags, const char *data, idx_t len) {
 	return (static_cast<uint32_t>(flags) & rewritten) == 0 && !HasJSONByteOrderMark(data, len);
 }
 
-static const char *ReadableJSONInput(JSONTreeParserState &st, const char *data, idx_t len) {
+[[gnu::always_inline]] static const char *ReadableJSONInput(JSONTreeParserState &st, const char *data, idx_t len) {
 	if (data == st.uncommaed.data()) {
 		return data;
 	}
@@ -1272,8 +1270,8 @@ static const char *ReadableJSONInput(JSONTreeParserState &st, const char *data, 
 	return readable ? readable : PadJSONInput(st, data, len);
 }
 
-static simdjson::error_code IterateJSON(JSONTreeParserState &st, const char *input, idx_t len,
-                                        ondemand::document &document) {
+[[gnu::always_inline]] static simdjson::error_code IterateJSON(JSONTreeParserState &st, const char *input, idx_t len,
+                                                               ondemand::document &document) {
 	auto code = ReserveJSONParser(st.parser, len);
 	if (!code) {
 		code = st.parser.iterate(input, len, len + JSONTreeParser::PADDING).get(document);
@@ -1505,14 +1503,18 @@ bool JSONPathTree::Add(const vector<JSONPathStep> &steps, idx_t path) {
 	return true;
 }
 
-static string_t KeepJSONText(ArenaAllocator &arena, std::string_view text, bool borrow) {
+DUCKDB_NOINLINE static string_t CopyJSONText(ArenaAllocator &arena, std::string_view text) {
 	const auto size = UnsafeNumericCast<uint32_t>(text.size());
-	if (borrow || size <= string_t::INLINE_LENGTH) {
-		return string_t(text.data(), size);
-	}
 	auto copy = char_ptr_cast(arena.Allocate(size));
 	memcpy(copy, text.data(), size);
 	return string_t(copy, size);
+}
+
+static inline string_t KeepJSONText(ArenaAllocator &arena, std::string_view text, bool borrow) {
+	if (borrow || text.size() <= string_t::INLINE_LENGTH) {
+		return string_t(text.data(), UnsafeNumericCast<uint32_t>(text.size()));
+	}
+	return CopyJSONText(arena, text);
 }
 
 static simdjson::error_code KeepMinifiedJSON(ArenaAllocator &arena, std::string_view text, string_t &result,
@@ -1550,7 +1552,7 @@ struct JSONPathCapture {
 			result = KeepJSONText(arena, source.Original(text), matches.borrowed);
 			return simdjson::SUCCESS;
 		}
-		if (trailing) {
+		if (trailing && !validate) {
 			FindJSONLenientTokens(text.data(), text.size(), *trailing, nullptr);
 			if (!trailing->empty()) {
 				return simdjson::TAPE_ERROR;
@@ -1889,23 +1891,12 @@ struct JSONPathCapture {
 		}
 		}
 	}
-	simdjson::error_code ValidatedContainer(std::string_view raw, ondemand::document &document) {
-		auto &parser = validate->value_parser;
-		auto code = ReserveJSONParser(parser, raw.size());
-		if (!code) {
-			code = parser.iterate(raw.data(), raw.size(), raw.size() + JSONTreeParser::PADDING).get(document);
-		}
+	template <class VALUE>
+	simdjson::error_code ValidateContainer(VALUE &value) {
+		JSONCheckVisitor checker;
+		const auto code = value.visit(checker);
 		validate->buffers.ThrowIfFailed(code);
-		if (code) {
-			return code;
-		}
-		code = document.validate();
-		validate->buffers.ThrowIfFailed(code);
-		if (code) {
-			return code;
-		}
-		document.rewind();
-		return simdjson::SUCCESS;
+		return code;
 	}
 
 	ArenaAllocator &arena;
@@ -2033,22 +2024,19 @@ private:
 		if (type != ondemand::json_type::object && type != ondemand::json_type::array) {
 			return capture.Scalar(value, type, result, valid);
 		}
-		if (!capture.validate) {
-			return CaptureContainer(value, type, result, valid);
-		}
-		std::string_view raw;
-		if (auto error = value.raw_json().get(raw)) {
-			return error;
-		}
-		ondemand::document checked;
-		if (auto error = capture.ValidatedContainer(raw, checked)) {
-			return error;
-		}
-		return CaptureContainer(checked, type, result, valid);
+		return CaptureContainer(value, type, result, valid);
+	}
+
+	template <class VALUE>
+	simdjson::error_code CheckContainer(VALUE &value) {
+		return capture.validate ? capture.ValidateContainer(value) : simdjson::SUCCESS;
 	}
 
 	template <class VALUE>
 	simdjson::error_code CaptureContainer(VALUE &value, ondemand::json_type type, T &result, bool &valid) {
+		if (auto error = CheckContainer(value)) {
+			return error;
+		}
 		if (type == ondemand::json_type::object) {
 			ondemand::object object;
 			if (auto error = value.get_object().get(object)) {
@@ -2087,10 +2075,23 @@ private:
 	}
 
 	void Append(const T &result, bool valid) {
-		matches.items.push_back(result);
-		matches.valid.push_back(valid);
+		const auto index = matches.item_count++;
+		if (index == matches.items.size()) {
+			GrowItems();
+		}
+		matches.items.template get<false>(index) = result;
+		matches.valid.template get<false>(index) = valid;
 		if (matches.named) {
-			matches.names.push_back(KeepJSONText(*matches.arena, member, matches.borrowed));
+			matches.names.template get<false>(index) = KeepJSONText(*matches.arena, member, matches.borrowed);
+		}
+	}
+
+	DUCKDB_NOINLINE void GrowItems() {
+		const auto capacity = MaxValue<idx_t>(16, matches.items.size() * 2);
+		matches.items.resize(capacity);
+		matches.valid.resize(capacity);
+		if (matches.named) {
+			matches.names.resize(capacity);
 		}
 	}
 
@@ -2110,17 +2111,33 @@ private:
 				if (auto error = std::move(member).get(field)) {
 					return error;
 				}
-				std::string_view name;
-				uint64_t prefix;
-				if (auto error = JSONMemberName(field, capture.replace, name, prefix)) {
-					return error;
+				if (step.fold || step.escaped) {
+					std::string_view name;
+					uint64_t prefix;
+					if (auto error = JSONMemberName(field, capture.replace, name, prefix)) {
+						return error;
+					}
+					if (step.fold ? !StringUtil::CIEquals(step.key, name) : tree.FindKey(node, name, prefix) != child) {
+						continue;
+					}
+				} else {
+					auto name = field.escaped_key();
+					if (name.size() != step.key.size()) {
+						if (name.size() < step.key.size() || !memchr(name.data(), '\\', name.size())) {
+							continue;
+						}
+						if (auto error = field.unescaped_key(capture.replace).get(name)) {
+							return error;
+						}
+					}
+					if (name != step.key) {
+						continue;
+					}
 				}
-				if (step.fold ? StringUtil::CIEquals(step.key, name) : tree.FindKey(node, name, prefix) == child) {
-					next = field.value();
-					id = child;
-					found = true;
-					return simdjson::SUCCESS;
-				}
+				next = field.value();
+				id = child;
+				found = true;
+				return simdjson::SUCCESS;
 			}
 			return simdjson::SUCCESS;
 		}
@@ -2199,6 +2216,11 @@ private:
 			members = members || node.keys != 0 || wild;
 			elements = elements || node.indexes != 0 || wild;
 		}
+		if (capturing && (type == ondemand::json_type::object || type == ondemand::json_type::array)) {
+			if (auto error = CheckContainer(value)) {
+				return error;
+			}
+		}
 		T result {};
 		bool valid = false;
 		switch (type) {
@@ -2255,11 +2277,7 @@ private:
 		for (idx_t i = begin; i < end; i++) {
 			for (const auto path : tree.Node(active[i]).paths) {
 				if (tree.Wildcard()) {
-					matches.items.push_back(result);
-					matches.valid.push_back(valid);
-					if (matches.named) {
-						matches.names.push_back(KeepJSONText(*matches.arena, member, matches.borrowed));
-					}
+					Append(result, valid);
 				} else {
 					matches.values[path] = result;
 					matches.found[path] = valid;
@@ -2319,6 +2337,11 @@ private:
 	template <class VALUE>
 	simdjson::error_code Plain(VALUE &value, ondemand::json_type type, idx_t id) {
 		const auto &node = tree.Node(id);
+		if (!node.paths.empty() && (type == ondemand::json_type::object || type == ondemand::json_type::array)) {
+			if (auto error = CheckContainer(value)) {
+				return error;
+			}
+		}
 		T result {};
 		bool valid = false;
 		switch (type) {
@@ -2910,7 +2933,7 @@ simdjson::error_code JSONReader::Open(JSONTreeParser &parser, const char *data, 
 	source.input = input;
 	source.original = input == text ? nullptr : text;
 	source.commas = uncommaed == text ? nullptr : &st.commas;
-	source.checked = !first || HasFlag(flags, JSONReadFlags::VALIDATE_PATHS);
+	source.checked = !first || HasFlag(flags, JSONReadFlags::VALIDATE_PATHS | JSONReadFlags::VALIDATED);
 	if (auto error = IterateJSON(st, input, len, document)) {
 		return error;
 	}
