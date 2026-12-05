@@ -129,12 +129,11 @@ unique_ptr<BaseStatistics> TableFunctionUnionData::GetStatistics(ClientContext &
 	if (!statistics || !bind_data) {
 		return nullptr;
 	}
-	for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
-		if (Identifier(names[col_idx]) == name) {
-			return statistics(context, bind_data.get(), col_idx);
-		}
+	const auto col_idx = name_index.Find(names, name);
+	if (!col_idx.IsValid()) {
+		return nullptr;
 	}
-	return nullptr;
+	return statistics(context, bind_data.get(), col_idx.GetIndex());
 }
 
 shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) {
@@ -155,12 +154,11 @@ unique_ptr<BaseStatistics> TableFunctionFileReader::GetStatistics(ClientContext 
 	if (!function.statistics || !bind_data) {
 		return nullptr;
 	}
-	for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
-		if (names[col_idx] == name) {
-			return function.statistics(context, bind_data.get(), col_idx);
-		}
+	const auto col_idx = name_index.Find(names, name);
+	if (!col_idx.IsValid()) {
+		return nullptr;
 	}
-	return nullptr;
+	return function.statistics(context, bind_data.get(), col_idx.GetIndex());
 }
 
 unique_ptr<BaseStatistics> TableFunctionFileReader::GetVirtualColumnStatistics(ClientContext &context,
@@ -686,6 +684,15 @@ unique_ptr<FunctionData> TableFunctionMultiFileWrapper::MultiFileBindWith(
 	return TableFunctionMultiFileFunction::MultiFileBindInterface(
 	    context, input, return_types, names,
 	    make_uniq<TableFunctionMultiFileWrapper>(std::move(single_file_function), std::move(settings)));
+}
+
+unique_ptr<FunctionData> TableFunctionMultiFileWrapper::MultiFileBindWith(
+    ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types, vector<Identifier> &names,
+    TableFunction single_file_function, TableFunctionMultiFileSettings settings, vector<OpenFileInfo> expanded) {
+	return TableFunctionMultiFileFunction::MultiFileBindInterface(
+	    context, input, return_types, names,
+	    make_uniq<TableFunctionMultiFileWrapper>(std::move(single_file_function), std::move(settings)),
+	    make_shared_ptr<SimpleMultiFileList>(std::move(expanded)));
 }
 
 static unique_ptr<FunctionData> TableFunctionMultiFileBind(ClientContext &context, TableFunctionBindInput &input,

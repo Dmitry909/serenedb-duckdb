@@ -111,13 +111,12 @@ public:
 		return bind_data.file_options.allow_empty && bind_data.file_list->IsEmpty();
 	}
 
-	static unique_ptr<FunctionData> MultiFileBindInternal(ClientContext &context,
-	                                                      unique_ptr<MultiFileReader> multi_file_reader_p,
-	                                                      shared_ptr<MultiFileList> multi_file_list_p,
-	                                                      vector<LogicalType> &return_types, vector<Identifier> &names,
-	                                                      MultiFileOptions file_options_p,
-	                                                      unique_ptr<BaseFileReaderOptions> options_p,
-	                                                      unique_ptr<MultiFileReaderInterface> interface_p) {
+	static unique_ptr<FunctionData>
+	MultiFileBindInternal(ClientContext &context, unique_ptr<MultiFileReader> multi_file_reader_p,
+	                      shared_ptr<MultiFileList> multi_file_list_p, vector<LogicalType> &return_types,
+	                      vector<Identifier> &names, MultiFileOptions file_options_p,
+	                      unique_ptr<BaseFileReaderOptions> options_p, unique_ptr<MultiFileReaderInterface> interface_p,
+	                      const Identifier &function_name) {
 		auto &interface = *interface_p;
 
 		auto result = make_uniq<MultiFileBindData>();
@@ -201,7 +200,7 @@ public:
 					}
 					extended_error += names[col_idx] + " " + return_types[col_idx].ToString();
 				}
-				extended_error += "\nParquet schema: ";
+				extended_error += "\nFile schema: ";
 				for (idx_t col_idx = 0; col_idx < result->types.size(); col_idx++) {
 					if (col_idx > 0) {
 						extended_error += ", ";
@@ -210,7 +209,8 @@ public:
 				}
 				extended_error += "\n\nPossible solutions:";
 				extended_error += "\n* Manually specify which columns to insert using \"INSERT INTO tbl SELECT ... "
-				                  "FROM read_parquet(...)\"";
+				                  "FROM " +
+				                  function_name.GetIdentifierName() + "(...)\"";
 				throw ConversionException(
 				    "Failed to read file(s) \"%s\" - column count mismatch: expected %d columns but found %d\n%s",
 				    file_string, return_types.size(), result->types.size(), extended_error);
@@ -231,7 +231,8 @@ public:
 	//! Bind using an explicitly provided interface - used by wrappers that construct the interface themselves
 	static unique_ptr<FunctionData> MultiFileBindInterface(ClientContext &context, TableFunctionBindInput &input,
 	                                                       vector<LogicalType> &return_types, vector<Identifier> &names,
-	                                                       unique_ptr<MultiFileReaderInterface> interface_p) {
+	                                                       unique_ptr<MultiFileReaderInterface> interface_p,
+	                                                       shared_ptr<MultiFileList> expanded = nullptr) {
 		auto interface = std::move(interface_p);
 		auto multi_file_reader = MultiFileReader::Create(input.table_function);
 
@@ -249,7 +250,8 @@ public:
 			}
 		}
 
-		auto file_list = multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
+		auto file_list =
+		    expanded ? std::move(expanded) : multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
 
 		interface->InitializeInterface(context, *multi_file_reader, *file_list);
 
@@ -264,7 +266,8 @@ public:
 			throw NotImplementedException("Unimplemented option %s", kv.first);
 		}
 		return MultiFileBindInternal(context, std::move(multi_file_reader), std::move(file_list), return_types, names,
-		                             std::move(file_options), std::move(options), std::move(interface));
+		                             std::move(file_options), std::move(options), std::move(interface),
+		                             input.table_function.GetName());
 	}
 
 	static unique_ptr<FunctionData> MultiFileBindCopy(ClientContext &context, CopyFromFunctionBindInput &input,
@@ -304,7 +307,8 @@ public:
 		interface->FinalizeCopyBind(context, *options, expected_names, expected_types);
 
 		return MultiFileBindInternal(context, std::move(multi_file_reader), std::move(file_list), expected_types,
-		                             expected_names, std::move(file_options), std::move(options), std::move(interface));
+		                             expected_names, std::move(file_options), std::move(options), std::move(interface),
+		                             input.tf.name);
 	}
 
 	static unique_ptr<MultiFileList> MultiFileFilterPushdown(ClientContext &context, const MultiFileBindData &data,
@@ -1118,7 +1122,8 @@ public:
 		auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
 		auto &column_index = input.column_index;
 
-		if (!bind_data.initial_reader) {
+		auto reader = bind_data.initial_reader ? bind_data.initial_reader : bind_data.statistics_reader.lock();
+		if (!reader) {
 			// no reader
 			return nullptr;
 		}
@@ -1135,8 +1140,7 @@ public:
 			if (bind_data.file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES) {
 				return nullptr;
 			}
-			return bind_data.initial_reader->GetVirtualColumnStatistics(
-			    context, MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+			return reader->GetVirtualColumnStatistics(context, MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
 		}
 
 		// a hive partitioning column overrides any file column of the same name - the statistics stored in the
@@ -1149,14 +1153,22 @@ public:
 
 		// NOTE: we do not want to parse the file metadata for the sole purpose of getting column statistics
 		const bool multiple_files = bind_data.file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES;
-		if (multiple_files && !bind_data.file_options.union_by_name) {
+		vector<shared_ptr<BaseUnionData>> locked_union_readers;
+		for (auto &union_reader : bind_data.statistics_union_readers) {
+			locked_union_readers.push_back(union_reader.lock());
+			if (!locked_union_readers.back()) {
+				return nullptr;
+			}
+		}
+		auto &union_readers = bind_data.union_readers.empty() ? locked_union_readers : bind_data.union_readers;
+		if (multiple_files && (!bind_data.file_options.union_by_name || union_readers.empty())) {
 			// multiple files, but no union_by_name: no luck!
 			return nullptr;
 		}
-		auto result = bind_data.initial_reader->GetStatistics(context, col_name);
+		auto result = reader->GetStatistics(context, col_name);
 		if (result && multiple_files) {
-			for (idx_t i = 1; i < bind_data.union_readers.size(); i++) {
-				auto &union_reader = *bind_data.union_readers[i];
+			for (idx_t i = 1; i < union_readers.size(); i++) {
+				auto &union_reader = *union_readers[i];
 				auto stats = union_reader.GetStatistics(context, col_name);
 				if (!stats || result->GetType() != stats->GetType()) {
 					return nullptr;

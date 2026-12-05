@@ -19,6 +19,7 @@
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/scalar/nested_functions.hpp"
+#include "duckdb/formats/value_parsers.hpp"
 #include "json_functions.hpp"
 #include "json_scan.hpp"
 
@@ -31,6 +32,28 @@ JSONTransformOptions::JSONTransformOptions(bool strict_cast_p, bool error_duplic
                                            bool error_unknown_key_p)
     : strict_cast(strict_cast_p), error_duplicate_key(error_duplicate_key_p), error_missing_key(error_missing_key_p),
       error_unknown_key(error_unknown_key_p), parameters(false, &error_message) {
+}
+
+JSONTransformOptions::JSONTransformOptions(const JSONTransformOptions &other)
+    : strict_cast(other.strict_cast), error_duplicate_key(other.error_duplicate_key),
+      error_missing_key(other.error_missing_key), error_unknown_key(other.error_unknown_key),
+      delay_error(other.delay_error), date_format_map(other.date_format_map), error_message(other.error_message),
+      object_index(other.object_index), parameters(other.parameters) {
+	parameters.error_message = &error_message;
+}
+
+JSONTransformOptions &JSONTransformOptions::operator=(const JSONTransformOptions &other) {
+	strict_cast = other.strict_cast;
+	error_duplicate_key = other.error_duplicate_key;
+	error_missing_key = other.error_missing_key;
+	error_unknown_key = other.error_unknown_key;
+	delay_error = other.delay_error;
+	date_format_map = other.date_format_map;
+	error_message = other.error_message;
+	object_index = other.object_index;
+	parameters = other.parameters;
+	parameters.error_message = &error_message;
+	return *this;
 }
 
 //! Forward declaration for recursion
@@ -360,11 +383,12 @@ static bool TransformGeometry(yyjson_val *vals[], Vector &result, const idx_t co
 	return success;
 }
 
-static bool TryOneFormat(const StrpTimeFormat &fmt, LogicalTypeId type_id, const string_t &input, Vector &result,
-                         idx_t i, string &error_message) {
+static bool TryOneFormat(const StrpTimeFormat &fmt, bool iso_date, LogicalTypeId type_id, const string_t &input,
+                         Vector &result, idx_t i, string &error_message) {
 	if (type_id == LogicalTypeId::DATE) {
 		date_t val;
-		if (!TryParseDate::Operation<date_t>(fmt, input, val, error_message)) {
+		if (!(iso_date && FastDate(input.GetData(), input.GetSize(), val)) &&
+		    !TryParseDate::Operation<date_t>(fmt, input, val, error_message)) {
 			return false;
 		}
 		FlatVector::GetDataMutable<date_t>(result)[i] = val;
@@ -416,6 +440,10 @@ static bool TransformFromStringWithFormat(yyjson_val *vals[], Vector &result, co
 	const auto source_strings = FlatVector::GetData<string_t>(string_vector);
 	const auto &source_validity = FlatVector::Validity(string_vector);
 	auto &target_validity = FlatVector::ValidityMutable(result);
+	vector<bool> iso_dates;
+	for (auto &format : formats) {
+		iso_dates.push_back(result_type_id == LogicalTypeId::DATE && format.format_specifier == "%Y-%m-%d");
+	}
 
 	// Probe first non-null value to find the most-specific matching format for this vector
 	idx_t matched_idx = DConstants::INVALID_INDEX;
@@ -425,7 +453,8 @@ static bool TransformFromStringWithFormat(yyjson_val *vals[], Vector &result, co
 		}
 		string error_message;
 		for (idx_t j = formats.size(); j > 0; j--) {
-			if (TryOneFormat(formats[j - 1], result_type_id, source_strings[i], result, i, error_message)) {
+			if (TryOneFormat(formats[j - 1], iso_dates[j - 1], result_type_id, source_strings[i], result, i,
+			                 error_message)) {
 				matched_idx = j - 1;
 				break;
 			}
@@ -442,7 +471,8 @@ static bool TransformFromStringWithFormat(yyjson_val *vals[], Vector &result, co
 		string error_message;
 		// Reverse iter formats, beginning at matched_idx until one parses
 		for (idx_t j = parse_limit; j > 0 && !parsed; j--) {
-			parsed = TryOneFormat(formats[j - 1], result_type_id, source_strings[i], result, i, error_message);
+			parsed = TryOneFormat(formats[j - 1], iso_dates[j - 1], result_type_id, source_strings[i], result, i,
+			                      error_message);
 		}
 		if (!parsed) {
 			target_validity.SetInvalid(i);
@@ -485,15 +515,19 @@ bool JSONTransform::TransformObject(yyjson_val *objects[], yyjson_alc *alc, cons
 
 	// Build hash map from key to column index so we don't have to linearly search using the key
 	json_key_map_t<idx_t> key_map;
+	json_key_ci_map_t<idx_t> ci_key_map;
 	vector<yyjson_val **> nested_vals;
 	nested_vals.reserve(column_count);
 	for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
 		key_map.insert({{names[col_idx].c_str(), names[col_idx].length()}, col_idx});
+		ci_key_map.emplace(JSONKey {names[col_idx].c_str(), names[col_idx].length()}, col_idx);
 		nested_vals.push_back(JSONCommon::AllocateArray<yyjson_val *>(alc, count));
 	}
 
 	idx_t found_key_count;
-	auto found_keys = JSONCommon::AllocateArray<bool>(alc, column_count);
+	// 0 = not found, 1 = case-insensitive match, 2 = exact match: an exact match overrides a
+	// case-insensitive one, and only two exact (or two case-insensitive) matches are duplicates
+	auto found_keys = JSONCommon::AllocateArray<uint8_t>(alc, column_count);
 
 	bool success = true;
 
@@ -525,14 +559,25 @@ bool JSONTransform::TransformObject(yyjson_val *objects[], yyjson_alc *alc, cons
 		}
 
 		found_key_count = 0;
-		memset(found_keys, false, column_count);
+		memset(found_keys, 0, column_count);
 		yyjson_obj_foreach(objects[i], idx, max, key, val) {
 			auto key_ptr = unsafe_yyjson_get_str(key);
 			auto key_len = unsafe_yyjson_get_len(key);
+			optional_idx found_col;
+			uint8_t match_strength = 2;
 			auto it = key_map.find({key_ptr, key_len});
 			if (it != key_map.end()) {
-				const auto &col_idx = it->second;
-				if (found_keys[col_idx]) {
+				found_col = it->second;
+			} else {
+				auto ci_it = ci_key_map.find({key_ptr, key_len});
+				if (ci_it != ci_key_map.end()) {
+					found_col = ci_it->second;
+					match_strength = 1;
+				}
+			}
+			if (found_col.IsValid()) {
+				const auto col_idx = found_col.GetIndex();
+				if (found_keys[col_idx] == match_strength) {
 					if (success && options.error_duplicate_key) {
 						options.error_message =
 						    StringUtil::Format("Object %s has duplicate key \"%s\"",
@@ -540,10 +585,13 @@ bool JSONTransform::TransformObject(yyjson_val *objects[], yyjson_alc *alc, cons
 						options.object_index = i;
 						success = false;
 					}
-				} else {
+				} else if (found_keys[col_idx] < match_strength) {
+					// first match, or an exact match overriding a case-insensitive one
 					nested_vals[col_idx][i] = val;
-					found_keys[col_idx] = true;
-					found_key_count++;
+					if (found_keys[col_idx] == 0) {
+						found_key_count++;
+					}
+					found_keys[col_idx] = match_strength;
 				}
 			} else if (success && error_unknown_key && options.error_unknown_key) {
 				options.error_message =
@@ -1088,6 +1136,7 @@ bool JSONTransform::Transform(yyjson_val *vals[], yyjson_alc *alc, Vector &resul
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::UUID:
+	case LogicalTypeId::BIT:
 		return TransformFromString(vals, result, count, options);
 	case LogicalTypeId::GEOMETRY:
 		return TransformGeometry(vals, result, count, options);

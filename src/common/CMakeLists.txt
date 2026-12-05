@@ -72,6 +72,7 @@ add_library_unity(
   random_engine.cpp
   stacktrace.cpp
   string_format.cpp
+  message_buffer.cpp
   string_util.cpp
   enum_util.cpp
   storage_compatibility.cpp

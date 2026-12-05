@@ -831,18 +831,6 @@ static unique_ptr<FunctionData> ParquetCopyDeserialize(Deserializer &deserialize
 // LCOV_EXCL_STOP
 
 //===--------------------------------------------------------------------===//
-// Execution Mode
-//===--------------------------------------------------------------------===//
-static CopyFunctionExecutionMode ParquetWriteExecutionMode(bool preserve_insertion_order, bool supports_batch_index) {
-	if (!preserve_insertion_order) {
-		return CopyFunctionExecutionMode::PARALLEL_COPY_TO_FILE;
-	}
-	if (supports_batch_index) {
-		return CopyFunctionExecutionMode::BATCH_COPY_TO_FILE;
-	}
-	return CopyFunctionExecutionMode::REGULAR_COPY_TO_FILE;
-}
-//===--------------------------------------------------------------------===//
 // Initialize Logger
 //===--------------------------------------------------------------------===//
 static void ParquetWriteInitializeOperator(GlobalFunctionData &gstate, const PhysicalOperator &op) {
@@ -929,6 +917,42 @@ static bool IsTypeLossy(const LogicalType &type) {
 	return type.id() == LogicalTypeId::HUGEINT || type.id() == LogicalTypeId::UHUGEINT;
 }
 
+static bool IsLossyAliasedType(const LogicalType &type) {
+	return type.HasAlias() && TypeVisitor::Contains(type, IsTypeLossy);
+}
+
+static LogicalType ReplaceLossyAliasedTypes(const LogicalType &type) {
+	if (IsLossyAliasedType(type)) {
+		return LogicalType::VARCHAR;
+	}
+	if (!type.HasParameters() || !TypeVisitor::Contains(type, IsLossyAliasedType)) {
+		return type;
+	}
+	auto replace_children = [](child_list_t<LogicalType> children) {
+		for (auto &child : children) {
+			child.second = ReplaceLossyAliasedTypes(child.second);
+		}
+		return children;
+	};
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+		return LogicalType::STRUCT(replace_children(StructType::GetChildTypes(type)));
+	case LogicalTypeId::TUPLE:
+		return LogicalType::TUPLE(replace_children(StructType::GetChildTypes(type)));
+	case LogicalTypeId::UNION:
+		return LogicalType::UNION(replace_children(UnionType::CopyMemberTypes(type)));
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(ReplaceLossyAliasedTypes(ListType::GetChildType(type)));
+	case LogicalTypeId::ARRAY:
+		return LogicalType::ARRAY(ReplaceLossyAliasedTypes(ArrayType::GetChildType(type)), ArrayType::GetSize(type));
+	case LogicalTypeId::MAP:
+		return LogicalType::MAP(ReplaceLossyAliasedTypes(MapType::KeyType(type)),
+		                        ReplaceLossyAliasedTypes(MapType::ValueType(type)));
+	default:
+		return type;
+	}
+}
+
 static bool IsExtensionGeometryType(const LogicalType &type, ClientContext &context) {
 	if (type.id() != LogicalTypeId::BLOB) {
 		return false;
@@ -959,6 +983,12 @@ static vector<unique_ptr<Expression>> ParquetWriteSelect(CopyToSelectInput &inpu
 			// Cast the column to GEOMETRY
 			auto cast_expr =
 			    BoundCastExpression::AddCastToType(context, std::move(expr), LogicalType::GEOMETRY(), false);
+			cast_expr->SetAlias(name);
+			result.push_back(std::move(cast_expr));
+			any_change = true;
+		} else if (TypeVisitor::Contains(type, IsLossyAliasedType)) {
+			auto cast_expr =
+			    BoundCastExpression::AddCastToType(context, std::move(expr), ReplaceLossyAliasedTypes(type), false);
 			cast_expr->SetAlias(name);
 			result.push_back(std::move(cast_expr));
 			any_change = true;
@@ -1073,7 +1103,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	function.copy_to_sink = ParquetWriteSink;
 	function.copy_to_combine = ParquetWriteCombine;
 	function.copy_to_finalize = ParquetWriteFinalize;
-	function.execution_mode = ParquetWriteExecutionMode;
+	function.execution_mode = CopyFunction::ParallelUnlessOrdered;
 	function.initialize_operator = ParquetWriteInitializeOperator;
 	function.copy_from_bind = ParquetCopyFromBind;
 	function.copy_from_function = *scan_fun.functions[0];

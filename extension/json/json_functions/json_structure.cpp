@@ -2,6 +2,7 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/logical_type_info.hpp"
+#include "duckdb/common/stack_depth.hpp"
 #include "json_executors.hpp"
 #include "json_geojson.hpp"
 #include "json_scan.hpp"
@@ -54,6 +55,32 @@ static void SwapJSONStructureNode(JSONStructureNode &a, JSONStructureNode &b) no
 
 JSONStructureNode::JSONStructureNode(JSONStructureNode &&other) noexcept {
 	SwapJSONStructureNode(*this, other);
+}
+
+static void DetachChildren(JSONStructureNode &node, vector<JSONStructureNode> &pending) {
+	for (auto &description : node.descriptions) {
+		for (auto &child : description.children) {
+			pending.push_back(std::move(child));
+		}
+		description.children.clear();
+	}
+}
+
+JSONStructureNode::~JSONStructureNode() {
+	bool leaf = true;
+	for (auto &description : descriptions) {
+		leaf = leaf && description.children.empty();
+	}
+	if (leaf) {
+		return;
+	}
+	vector<JSONStructureNode> pending;
+	DetachChildren(*this, pending);
+	while (!pending.empty()) {
+		auto node = std::move(pending.back());
+		pending.pop_back();
+		DetachChildren(node, pending);
+	}
 }
 
 JSONStructureNode &JSONStructureNode::operator=(JSONStructureNode &&other) noexcept {
@@ -548,6 +575,7 @@ static void ExtractStructureVal(yyjson_val *val, JSONStructureNode &node) {
 
 void JSONStructure::ExtractStructure(yyjson_val *val, JSONStructureNode &node, const bool ignore_errors,
                                      const bool detect_geojson) {
+	StackDepth::Check();
 	node.count++;
 	const auto tag = yyjson_get_tag(val);
 	if (tag == (YYJSON_TYPE_NULL | YYJSON_SUBTYPE_NONE)) {

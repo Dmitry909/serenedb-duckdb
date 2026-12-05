@@ -21,6 +21,7 @@
 #include "reader/variant_column_reader.hpp"
 #include "reader/struct_column_reader.hpp"
 #include "thrift_tools.hpp"
+#include "thrift_buffer_protocol.hpp"
 #include "parquet_prefetch_cost_model.hpp"
 #include "duckdb/common/encryption_state.hpp"
 #include "duckdb/common/helper.hpp"
@@ -294,7 +295,7 @@ LoadMetadata(ClientContext &context, Allocator &allocator, CachingFileHandle &fi
 		static constexpr idx_t MIN_PREFETCH_SIZE = 16384;     // Prefetch at least this many bytes
 		static constexpr idx_t MAX_PREFETCH_SIZE = 262144;    // Prefetch at most this many bytes
 		idx_t prefetch_size = 8;
-		if (ShouldAndCanPrefetch(context, file_handle)) {
+		if (file_handle.IsRemoteFile() && ShouldAndCanPrefetch(context, file_handle)) {
 			prefetch_size = ClampValue(file_size / ESTIMATED_FOOTER_RATIO, MIN_PREFETCH_SIZE, MAX_PREFETCH_SIZE);
 			prefetch_size = MinValue(NextPowerOfTwo(prefetch_size), file_size);
 		}
@@ -364,7 +365,14 @@ LoadMetadata(ClientContext &context, Allocator &allocator, CachingFileHandle &fi
 		auto hash_util = context.db->GetMbedTLSUtil(false);
 		encryption_key_hash = ParquetFileMetadataCache::CreateEncryptionKeyHash(*encryption_config, *hash_util);
 	} else {
-		metadata->read(file_proto.get());
+		// the footer was read in one piece above - it is decoded where it lies
+		const auto footer_pos = file_size - (footer_len + 8);
+		auto read_head = transport.GetReadHead(footer_pos);
+		if (!read_head || !read_head->data_isset || footer_pos + footer_len > read_head->GetEnd()) {
+			throw InternalException("The footer of \"%s\" was not read in one piece", file_handle.GetPath());
+		}
+		ThriftBufferProtocol footer(read_head->buffer_ptr + (footer_pos - read_head->location), footer_len);
+		metadata->read(&footer);
 	}
 
 	if (metadata->num_rows < 0) {
@@ -655,21 +663,14 @@ unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(const Identifier &name)
 			break;
 		}
 	}
-	if (file_col_idx == columns.size()) {
-		return nullptr;
-	}
-
-	return ReadStatisticsInternal(*GetFileMetadata(), *root_schema, parquet_options, file_col_idx);
+	return ReadStatistics(file_col_idx);
 }
 
-unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(ClientContext &context, ParquetOptions parquet_options,
-                                                         shared_ptr<ParquetFileMetadataCache> metadata,
-                                                         const Identifier &name) {
-	if (!CanUseParquetMetadataStatistics(context, metadata, parquet_options)) {
+unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(idx_t file_col_idx) {
+	if (!can_use_metadata_statistics || file_col_idx >= columns.size()) {
 		return nullptr;
 	}
-	ParquetReader reader(context, std::move(parquet_options), std::move(metadata));
-	return reader.ReadStatistics(name);
+	return ReadStatisticsInternal(*GetFileMetadata(), *root_schema, parquet_options, file_col_idx);
 }
 
 unique_ptr<BaseStatistics>

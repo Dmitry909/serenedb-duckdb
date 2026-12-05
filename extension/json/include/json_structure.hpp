@@ -32,6 +32,7 @@ public:
 	//! Enable move constructors
 	JSONStructureNode(JSONStructureNode &&other) noexcept;
 	JSONStructureNode &operator=(JSONStructureNode &&) noexcept;
+	~JSONStructureNode();
 
 	JSONStructureDescription &GetOrCreateDescription(LogicalTypeId type);
 

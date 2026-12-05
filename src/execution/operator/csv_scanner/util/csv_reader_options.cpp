@@ -223,7 +223,18 @@ void CSVReaderOptions::SetRFC4180(bool input) {
 }
 
 bool CSVReaderOptions::IgnoreErrors() const {
-	return ignore_errors.GetValue() && !store_rejects.GetValue();
+	// a rejects table and a REJECT_LIMIT both need the skipped rows materialized: one to store them,
+	// the other to count them against the limit
+	return ignore_errors.GetValue() && !store_rejects.GetValue() && RejectTolerance() == 0;
+}
+
+idx_t CSVReaderOptions::RejectTolerance() const {
+	// with a rejects table the limit caps what we record there (DuckDB); without one there is nothing to
+	// cap, so it is PG's REJECT_LIMIT: how many skipped rows we tolerate before failing
+	if (store_rejects.GetValue()) {
+		return 0;
+	}
+	return rejects_limit;
 }
 
 CSVOption<char> CSVReaderOptions::GetSingleByteDelimiter() const {
@@ -587,6 +598,22 @@ bool StoreUserDefinedParameter(const Identifier &option) {
 }
 
 void CSVReaderOptions::Verify(MultiFileOptions &file_options) {
+	const auto &dialect = dialect_options.state_machine_options;
+	if (dialect.delimiter.GetValue().find_first_of("\r\n") != string::npos) {
+		throw InvalidInputException("The delimiter option cannot contain a newline character.");
+	}
+	const auto newline = [](char value) {
+		return value == '\n' || value == '\r';
+	};
+	if (newline(dialect.quote.GetValue())) {
+		throw InvalidInputException("The quote option cannot be a newline character.");
+	}
+	if (newline(dialect.escape.GetValue())) {
+		throw InvalidInputException("The escape option cannot be a newline character.");
+	}
+	if (newline(dialect.comment.GetValue())) {
+		throw InvalidInputException("The comment option cannot be a newline character.");
+	}
 	if (rejects_table_name.IsSetByUser() && !store_rejects.GetValue() && store_rejects.IsSetByUser()) {
 		throw BinderException("REJECTS_TABLE option is only supported when store_rejects is not manually set to false");
 	}
@@ -608,9 +635,6 @@ void CSVReaderOptions::Verify(MultiFileOptions &file_options) {
 		if (file_options.union_by_name) {
 			throw BinderException("REJECTS_TABLE option is not supported when UNION_BY_NAME is set to true");
 		}
-	}
-	if (rejects_limit != 0 && !store_rejects.GetValue()) {
-		throw BinderException("REJECTS_LIMIT option is only supported when REJECTS_TABLE is set to a table name");
 	}
 	// Validate CSV Buffer and max_line_size do not conflict.
 	if (buffer_size_option.IsSetByUser() && maximum_line_size.IsSetByUser()) {
@@ -672,29 +696,12 @@ void CSVReaderOptions::ParseOption(ClientContext &context, const Identifier &key
 			throw BinderException("read_csv column_names/names can only be supplied once");
 		}
 		columns_set = true;
-		auto &child_type = val.type();
-		if (child_type.id() != LogicalTypeId::STRUCT) {
-			throw BinderException("read_csv columns requires a struct as input");
-		}
-		auto &struct_children = StructValue::GetChildren(val);
-		D_ASSERT(StructType::GetChildCount(child_type) == struct_children.size());
-
-		// Parse into temporary lists first
 		vector<Identifier> parsed_names;
 		vector<LogicalType> parsed_types;
+		ParseColumnsParameter(context, val, "read_csv", parsed_names, parsed_types);
 		identifier_map_t<idx_t> parsed_types_per_column;
-		for (idx_t i = 0; i < struct_children.size(); i++) {
-			auto &name = StructType::GetChildName(child_type, i);
-			auto &val = struct_children[i];
-			parsed_names.emplace_back(name);
-			if (val.type().id() != LogicalTypeId::VARCHAR) {
-				throw BinderException("read_csv requires a type specification as string");
-			}
-			parsed_types_per_column[name] = i;
-			parsed_types.emplace_back(TransformStringToLogicalType(StringValue::Get(val), context));
-		}
-		if (parsed_names.empty()) {
-			throw BinderException("read_csv requires at least a single column as input!");
+		for (idx_t i = 0; i < parsed_names.size(); i++) {
+			parsed_types_per_column[parsed_names[i]] = i;
 		}
 		// If types were already set by 'types'/'dtypes'/'column_types', verify they match
 		if (!sql_type_list.empty()) {

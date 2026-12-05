@@ -1,5 +1,8 @@
 #include "json_scan.hpp"
+#include "duckdb/formats/copy_options.hpp"
+#include "duckdb/common/bind_helpers.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/query_result.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
@@ -206,28 +209,7 @@ bool JSONScan::ParseOption(ClientContext &context, const Identifier &key, const 
 		return true;
 	}
 	if (key == "columns") {
-		auto &child_type = value.type();
-		if (child_type.id() != LogicalTypeId::STRUCT) {
-			throw BinderException("read_json \"columns\" parameter requires a struct as input.");
-		}
-		auto &struct_children = StructValue::GetChildren(value);
-		D_ASSERT(StructType::GetChildCount(child_type) == struct_children.size());
-		for (idx_t i = 0; i < struct_children.size(); i++) {
-			auto &name = StructType::GetChildName(child_type, i);
-			auto &val = struct_children[i];
-			if (val.IsNull()) {
-				throw BinderException("read_json \"columns\" parameter type specification cannot be NULL.");
-			}
-			options.name_list.emplace_back(name);
-			if (val.type().id() != LogicalTypeId::VARCHAR) {
-				throw BinderException("read_json \"columns\" parameter type specification must be VARCHAR.");
-			}
-			options.sql_type_list.emplace_back(TransformStringToLogicalType(StringValue::Get(val), context));
-		}
-		D_ASSERT(options.name_list.size() == options.sql_type_list.size());
-		if (options.name_list.empty()) {
-			throw BinderException("read_json \"columns\" parameter needs at least one column.");
-		}
+		ParseColumnsParameter(context, value, "read_json", options.name_list, options.sql_type_list);
 		return true;
 	}
 	if (key == "auto_detect") {
@@ -285,30 +267,24 @@ bool JSONScan::ParseOption(ClientContext &context, const Identifier &key, const 
 		return true;
 	}
 	if (key == "dateformat" || key == "date_format") {
-		auto format_string = StringValue::Get(value);
-		if (StringUtil::Lower(format_string) == "iso") {
-			format_string = "%Y-%m-%d";
-		}
-		options.date_format = format_string;
-
-		StrpTimeFormat format;
-		auto error = StrTimeFormat::ParseFormatSpecifier(format_string, format);
-		if (!error.empty()) {
-			throw BinderException("read_json could not parse \"dateformat\": '%s'.", error.c_str());
+		options.date_format = ParseDateFormatOption(LogicalTypeId::DATE, StringValue::Get(value));
+		if (!options.date_format.empty()) {
+			StrpTimeFormat format;
+			auto error = StrTimeFormat::ParseFormatSpecifier(options.date_format, format);
+			if (!error.empty()) {
+				throw BinderException("read_json could not parse \"dateformat\": '%s'.", error.c_str());
+			}
 		}
 		return true;
 	}
 	if (key == "timestampformat" || key == "timestamp_format") {
-		auto format_string = StringValue::Get(value);
-		if (StringUtil::Lower(format_string) == "iso") {
-			format_string = "%Y-%m-%dT%H:%M:%S.%fZ";
-		}
-		options.timestamp_format = format_string;
-
-		StrpTimeFormat format;
-		auto error = StrTimeFormat::ParseFormatSpecifier(format_string, format);
-		if (!error.empty()) {
-			throw BinderException("read_json could not parse \"timestampformat\": '%s'.", error.c_str());
+		options.timestamp_format = ParseDateFormatOption(LogicalTypeId::TIMESTAMP, StringValue::Get(value));
+		if (!options.timestamp_format.empty()) {
+			StrpTimeFormat format;
+			auto error = StrTimeFormat::ParseFormatSpecifier(options.timestamp_format, format);
+			if (!error.empty()) {
+				throw BinderException("read_json could not parse \"timestampformat\": '%s'.", error.c_str());
+			}
 		}
 		return true;
 	}
@@ -422,15 +398,7 @@ void JSONScan::FinalizeBind(JSONScanData &json_data, vector<Identifier> &names) 
 }
 
 void JSONScan::DeduplicateColumnNames(vector<Identifier> &names) {
-	identifier_map_t<idx_t> name_collision_count;
-	for (auto &col_name : names) {
-		// Taken from CSV header_detection.cpp
-		while (name_collision_count.find(col_name) != name_collision_count.end()) {
-			name_collision_count[col_name] += 1;
-			col_name = Identifier(col_name + "_" + to_string(name_collision_count[col_name]));
-		}
-		name_collision_count[col_name] = 0;
-	}
+	QueryResult::DeduplicateColumns(names, nullptr, "_");
 }
 
 //! GeoJSON Features are read as two groups of columns: those taken from the Feature itself, and those taken from
