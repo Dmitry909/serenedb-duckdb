@@ -1,7 +1,3 @@
-if(NOT CLANG_TIDY)
-  add_subdirectory(adbc)
-endif()
-
 if(${DISABLE_THREADS})
   add_definitions(-DDUCKDB_NO_THREADS)
 endif()
@@ -66,6 +62,8 @@ set(TEST_API_OBJECTS
     test_read_ahead_abandon.cpp
     test_read_ahead_progress.cpp
     test_read_ahead_failure.cpp
+    test_csv_sniffer_failure.cpp
+    test_csv_short_reads.cpp
     test_row_id_deduplicator.cpp
     test_dbdir.cpp
     test_pending_with_parameters.cpp

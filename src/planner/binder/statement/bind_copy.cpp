@@ -24,6 +24,8 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/column_data_ref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
@@ -529,36 +531,31 @@ BoundStatement Binder::BindCopyTo(CopyStatement &stmt, const CopyFunction &funct
 	ValidateCopyToOptionCombinations(parsed_options, function, stmt.info->format);
 	auto resolved_options = ResolveCopyToOptions(context, stmt.info->file_path, std::move(parsed_options));
 
-	// Allow the copy function to intercept the select list and types and push a new projection on top of the plan
-	if (function.copy_to_select) {
-		auto bindings = select_node.plan->GetColumnBindings();
-
-		CopyToSelectInput input = {context, stmt.info->options, {}, copy_to_type};
-		input.select_list.reserve(bindings.size());
-
-		// Create column references for the select list
-		for (idx_t i = 0; i < bindings.size(); i++) {
-			auto &binding = bindings[i];
-			auto &name = select_node.names[i];
+	auto written_type = DBConfig::GetConfig(context).copy_to_written_type;
+	if (function.writes_typed_columns && written_type) {
+		auto select_list = CopySelectColumns(select_node);
+		bool changed = false;
+		for (idx_t i = 0; i < select_list.size(); i++) {
 			auto &type = select_node.types[i];
-			input.select_list.push_back(make_uniq<BoundColumnRefExpression>(name, type, binding));
+			auto target = written_type(type);
+			if (target != type) {
+				select_list[i] = BoundCastExpression::AddCastToType(context, std::move(select_list[i]), target, false);
+				select_list[i]->SetAlias(select_node.names[i]);
+				changed = true;
+			}
 		}
+		if (changed) {
+			auto names = std::move(select_node.names);
+			ProjectCopySelect(*this, select_node, std::move(select_list));
+			select_node.names = std::move(names);
+		}
+	}
 
+	if (function.copy_to_select) {
+		CopyToSelectInput input = {context, stmt.info->options, CopySelectColumns(select_node), copy_to_type};
 		auto new_select_list = function.copy_to_select(input);
 		if (!new_select_list.empty()) {
-			// We have a new select list, create a projection on top of the current plan
-			auto projection = make_uniq<LogicalProjection>(GenerateTableIndex(), std::move(new_select_list));
-			projection->children.push_back(std::move(select_node.plan));
-			projection->ResolveOperatorTypes();
-
-			// Update the names and types of the select node
-			select_node.names.clear();
-			select_node.types.clear();
-			for (auto &expr : projection->expressions) {
-				select_node.names.push_back(expr->GetName());
-				select_node.types.push_back(expr->GetReturnType());
-			}
-			select_node.plan = std::move(projection);
+			ProjectCopySelect(*this, select_node, std::move(new_select_list));
 		}
 	}
 
@@ -938,14 +935,19 @@ BoundStatement Binder::Bind(CopyStatement &stmt, CopyToType copy_to_type) {
 
 	if (!entry) {
 		IsFormatExtensionKnown(context, stmt.info->format);
-		// If we did not find an entry, we default to a CSV
-		entry = catalog
-		            .LookupEntry(entry_retriever,
-		                         EntryLookupInfo(
-		                             CatalogType::COPY_FUNCTION_ENTRY,
-		                             QualifiedName(catalog.GetName(), *catalog.GetDefaultSchema(), Identifier("csv"))),
-		                         OnEntryNotFound::THROW_EXCEPTION)
-		            .entry;
+		auto lookup_format = [&](const char *name, OnEntryNotFound if_not_found) {
+			return catalog
+			    .LookupEntry(
+			        entry_retriever,
+			        EntryLookupInfo(CatalogType::COPY_FUNCTION_ENTRY,
+			                        QualifiedName(catalog.GetName(), *catalog.GetDefaultSchema(), Identifier(name))),
+			        if_not_found)
+			    .entry;
+		};
+		entry = lookup_format("text", OnEntryNotFound::RETURN_NULL);
+		if (!entry) {
+			entry = lookup_format("csv", OnEntryNotFound::THROW_EXCEPTION);
+		}
 	}
 	auto &copy_function = entry->Cast<CopyFunctionCatalogEntry>();
 	auto &function = copy_function.function;

@@ -9,6 +9,8 @@ add_library_unity(
   test_cast.cpp
   test_checked_integer.cpp
   test_checksum.cpp
+  test_csv_splitter.cpp
+  test_row_ranges.cpp
   test_column_data_allocator.cpp
   test_file_buffer_handle_group.cpp
   test_file_system.cpp
@@ -45,6 +47,8 @@ add_library_unity(
   test_validity_mask_copy_sel.cpp
   test_validity_mask_count.cpp
   test_validity_mask_slice.cpp
+  test_variant_to_json.cpp
+  test_variant_builder.cpp
   test_temporary_memory_manager.cpp
   test_versioning_utils.cpp
   test_value_to_sql_string.cpp

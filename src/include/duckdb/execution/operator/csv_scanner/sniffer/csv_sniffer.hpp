@@ -9,9 +9,10 @@
 #pragma once
 
 #include "duckdb/execution/operator/csv_scanner/csv_state_machine.hpp"
+#include "duckdb/common/map.hpp"
 #include "duckdb/common/vector.hpp"
-#include "duckdb/execution/operator/csv_scanner/column_count_scanner.hpp"
 #include "duckdb/execution/operator/csv_scanner/csv_schema.hpp"
+#include "duckdb/formats/csv_sniff.hpp"
 #include "duckdb/execution/operator/csv_scanner/header_value.hpp"
 #include "duckdb/execution/operator/csv_scanner/sniffer/sniff_result.hpp"
 
@@ -76,8 +77,7 @@ struct HasType {
 class CSVSniffer {
 public:
 	explicit CSVSniffer(CSVReaderOptions &options_p, const MultiFileOptions &file_options,
-	                    shared_ptr<CSVBufferManager> buffer_manager_p, CSVStateMachineCache &state_machine_cache,
-	                    bool default_null_to_varchar = true);
+	                    shared_ptr<CSVBufferManager> buffer_manager_p, bool default_null_to_varchar = true);
 
 	//! Main method that sniffs the CSV file, returns the types, names and options as a result
 	//! CSV Sniffing consists of five steps:
@@ -98,13 +98,15 @@ public:
 	//! Function that sniffs up to STANDARD_VECTOR_SIZE rows to detect a header and data types
 	AdaptiveSnifferResult MinimalSniff();
 
-	static NewLineIdentifier DetectNewLineDelimiter(CSVBufferManager &buffer_manager, CSVReaderOptions &options,
-	                                                CSVStateMachineCache &state_machine_cache);
+	static NewLineIdentifier DetectNewLineDelimiter(CSVBufferManager &buffer_manager, const CSVReaderOptions &options);
 
 	//! If a string_t value can be cast to a type
 	static bool CanYouCastIt(ClientContext &context, const string_t value, const LogicalType &type,
 	                         const DialectOptions &dialect_options, const bool is_null, const char decimal_separator,
 	                         const char thousands_separator);
+	static idx_t FirstUncastValue(ClientContext &context, const string_t *values, const ValidityMask &validity,
+	                              idx_t row, idx_t end, const LogicalType &type, const DialectOptions &dialect_options,
+	                              char decimal_separator, char thousands_separator);
 	static bool CanYouCastBignum(const char *value_ptr, idx_t value_size);
 
 	idx_t LinesSniffed() const;
@@ -115,14 +117,12 @@ private:
 	//! If all our candidates failed due to lines being bigger than the max line size.
 	bool all_fail_max_line_size = true;
 	CSVError line_error;
-	//! CSV State Machine Cache
-	CSVStateMachineCache &state_machine_cache;
 	//! Highest number of columns found
 	idx_t max_columns_found = 0;
 	idx_t max_columns_found_error = 0;
 	bool best_candidate_is_strict = false;
 	//! Current Candidates being considered
-	vector<unique_ptr<ColumnCountScanner>> candidates;
+	vector<unique_ptr<CsvColumnCounter>> candidates;
 	//! Reference to original CSV Options, it will be modified as a result of the sniffer.
 	CSVReaderOptions &options;
 	//! The multi-file reader options
@@ -145,17 +145,17 @@ private:
 	void DetectDialect();
 	//! Functions called in the main DetectDialect(); function
 	//! 1. Generates the search space candidates for the state machines
-	void GenerateStateMachineSearchSpace(vector<unique_ptr<ColumnCountScanner>> &column_count_scanners,
+	void GenerateStateMachineSearchSpace(vector<unique_ptr<CsvColumnCounter>> &column_count_scanners,
 	                                     const DialectCandidates &dialect_candidates);
 
 	//! 2. Analyzes if a dialect candidate is a good candidate to be considered, if so, it adds it to the candidates
-	void AnalyzeDialectCandidate(unique_ptr<ColumnCountScanner>, CandidateStats &stats,
-	                             vector<unique_ptr<ColumnCountScanner>> &successful_candidates);
+	void AnalyzeDialectCandidate(unique_ptr<CsvColumnCounter>, CandidateStats &stats,
+	                             vector<unique_ptr<CsvColumnCounter>> &successful_candidates);
 	//! 3. Refine Candidates over remaining chunks
-	void RefineCandidates();
+	void RefineCandidates(CsvCandidateBytes &bytes);
 
 	//! Checks if candidate still produces good values for the next chunk
-	bool RefineCandidateNextChunk(ColumnCountScanner &candidate) const;
+	bool RefineCandidateNextChunk(CsvColumnCounter &candidate) const;
 
 	//! ------------------------------------------------------//
 	//! ------------------- Type Detection ------------------ //
@@ -190,7 +190,7 @@ private:
 	};
 	unordered_map<idx_t, vector<LogicalType>> best_sql_types_candidates_per_column_idx;
 	map<LogicalTypeId, vector<string>> best_format_candidates;
-	unique_ptr<StringValueScanner> best_candidate;
+	unique_ptr<CsvSniffScanner> best_candidate;
 	vector<HeaderValue> best_header_row;
 	//! Variable used for sniffing date and timestamp
 	map<LogicalTypeId, DateTimestampSniffing> format_candidates;

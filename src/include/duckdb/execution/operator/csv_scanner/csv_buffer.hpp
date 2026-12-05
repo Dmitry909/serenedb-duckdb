@@ -62,10 +62,13 @@ public:
 	void Load(CSVFileHandle &file_handle);
 
 	//! Allocates the buffer and fills it with a random-access read of its known byte range
-	void LoadRandomAccess(CSVFileHandle &file_handle);
+	void LoadRandomAccess(CSVFileHandle &file_handle, bool parallel);
 
 	//! Gets the buffer actual size
 	idx_t GetBufferSize() const;
+	idx_t GlobalEnd() const {
+		return global_csv_start + actual_buffer_size;
+	}
 
 	//! If this buffer is the last buffer of the CSV File
 	bool IsCSVFileLastBuffer() const;
@@ -73,10 +76,7 @@ public:
 	//! Allocates internal buffer, sets 'block' and 'handle' variables.
 	void AllocateBuffer(idx_t buffer_size);
 
-	void Reload(CSVFileHandle &file_handle);
-	//! Wrapper for the Pin Function, if it can seek, it means that the buffer might have been destroyed, hence we must
-	//! Scan it from the disk file again.
-	shared_ptr<CSVBufferHandle> Pin(CSVFileHandle &file_handle, bool &has_seeked);
+	shared_ptr<CSVBufferHandle> Pin(CSVFileHandle &file_handle, bool parallel = false);
 	//! Pins the buffer only if it is in memory and no load is in flight; never performs I/O and never blocks
 	bool TryPin(shared_ptr<CSVBufferHandle> &pinned);
 	//! Wrapper for unpin
@@ -84,8 +84,8 @@ public:
 	const char *Ptr() const {
 		return const_char_ptr_cast(handle.Ptr());
 	}
-	bool IsUnloaded() const {
-		return block->GetMemory().IsUnloaded();
+	bool Pinned() const {
+		return handle.IsValid();
 	}
 	//! Whether the underlying block is loaded in memory
 	bool IsInMemory() const {

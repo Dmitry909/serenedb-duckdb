@@ -8,6 +8,7 @@
 #include "duckdb/common/types/bignum.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/execution/operator/csv_scanner/sniffer/csv_sniffer.hpp"
+#include "duckdb/formats/value_parsers.hpp"
 
 namespace duckdb {
 struct TryCastFloatingOperator {
@@ -168,155 +169,23 @@ bool CSVSniffer::CanYouCastIt(ClientContext &context, const string_t value, cons
 	string strip_thousands;
 	if ((type.IsNumeric() || type.id() == LogicalTypeId::BIGNUM) && thousands_separator != '\0') {
 		// If we have a thousands separator we should try to use that
-		strip_thousands = BaseScanner::RemoveSeparator(value_ptr, value_size, thousands_separator);
+		strip_thousands = CsvStripSeparator(value_ptr, value_size, thousands_separator);
 		value_ptr = strip_thousands.c_str();
 		value_size = strip_thousands.size();
 	}
-	switch (type.id()) {
-	case LogicalTypeId::BOOLEAN: {
-		bool dummy_value;
-		return TryCastStringBool(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::TINYINT: {
-		int8_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, false);
-	}
-	case LogicalTypeId::SMALLINT: {
-		int16_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::INTEGER: {
-		int32_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::BIGINT: {
-		int64_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::HUGEINT: {
-		hugeint_t dummy_value;
-		return TryCast::Operation<string_t, hugeint_t>(string_t(value_ptr, NumericCast<uint32_t>(value_size)),
-		                                               dummy_value, true);
-	}
-	case LogicalTypeId::UTINYINT: {
-		uint8_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::USMALLINT: {
-		uint16_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::UINTEGER: {
-		uint32_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::UBIGINT: {
-		uint64_t dummy_value;
-		return TrySimpleIntegerCast(value_ptr, value_size, dummy_value, true);
-	}
-	case LogicalTypeId::UHUGEINT: {
-		uhugeint_t dummy_value;
-		return TryCast::Operation<string_t, uhugeint_t>(string_t(value_ptr, NumericCast<uint32_t>(value_size)),
-		                                                dummy_value, true);
-	}
-	case LogicalTypeId::BIGNUM:
-		return CanYouCastBignum(value_ptr, value_size);
-	case LogicalTypeId::DOUBLE: {
-		double dummy_value;
-		return TryDoubleCast<double>(value_ptr, value_size, dummy_value, true, decimal_separator);
-	}
-	case LogicalTypeId::FLOAT: {
-		float dummy_value;
-		return TryDoubleCast<float>(value_ptr, value_size, dummy_value, true, decimal_separator);
-	}
-	case LogicalTypeId::DATE: {
-		if (!dialect_options.date_format.find(LogicalTypeId::DATE)->second.GetValue().Empty()) {
-			date_t result;
-			string error_message;
-			return dialect_options.date_format.find(LogicalTypeId::DATE)
-			    ->second.GetValue()
-			    .TryParseDate(value, result, error_message);
-		}
-		idx_t pos;
-		bool special;
-		date_t dummy_value;
-		return Date::TryConvertDate(value_ptr, value_size, pos, dummy_value, special, true) == DateCastResult::SUCCESS;
-	}
-	case LogicalTypeId::TIMESTAMP: {
-		timestamp_t dummy_value;
-		if (!dialect_options.date_format.find(LogicalTypeId::TIMESTAMP)->second.GetValue().Empty()) {
-			string error_message;
-			return dialect_options.date_format.find(LogicalTypeId::TIMESTAMP)
-			    ->second.GetValue()
-			    .TryParseTimestamp(value, dummy_value, error_message);
-		}
-		return Timestamp::TryConvertTimestamp(value_ptr, value_size, dummy_value, false, nullptr, true) ==
-		       TimestampCastResult::SUCCESS;
-	}
-	case LogicalTypeId::TIME: {
-		idx_t pos;
-		dtime_t dummy_value;
-		return Time::TryConvertTime(value_ptr, value_size, pos, dummy_value, true);
-	}
-	case LogicalTypeId::DECIMAL: {
-		uint8_t width, scale;
-		type.GetDecimalProperties(width, scale);
-		if (decimal_separator == ',') {
-			switch (type.InternalType()) {
-			case PhysicalType::INT16: {
-				int16_t dummy_value;
-				return TryDecimalStringCast<int16_t, ','>(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			case PhysicalType::INT32: {
-				int32_t dummy_value;
-				return TryDecimalStringCast<int32_t, ','>(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			case PhysicalType::INT64: {
-				int64_t dummy_value;
-				return TryDecimalStringCast<int64_t, ','>(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			case PhysicalType::INT128: {
-				hugeint_t dummy_value;
-				return TryDecimalStringCast<hugeint_t, ','>(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			default:
-				throw InternalException("Invalid Physical Type for Decimal Value. Physical Type: " +
-				                        TypeIdToString(type.InternalType()));
-			}
-
-		} else if (decimal_separator == '.') {
-			switch (type.InternalType()) {
-			case PhysicalType::INT16: {
-				int16_t dummy_value;
-				return TryDecimalStringCast(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			case PhysicalType::INT32: {
-				int32_t dummy_value;
-				return TryDecimalStringCast(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			case PhysicalType::INT64: {
-				int64_t dummy_value;
-				return TryDecimalStringCast(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			case PhysicalType::INT128: {
-				hugeint_t dummy_value;
-				return TryDecimalStringCast(value_ptr, value_size, dummy_value, width, scale);
-			}
-
-			default:
-				throw InternalException("Invalid Physical Type for Decimal Value. Physical Type: " +
-				                        TypeIdToString(type.InternalType()));
-			}
-		}
+	if (type.id() == LogicalTypeId::DECIMAL && decimal_separator != ',' && decimal_separator != '.') {
 		throw InvalidInputException("Decimals can only have ',' and '.' as decimal separators");
 	}
+	if (type.id() != LogicalTypeId::TIMESTAMP_TZ && HasValueParser(type)) {
+		const ValueParseContext parse_context {
+		    &dialect_options.date_format.find(LogicalTypeId::DATE)->second.GetValue(),
+		    &dialect_options.date_format.find(LogicalTypeId::TIMESTAMP)->second.GetValue(), value_ptr + value_size,
+		    decimal_separator, true};
+		return ValueParses(type, value_ptr, value_size, parse_context);
+	}
+	switch (type.id()) {
+	case LogicalTypeId::BIGNUM:
+		return CanYouCastBignum(value_ptr, value_size);
 	case LogicalTypeId::VARCHAR:
 		return true;
 	default: {
@@ -366,21 +235,44 @@ void CSVSniffer::InitializeDateAndTimeStampDetection(const string &separator, co
 	}
 }
 
+static bool ParsesDirectly(const LogicalType &type, char thousands_separator) {
+	if (type.IsNumeric() && thousands_separator != '\0') {
+		return false;
+	}
+	return type.id() != LogicalTypeId::TIMESTAMP_TZ && HasValueParser(type);
+}
+
 static bool ParsesWithoutDetection(const LogicalType &type, const HasType &has_type, char thousands_separator) {
 	const auto id = type.id();
 	if ((id == LogicalTypeId::DATE && !has_type.date) || (id == LogicalTypeId::TIMESTAMP && !has_type.timestamp)) {
 		return false;
 	}
-	if (type.IsNumeric() && thousands_separator != '\0') {
-		return false;
-	}
-	return id != LogicalTypeId::TIMESTAMP_TZ && HasValueParser(type);
+	return ParsesDirectly(type, thousands_separator);
 }
 
 static idx_t FirstUnparsedValue(const LogicalType &type, const string_t *values, const ValidityMask &validity,
                                 idx_t row, idx_t end, const ValueParseContext &context) {
 	for (; row < end; row++) {
 		if (validity.RowIsValid(row) && !ValueParses(type, values[row].GetData(), values[row].GetSize(), context)) {
+			break;
+		}
+	}
+	return row;
+}
+
+idx_t CSVSniffer::FirstUncastValue(ClientContext &context, const string_t *values, const ValidityMask &validity,
+                                   idx_t row, idx_t end, const LogicalType &type, const DialectOptions &dialect_options,
+                                   char decimal_separator, char thousands_separator) {
+	if (ParsesDirectly(type, thousands_separator)) {
+		const auto &date_formats = dialect_options.date_format;
+		const ValueParseContext parse_context {&date_formats.find(LogicalTypeId::DATE)->second.GetValue(),
+		                                       &date_formats.find(LogicalTypeId::TIMESTAMP)->second.GetValue(), nullptr,
+		                                       decimal_separator, true};
+		return FirstUnparsedValue(type, values, validity, row, end, parse_context);
+	}
+	for (; row < end; row++) {
+		if (!CanYouCastIt(context, values[row], type, dialect_options, !validity.RowIsValid(row), decimal_separator,
+		                  thousands_separator)) {
 			break;
 		}
 	}

@@ -1,8 +1,17 @@
 #include "duckdb/execution/operator/csv_scanner/csv_buffer.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/formats/row_remote.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 
 namespace duckdb {
+
+namespace {
+
+constexpr idx_t LOAD_PIECE = 1 << 20;
+constexpr idx_t LOAD_ALIGNMENT = 1 << 12;
+
+} // namespace
 
 CSVBuffer::CSVBuffer(ClientContext &context, idx_t buffer_size_p, CSVFileHandle &file_handle,
                      const idx_t &global_csv_current_position)
@@ -70,25 +79,34 @@ void CSVBuffer::Reload(CSVFileHandle &file_handle) {
 	file_handle.Read(handle.GetDataMutable(), actual_buffer_size);
 }
 
-void CSVBuffer::LoadRandomAccess(CSVFileHandle &file_handle) {
+void CSVBuffer::LoadRandomAccess(CSVFileHandle &file_handle, bool parallel) {
 	D_ASSERT(random_access);
 	AllocateBuffer(actual_buffer_size);
-	if (actual_buffer_size > 0) {
-		file_handle.ReadAt(handle.GetDataMutable(), actual_buffer_size, global_csv_start);
+	const auto data = handle.GetDataMutable();
+	const idx_t pieces =
+	    parallel ? MinValue<idx_t>(TaskScheduler::QueryThreads(context), actual_buffer_size / LOAD_PIECE) : 1;
+	if (pieces <= 1) {
+		if (actual_buffer_size > 0) {
+			file_handle.ReadAt(data, actual_buffer_size, global_csv_start);
+		}
+		return;
 	}
+	const idx_t piece = AlignValue<idx_t, LOAD_ALIGNMENT>((actual_buffer_size + pieces - 1) / pieces);
+	TaskExecutor executor(context);
+	for (idx_t begin = 0; begin < actual_buffer_size; begin += piece) {
+		executor.ScheduleTask(make_uniq<LoadPieceTask>(executor, file_handle, data + begin,
+		                                               MinValue(piece, actual_buffer_size - begin),
+		                                               global_csv_start + begin));
+	}
+	executor.WorkOnTasks();
 }
 
-shared_ptr<CSVBufferHandle> CSVBuffer::Pin(CSVFileHandle &file_handle, bool &has_seeked) {
+shared_ptr<CSVBufferHandle> CSVBuffer::Pin(CSVFileHandle &file_handle, bool parallel) {
 	lock_guard<mutex> guard(load_lock);
 	if (!IsInMemory()) {
 		// We have to reload it from disk
 		block = nullptr;
-		if (random_access) {
-			LoadRandomAccess(file_handle);
-		} else {
-			Reload(file_handle);
-			has_seeked = true;
-		}
+		LoadRandomAccess(file_handle, parallel);
 	}
 	return CreatePin();
 }

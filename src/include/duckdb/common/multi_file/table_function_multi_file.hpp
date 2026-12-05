@@ -88,6 +88,10 @@ struct TableFunctionFileInitInput {
 	//! TableFunctionInitInput::op is the operator all those files are read for
 	optional_idx file_index;
 	idx_t file_count = 1;
+	//! (Optional) The only partitions of the file the function reads - indexes into what its get_partition_stats lists
+	//! - in the order it reads them in. Only set for functions whose settings declare "scans_partitions"
+	optional_ptr<const vector<idx_t>> partitions;
+	optional_ptr<const ScanSamplingInfo> sampling;
 
 	//! The multi-file input of an initialization - an empty one when the function is not read as part of a
 	//! multi-file scan
@@ -216,6 +220,10 @@ struct TableFunctionMultiFileSettings {
 	//! TableFunctionFileInitInput::cast_map. The function then reports the schema of its own file, and still
 	//! produces the types of the scan
 	bool supports_cast_map = false;
+	//! Whether the function reads the partitions it is given in TableFunctionFileInitInput::partitions, in that order -
+	//! together with the per-partition get_partition_stats of the function, this lets the scan order its partitions
+	//! (set_scan_order) and read only some of them (set_partitions_to_scan)
+	bool scans_partitions = false;
 };
 
 //! The function info of a multi-file wrapper - holds the single-file function that is wrapped
@@ -285,6 +293,11 @@ public:
 	void PrepareReader(ClientContext &context, GlobalTableFunctionState &gstate) override;
 	void PrepareReadAhead(ClientContext &context, GlobalTableFunctionState &gstate) override;
 	void FinishFile(ClientContext &context, GlobalTableFunctionState &gstate) override;
+	bool NeedsLocalState(const LocalTableFunctionState &lstate) const override;
+	bool CanScanIntoOutput() const override {
+		return true;
+	}
+	void PrepareLocalState(ClientContext &context, LocalTableFunctionState &lstate) override;
 	bool TryInitializeScan(ClientContext &context, GlobalTableFunctionState &gstate,
 	                       LocalTableFunctionState &lstate) override;
 	AsyncResult ScheduleIO(ClientContext &context, GlobalTableFunctionState &gstate,
@@ -295,6 +308,8 @@ public:
 	            std::span<const int64_t> rows, std::span<idx_t> survivors, DataChunk &chunk) override;
 	double GetProgressInFile(ClientContext &context) override;
 	InsertionOrderPreservingMap<Value> GetMetadata() const override;
+	bool ListPartitions(ClientContext &context, vector<PartitionStatistics> &result) override;
+	void SetPartitionsToScan(vector<idx_t> partitions, optional<ScanSamplingInfo> sampling) override;
 
 	//! Release the resources the given local state holds for the batch it scanned last
 	void FinishBatch(ClientContext &context, LocalTableFunctionState &local_state);
@@ -346,8 +361,7 @@ public:
 private:
 	//! Take the operator and file count of the scan this file is read for from its state
 	void SetScanState(GlobalTableFunctionState &gstate);
-	//! The input the wrapped function is initialized with - "file_input" receives what the scan adds to it
-	TableFunctionInitInput GetInitInput(TableFunctionFileInitInput &file_input) const;
+	void PrepareInitInput();
 	//! Initialize the global state of the wrapped function (if it has not been initialized yet)
 	void InitializeFunctionState(ClientContext &context);
 
@@ -360,6 +374,11 @@ private:
 	mutex lock;
 	//! The global state of the wrapped function - shared by all threads scanning this file
 	unique_ptr<GlobalTableFunctionState> global_state;
+	TableFunctionFileInitInput file_input;
+	unique_ptr<TableFunctionInitInput> init_input;
+	//! (Optional) The only partitions of the file that are read, in this order - see SetPartitionsToScan
+	unique_ptr<vector<idx_t>> partitions;
+	optional<ScanSamplingInfo> sampling;
 	//! The number of row groups to scan of this file that has been collected into the state of the scan
 	idx_t collected_file_total = 0;
 	//! Set when the wrapped function has no local state - only a single thread can scan the file in that case
