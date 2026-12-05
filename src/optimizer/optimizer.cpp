@@ -73,6 +73,7 @@ Optimizer::Optimizer(Binder &binder, ClientContext &context) : context(context),
 	rewriter.rules.push_back(make_uniq<ConstantOrderNormalizationRule>(rewriter));
 	rewriter.rules.push_back(make_uniq<ConstantFoldingRule>(rewriter));
 	rewriter.rules.push_back(make_uniq<StructExtractStructPackFoldingRule>(rewriter));
+	rewriter.rules.push_back(make_uniq<ListExtractListValueFoldingRule>(rewriter));
 	rewriter.rules.push_back(make_uniq<DistributivityRule>(rewriter));
 	rewriter.rules.push_back(make_uniq<ArithmeticSimplificationRule>(rewriter));
 	rewriter.rules.push_back(make_uniq<LeastGreatestSimplificationRule>(rewriter));
@@ -146,7 +147,29 @@ void Optimizer::RunOptimizer(OptimizerType type, const std::function<void()> &ca
 	auto &profiler = QueryProfiler::Get(context);
 	{
 		auto optimizer_timer = profiler.StartTimerInternal("optimizer." + StringUtil::Lower(EnumUtil::ToString(type)));
+		// Fire anchored Before-rules registered for this built-in pass.
+		for (auto &ext : OptimizerExtension::Iterate(context)) {
+			if (!ext.rule || ext.anchor != type || ext.where != OptimizerHookPosition::Before) {
+				continue;
+			}
+			OptimizerExtensionInput input {GetContext(), *this, ext.optimizer_info.get()};
+			ext.rule(input, plan);
+			if (plan) {
+				Verify(*plan);
+			}
+		}
 		callback();
+		// Fire anchored After-rules registered for this built-in pass.
+		for (auto &ext : OptimizerExtension::Iterate(context)) {
+			if (!ext.rule || ext.anchor != type || ext.where != OptimizerHookPosition::After) {
+				continue;
+			}
+			OptimizerExtensionInput input {GetContext(), *this, ext.optimizer_info.get()};
+			ext.rule(input, plan);
+			if (plan) {
+				Verify(*plan);
+			}
+		}
 	}
 	if (plan) {
 		Verify(*plan);
@@ -225,6 +248,7 @@ void Optimizer::OptimizeStatement(unique_ptr<SQLStatement> &statement) {
 		RunOptimizer(OptimizerType::REMOTE_PUSHDOWN, [&]() {
 			RemotePushdownOptimizer optimizer(binder);
 			optimizer.Rewrite(statement);
+			optimizer.RevertUnshippedFolds();
 		});
 	}
 }
@@ -583,6 +607,9 @@ unique_ptr<LogicalOperator> Optimizer::Optimize(unique_ptr<LogicalOperator> plan
 	}
 
 	for (auto &pre_optimizer_extension : OptimizerExtension::Iterate(context)) {
+		if (pre_optimizer_extension.anchor != OptimizerType::INVALID) {
+			continue; // anchored: fires inside RunOptimizer instead
+		}
 		RunOptimizer(OptimizerType::EXTENSION, [&]() {
 			OptimizerExtensionInput input {GetContext(), *this, pre_optimizer_extension.optimizer_info.get()};
 			if (pre_optimizer_extension.pre_optimize_function) {
@@ -595,6 +622,9 @@ unique_ptr<LogicalOperator> Optimizer::Optimize(unique_ptr<LogicalOperator> plan
 	RunBuiltInOptimizers();
 
 	for (auto &optimizer_extension : OptimizerExtension::Iterate(context)) {
+		if (optimizer_extension.anchor != OptimizerType::INVALID) {
+			continue; // anchored: fires inside RunOptimizer instead
+		}
 		RunOptimizer(OptimizerType::EXTENSION, [&]() {
 			OptimizerExtensionInput input {GetContext(), *this, optimizer_extension.optimizer_info.get()};
 			if (optimizer_extension.optimize_function) {
