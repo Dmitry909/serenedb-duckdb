@@ -22,6 +22,7 @@ struct ReadSingleAvroFileData : public TableFunctionData {
 	bool seekable = false;
 	idx_t file_size = 0;
 	idx_t schema_columns = 0;
+	Utf8Validation utf8_validation = Utf8Validation::STRICT_UTF8;
 
 	shared_ptr<AvroSource> TakeSource() const {
 		lock_guard<mutex> guard(source_lock);
@@ -51,6 +52,7 @@ struct ReadSingleAvroFileLocalState : public LocalTableFunctionState {
 	}
 
 	AvroReader scan;
+	bool claimed_externally = false;
 };
 
 unique_ptr<FunctionData> ReadSingleAvroFileBind(ClientContext &context, TableFunctionBindInput &input,
@@ -58,6 +60,10 @@ unique_ptr<FunctionData> ReadSingleAvroFileBind(ClientContext &context, TableFun
 	auto &file_input = TableFunctionFileBindInput::Get(input);
 	auto result = make_uniq<ReadSingleAvroFileData>();
 	result->file = TableFunctionFileBindInput::GetFile(input);
+	auto utf8_validation = input.named_parameters.find("utf8_validation");
+	if (utf8_validation != input.named_parameters.end() && !utf8_validation->second.IsNull()) {
+		result->utf8_validation = ParseUtf8Validation(StringValue::Get(utf8_validation->second));
+	}
 	shared_ptr<AvroSource> source;
 	if (file_input.file_bind_data) {
 		source = file_input.file_bind_data->Cast<ReadSingleAvroFileData>().TakeSource();
@@ -102,24 +108,15 @@ unique_ptr<GlobalTableFunctionState> ReadSingleAvroFileInitGlobal(ClientContext 
 	AvroReaderColumns columns;
 	for (idx_t col_idx = 0; col_idx < input.column_indexes.size(); col_idx++) {
 		const auto col_id = input.column_indexes[col_idx].GetPrimaryIndex();
-		column_t virtual_id = DConstants::INVALID_INDEX;
-		if (file_input.virtual_columns) {
-			auto entry = file_input.virtual_columns->find(col_id);
-			if (entry != file_input.virtual_columns->end()) {
-				virtual_id = entry->second;
-			}
-		}
+		const auto virtual_id = file_input.VirtualColumn(col_id);
 		if (virtual_id == DConstants::INVALID_INDEX) {
 			columns.reads.push_back(AvroReaderColumn {col_id, col_idx});
 		} else if (virtual_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
 			columns.file_row_number = col_idx;
 		}
 	}
-	if (input.filters) {
-		for (auto &entry : *input.filters) {
-			columns.filters.push_back(AvroReaderFilter {entry.GetIndex(), entry.Filter()});
-		}
-	}
+	columns.filters = input.filters.get();
+	columns.utf8_validation = data.utf8_validation;
 	auto source = data.TakeSource();
 	if (!source) {
 		source = make_shared_ptr<AvroSource>(context, data.file);
@@ -136,7 +133,9 @@ unique_ptr<LocalTableFunctionState> ReadSingleAvroFileInitLocal(ExecutionContext
 }
 
 bool ReadSingleAvroFileClaimBatch(ClientContext &context, TableFunctionInput &input) {
-	return input.local_state->Cast<ReadSingleAvroFileLocalState>().scan.Claim();
+	auto &local = input.local_state->Cast<ReadSingleAvroFileLocalState>();
+	local.claimed_externally = true;
+	return local.scan.Claim();
 }
 
 void ReadSingleAvroFileFinishBatch(ClientContext &context, TableFunctionInput &input) {
@@ -144,7 +143,20 @@ void ReadSingleAvroFileFinishBatch(ClientContext &context, TableFunctionInput &i
 }
 
 void ReadSingleAvroFileFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	input.local_state->Cast<ReadSingleAvroFileLocalState>().scan.Scan(output);
+	auto &local = input.local_state->Cast<ReadSingleAvroFileLocalState>();
+	auto &scan = local.scan;
+	while (true) {
+		if (!local.claimed_externally && !scan.Claimed() && !scan.Claim()) {
+			return;
+		}
+		if (scan.Park(input)) {
+			return;
+		}
+		scan.UseFilterOrder(input.filter_order);
+		if (scan.Scan(output) != 0 || local.claimed_externally) {
+			return;
+		}
+	}
 }
 
 double ReadSingleAvroFileProgress(ClientContext &context, const FunctionData *bind_data,
@@ -157,18 +169,12 @@ double ReadSingleAvroFileProgress(ClientContext &context, const FunctionData *bi
 
 void ReadSingleAvroFileLookup(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &lstate = input.local_state->Cast<ReadSingleAvroFileLocalState>();
+	lstate.scan.UseFilterOrder(input.filter_order);
 	lstate.scan.Lookup(input.pk_lookups, input.pk_survivors, output);
 }
 
 bool ReadSingleAvroFileSupportsLookup(optional_ptr<const FunctionData> bind_data) {
 	return bind_data && bind_data->Cast<ReadSingleAvroFileData>().seekable;
-}
-
-virtual_column_map_t ReadSingleAvroFileVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
-	virtual_column_map_t result;
-	result.emplace(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
-	               TableColumn("file_row_number", LogicalType::BIGINT));
-	return result;
 }
 
 unique_ptr<FunctionData> ReadAvroMultiFileBind(ClientContext &context, TableFunctionBindInput &input,
@@ -183,12 +189,14 @@ TableFunction ReadAvro::GetSingleFileFunction() {
 	TableFunction function("read_single_avro_file", FunctionSignature().AddPositionalOnly("path", LogicalType::VARCHAR),
 	                       ReadSingleAvroFileFunction, ReadSingleAvroFileBind, ReadSingleAvroFileInitGlobal,
 	                       ReadSingleAvroFileInitLocal);
+	function.GetSignature().WithTypedKwargs(
+	    "options", [](TypedKwargs &options) { options.Add("utf8_validation", LogicalType::VARCHAR); });
 	function.table_scan_progress = ReadSingleAvroFileProgress;
 	function.cardinality = [](ClientContext &, const FunctionData *bind_data) {
 		auto &data = bind_data->Cast<ReadSingleAvroFileData>();
 		return EstimateRows(data.file_size, MaxValue<idx_t>(data.schema_columns, 1) * 5);
 	};
-	function.get_virtual_columns = ReadSingleAvroFileVirtualColumns;
+	function.get_virtual_columns = MultiFileReader::FileRowNumberColumns;
 	function.projection_pushdown = true;
 	function.filter_pushdown = true;
 	function.filter_prune = true;

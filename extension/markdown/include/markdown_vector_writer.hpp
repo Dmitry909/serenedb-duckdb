@@ -5,6 +5,7 @@
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/main/error_manager.hpp"
 #include "markdown_utils.hpp"
+#include "md_block_vocabulary.hpp"
 
 #include <map>
 #include <optional>
@@ -18,18 +19,18 @@ inline void WriteNull(Vector &vector, idx_t row) {
 	FlatVector::ValidityMutable(vector).SetInvalid(row);
 }
 
-inline void WriteString(Vector &vector, idx_t row, const std::string &value) {
+inline void WriteString(Vector &vector, idx_t row, std::string_view value) {
 	FlatVector::GetDataMutable<string_t>(vector)[row] = StringVector::AddString(vector, value.data(), value.size());
 }
 
-inline void WriteCheckedString(Vector &vector, idx_t row, const std::string &value) {
+inline void WriteCheckedString(Vector &vector, idx_t row, std::string_view value) {
 	if (!Value::StringIsValid(value.data(), value.size())) {
-		throw ErrorManager::InvalidUnicodeError(value, "value construction");
+		throw ErrorManager::InvalidUnicodeError(string(value), "value construction");
 	}
 	WriteString(vector, row, value);
 }
 
-inline void WriteOptionalString(Vector &vector, idx_t row, const std::string &value) {
+inline void WriteOptionalString(Vector &vector, idx_t row, std::string_view value) {
 	if (value.empty()) {
 		WriteNull(vector, row);
 		return;
@@ -69,6 +70,54 @@ inline void WriteStringMap(Vector &map, idx_t row, const std::map<std::string, s
 		WriteString(values, i, field.second);
 		i++;
 	}
+}
+
+inline void WriteBlockField(Vector &target, idx_t row, const markdown_utils::MarkdownBlock &block, idx_t field) {
+	switch (field) {
+	case MdBlockVocabulary::KIND_IDX:
+		WriteString(target, row, block.kind);
+		break;
+	case MdBlockVocabulary::ELEMENT_TYPE_IDX:
+		WriteString(target, row, block.block_type);
+		break;
+	case MdBlockVocabulary::CONTENT_IDX:
+		WriteOptionalString(target, row, block.content);
+		break;
+	case MdBlockVocabulary::LEVEL_IDX:
+		WriteNumber(target, row, block.level);
+		break;
+	case MdBlockVocabulary::ENCODING_IDX:
+		WriteString(target, row, block.encoding);
+		break;
+	case MdBlockVocabulary::ATTRIBUTES_IDX:
+		WriteStringMap(target, row, block.attributes);
+		break;
+	default:
+		WriteNumber(target, row, block.block_order);
+		break;
+	}
+}
+
+inline LogicalType StatsType() {
+	return LogicalType::STRUCT({{"word_count", LogicalType::BIGINT},
+	                            {"char_count", LogicalType::BIGINT},
+	                            {"line_count", LogicalType::BIGINT},
+	                            {"heading_count", LogicalType::BIGINT},
+	                            {"code_block_count", LogicalType::BIGINT},
+	                            {"link_count", LogicalType::BIGINT},
+	                            {"reading_time_minutes", LogicalType::DOUBLE}});
+}
+
+inline LogicalType WikilinkType() {
+	return LogicalType::STRUCT({{"target", LogicalType::VARCHAR},
+	                            {"alias", LogicalType::VARCHAR},
+	                            {"anchor", LogicalType::VARCHAR},
+	                            {"is_embed", LogicalType::BOOLEAN},
+	                            {"line_number", LogicalType::BIGINT}});
+}
+
+inline LogicalType TagType() {
+	return LogicalType::STRUCT({{"tag", LogicalType::VARCHAR}, {"line_number", LogicalType::BIGINT}});
 }
 
 inline void WriteStats(Vector &result, idx_t row, const markdown_utils::MarkdownStats &stats) {
@@ -116,7 +165,7 @@ inline void ExecuteListExtraction(DataChunk &args, Vector &result, EXTRACT &&ext
 			WriteNull(result, row);
 			continue;
 		}
-		const auto items = extract(inputs[idx].GetString(), row);
+		const auto items = extract(std::string_view(inputs[idx].GetData(), inputs[idx].GetSize()), row);
 		if (!items) {
 			WriteNull(result, row);
 			continue;

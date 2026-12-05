@@ -108,6 +108,15 @@ void AsyncFileWriter::BatchGuard::Finish() {
 	}
 }
 
+void AsyncFileWriter::BatchGuard::Abandon() {
+	if (!writer) {
+		return;
+	}
+	auto &writer_ref = *writer;
+	writer = nullptr;
+	writer_ref.LeaveBatch();
+}
+
 idx_t AsyncFileWriter::GetFileSize() {
 	return GetTotalWritten();
 }
@@ -480,6 +489,20 @@ void AsyncFileWriter::AbortWrite() {
 void AsyncFileWriter::Sync() {
 	WaitAll();
 	handle->Sync();
+}
+
+void AsyncFileWriter::Overwrite(const_data_ptr_t buffer, idx_t size, idx_t offset) {
+	WaitAll();
+	const auto position = handle->CanSeek() ? handle->SeekPosition() : total_written;
+	handle->Write(context, const_cast<data_ptr_t>(buffer), size, offset);
+	if (handle->CanSeek() && handle->SeekPosition() != position) {
+		handle->Seek(position);
+	}
+}
+
+bool AsyncFileWriter::OverwritesInPlace() {
+	return handle->OnDiskFile() && handle->GetType() == FileType::FILE_TYPE_REGULAR &&
+	       handle->GetFileSize() == total_written;
 }
 
 void AsyncFileWriter::Truncate(idx_t size) {

@@ -22,26 +22,6 @@ namespace duckdb {
 class TableRef;
 struct ReplacementScanData;
 
-//! Signals that a file exceeded the caller's `maximum_file_size`.
-//!
-//! DELIBERATELY NOT A std::exception. Every per-file read in the three readers is
-//! wrapped in `catch (const std::exception &)` so that one unreadable file does not
-//! fail a glob over hundreds. A size-cap violation is a different kind of event: the
-//! user configured that limit, so swallowing it drops data they asked to be told
-//! about. Not deriving from std::exception means the existing resilience handlers
-//! cannot catch it by accident -- a new reader that forgets to handle it gets a loud
-//! escape rather than a silent skip, which is the failure direction we want.
-//!
-//! Before this existed the three readers disagreed: a file over the cap raised from
-//! read_markdown and vanished silently from read_markdown_sections and
-//! read_markdown_blocks, so the same query shape either failed or quietly returned
-//! short depending on which reader you called.
-struct MarkdownFileTooLarge {
-	string file_path;
-	idx_t file_size;
-	idx_t maximum_file_size;
-};
-
 /**
  * @brief Markdown Reader class for handling Markdown files in DuckDB
  *
@@ -55,10 +35,9 @@ class MarkdownReader {
 public:
 	// Structure to hold Markdown read options
 	struct MarkdownReadOptions {
-		bool extract_metadata = true;       // Whether to extract frontmatter metadata
-		bool normalize_content = true;      // Whether to normalize Markdown content
-		bool include_stats = false;         // Whether to calculate document statistics
-		idx_t maximum_file_size = 16777216; // 16MB default maximum file size
+		bool extract_metadata = true;  // Whether to extract frontmatter metadata
+		bool normalize_content = true; // Whether to normalize Markdown content
+		bool include_stats = false;    // Whether to calculate document statistics
 		bool ignore_errors = false;
 
 		// Column inclusion options
@@ -67,7 +46,7 @@ public:
 
 		// Optional add-on extractors enabled via the `extract_extensions` named param.
 		// When set, the reader appends LIST<STRUCT> columns populated from each row's
-		// content. These cover the Obsidian/wiki superset that cmark-gfm cannot parse —
+		// content. These cover the Obsidian/wiki superset that cmark-gfm cannot parse --
 		// opt-in (linear scan). Implementations use markdown_utils::ExtractWikilinks /
 		// ExtractTags (the same primitives behind md_extract_wikilinks / md_extract_tags).
 		bool extract_wikilinks = false; // Adds `wikilinks` column ([[X]], ![[X]], #h, ^b, |alias)
@@ -84,10 +63,6 @@ public:
 		int32_t max_depth = 6;                // Maximum depth to include (relative to min_level)
 		idx_t max_content_length = 0;         // For smart mode (0 = auto, uses 2000 chars)
 		std::string section_filter = "";      // Fragment filter (#section-id)
-
-		// User-specified column types
-		vector<string> column_names;      // User-provided column names
-		vector<LogicalType> column_types; // User-provided column types
 	};
 
 	/**
@@ -102,7 +77,8 @@ public:
 	/**
 	 * @brief Replace a markdown file string with 'read_markdown'
 	 *
-	 * Performs a ReadReplacement on any paths containing .md or .markdown
+	 * Claims a path or glob whose file name ends in .md or .markdown (optionally
+	 * compressed), and nothing else, so other formats reach their own scans
 	 *
 	 * @param context Client context for the query
 	 * @param input Input expression for replacement

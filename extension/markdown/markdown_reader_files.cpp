@@ -230,66 +230,29 @@ vector<OpenFileInfo> MarkdownReader::GetGlobFiles(ClientContext &context, const 
 // File Reading
 //===--------------------------------------------------------------------===//
 
-namespace {
-
-class NormalizedMarkdown : public RowBuffer {
-public:
-	explicit NormalizedMarkdown(string text_p) : text(std::move(text_p)) {
-	}
-
-	const string text;
-};
-
-} // namespace
-
 MarkdownReader::MarkdownText MarkdownReader::ReadMarkdownFile(ClientContext &context, const string &file_path,
                                                               const MarkdownReadOptions &options) {
 	auto &fs = FileSystem::GetFileSystem(context);
 
-	// Read file content
 	auto file_handle = fs.OpenFile(file_path, FileFlags::FILE_FLAGS_READ | FileCompressionType::AUTO_DETECT);
-	const auto file_size = fs.GetFileSize(*file_handle);
-
-	// Check file size.
-	//
-	// Throws MarkdownFileTooLarge rather than InvalidInputException so the three
-	// callers can tell a user-configured limit apart from a file they simply could
-	// not read. They skip the latter to keep a glob resilient; they must NOT skip
-	// this one, because the cap is the user's own instruction and silently dropping
-	// the file hides that it was hit. See the type's comment in markdown_reader.hpp.
-	if (options.maximum_file_size > 0) {
-		if (file_size > options.maximum_file_size) {
-			// static_cast is REQUIRED, not cosmetic: fs.GetFileSize() returns int64_t
-			// and braced aggregate initialisation forbids a narrowing conversion to
-			// idx_t. gcc accepts it with a warning, so a Linux build and even
-			// `g++ -fsyntax-only` pass; clang and MSVC reject it outright, which took
-			// out seven platform legs (macOS x2, Wasm x3, Windows x2) plus two v2.0
-			// legs while linux_amd64 and linux_arm64 stayed green. Catch it locally
-			// with -Werror=narrowing.
-			//
-			// Safe here: this branch runs only when file_size > maximum_file_size,
-			// and maximum_file_size is unsigned and non-zero, so file_size > 0.
-			throw MarkdownFileTooLarge {file_path, static_cast<idx_t>(file_size), options.maximum_file_size};
-		}
-	}
-
-	auto file = WholeFile::Read(context, *file_handle);
-	if (options.maximum_file_size > 0 && file->size > options.maximum_file_size) {
-		throw MarkdownFileTooLarge {file_path, file->size, options.maximum_file_size};
-	}
-	const std::string_view content(file->data, file->size);
+	auto file = ReadWholeFile(context, *file_handle, file_path);
+	const idx_t size = file->End().GetIndex();
+	file->Want(0, size);
+	file->ReadInPlace(0, size);
+	auto memory = file->Memory();
+	const std::string_view content(memory.data, size);
 	if (!Value::StringIsValid(content.data(), content.size())) {
 		throw ErrorManager::InvalidUnicodeError(string(content), "markdown file");
 	}
 
 	// Normalize content if requested
 	if (options.normalize_content && content.find('\r') != std::string_view::npos) {
-		auto normalized = make_shared_ptr<NormalizedMarkdown>(markdown_utils::NormalizeMarkdown(content));
-		const std::string_view text = normalized->text;
+		auto normalized = make_shared_ptr<HeldRowBuffer<string>>(markdown_utils::NormalizeMarkdown(content));
+		const std::string_view text = normalized->held;
 		return {std::move(normalized), text};
 	}
 
-	return {std::move(file), content};
+	return {std::move(memory.buffer), content};
 }
 
 //===--------------------------------------------------------------------===//
@@ -313,38 +276,24 @@ MarkdownReader::ProcessSections(std::string_view content, const MarkdownReadOpti
 unique_ptr<TableRef> MarkdownReader::ReadMarkdownReplacement(ClientContext &context, ReplacementScanInput &input,
                                                              optional_ptr<ReplacementScanData> data) {
 	auto &table_name = input.table_name;
+	if (!IsMarkdownFileName(table_name)) {
+		return nullptr;
+	}
 	auto &fs = FileSystem::GetFileSystem(context);
-
-	// Check if this looks like a markdown file or pattern
-	bool is_markdown_file = IsMarkdownFileName(table_name);
-
-	// Check if this is a glob pattern that might contain markdown files
 	bool is_glob_pattern = false;
 	try {
 		is_glob_pattern = fs.HasGlob(table_name);
 	} catch (const NotImplementedException &) {
-		// File system doesn't support glob detection
-		is_glob_pattern = false;
 	}
 
-	if (is_markdown_file || is_glob_pattern) {
-		// Create read_markdown function call
-		vector<unique_ptr<ParsedExpression>> children;
-		children.push_back(ConstantExpression::FromValue(Value(table_name)));
-
-		auto function_expr = make_uniq<FunctionExpression>("read_markdown", std::move(children));
-		auto result = make_uniq<TableFunctionRef>();
-		result->function = std::move(function_expr);
-
-		// Set alias for non-glob patterns
-		if (!is_glob_pattern) {
-			result->alias = Identifier(fs.ExtractBaseName(table_name));
-		}
-
-		return std::move(result);
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(ConstantExpression::FromValue(Value(table_name)));
+	auto result = make_uniq<TableFunctionRef>();
+	result->function = make_uniq<FunctionExpression>("read_markdown", std::move(children));
+	if (!is_glob_pattern) {
+		result->alias = Identifier(fs.ExtractBaseName(table_name));
 	}
-
-	return nullptr;
+	return std::move(result);
 }
 
 //===--------------------------------------------------------------------===//

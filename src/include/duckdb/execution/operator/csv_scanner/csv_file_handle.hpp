@@ -29,7 +29,6 @@ public:
 	mutex main_mutex;
 
 	bool CanSeek() const;
-	void Seek(idx_t position) const;
 	bool OnDiskFile() const;
 	bool IsPipe() const;
 
@@ -47,7 +46,9 @@ public:
 
 	//! Random-access read that bypasses the handle's seek state, only valid for files with known buffer ranges
 	void ReadAt(void *buffer, idx_t nr_bytes, idx_t position);
-	void ReadInPlace(idx_t nr_bytes, idx_t position) const;
+	FileHandle &Handle() const {
+		return *file_handle;
+	}
 
 	string ReadLine();
 
@@ -64,6 +65,8 @@ public:
 	idx_t UncompressedBytesRead() const {
 		return uncompressed_bytes_read.load(std::memory_order_relaxed);
 	}
+
+	void IgnoreChecksums();
 
 private:
 	QueryContext context;

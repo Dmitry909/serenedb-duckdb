@@ -63,10 +63,9 @@ duckdb::string_t StringCast::Operation(hugeint_t input, StringHeap &heap) {
 
 template <class T>
 static string_t FormatFloatingPoint(T input, StringHeap &heap) {
-	char buffer[64];
-	const auto result = duckdb_fmt::format_to_n(buffer, sizeof(buffer), FMT_COMPILE("{}"), input);
-	D_ASSERT(result.size <= sizeof(buffer));
-	return heap.AddString(buffer, result.size);
+	return StringVector::WriteToHeap(heap.GetAllocator(), NumberText::SLACK, [&](char *buffer) {
+		return NumericCast<idx_t>(NumberText::WriteFloat<NumberText::DuckDB>(input, buffer) - buffer);
+	});
 }
 
 template <>
@@ -102,15 +101,15 @@ idx_t DateToStringCast::Write(date_t input, char *data) {
 
 	idx_t year_length;
 	bool add_bc;
-	const auto length = Length(date, year_length, add_bc);
-	Format(data, date, year_length, add_bc);
+	const auto length = YearLength(year, year_length, add_bc);
+	Format(data, year, month, day, year_length, add_bc);
 	return length;
 }
 
 template <>
 duckdb::string_t StringCast::Operation(date_t input, StringHeap &heap) {
-	char data[DateToStringCast::MAX_LENGTH];
-	return heap.AddString(data, DateToStringCast::Write(input, data));
+	return StringVector::WriteToHeap(heap.GetAllocator(), DateToStringCast::MAX_LENGTH,
+	                                 [&](char *data) { return DateToStringCast::Write(input, data); });
 }
 
 template <typename T>
@@ -239,10 +238,8 @@ static idx_t WriteTimestamp(const T &input, char *data) {
 
 template <typename T>
 duckdb::string_t StringFromTimestamp(const T &input, StringHeap &heap) {
-	auto &allocator = heap.GetAllocator();
-	const auto data = StringVector::AllocateShrinkableBuffer(allocator, TimestampToStringCast::MAX_LENGTH);
-	const auto length = WriteTimestamp(input, char_ptr_cast(data));
-	return StringVector::FinalizeShrinkableBuffer(allocator, data, TimestampToStringCast::MAX_LENGTH, length);
+	return StringVector::WriteToHeap(heap.GetAllocator(), TimestampToStringCast::MAX_LENGTH,
+	                                 [&](char *data) { return WriteTimestamp(input, data); });
 }
 
 idx_t TimestampToStringCast::Write(timestamp_t timestamp, char *data) {

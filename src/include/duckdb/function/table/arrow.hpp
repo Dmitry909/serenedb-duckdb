@@ -17,6 +17,7 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 #include "duckdb/formats/pushed_filters.hpp"
+#include "duckdb/formats/utf8_validation.hpp"
 #include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 
 namespace duckdb {
@@ -97,9 +98,12 @@ public:
 	optional_ptr<ArrowArray> arrow_dictionary = nullptr;
 	// Cache the (optional) dictionary of this array
 	unique_ptr<Vector> dictionary;
+	optional_ptr<ArrowArray> gathered_dictionary = nullptr;
+	idx_t gathered_rows = 0;
 	//! Run-end-encoding state
 	ArrowRunEndEncodingState run_end_encoding;
 	ClientContext &context;
+	Utf8Validation utf8_validation = Utf8Validation::STRICT_UTF8;
 
 public:
 	ArrowArrayScanState &GetChild(idx_t child_idx);
@@ -148,9 +152,9 @@ public:
 	PushedFilters scan_filters;
 	vector<bool> filtered_columns;
 	unordered_map<idx_t, unique_ptr<ArrowScanExpression>> column_expressions;
-	SelectionVector filter_selection;
-	SelectionVector filter_rows;
+	vector<SelectionVector> filter_rows;
 	ClientContext &context;
+	Utf8Validation utf8_validation = Utf8Validation::STRICT_UTF8;
 
 public:
 	void Reset() {
@@ -164,6 +168,7 @@ public:
 		if (it == array_states.end()) {
 			auto child_p = make_uniq<ArrowArrayScanState>(context);
 			auto &child = *child_p;
+			child.utf8_validation = utf8_validation;
 			array_states.emplace(child_idx, std::move(child_p));
 			return child;
 		}

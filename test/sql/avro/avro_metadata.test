@@ -18,10 +18,11 @@ from read_avro('data/avro/reader/binary_metadata.avro');
 ----
 1
 
-statement error
-from avro_metadata('data/avro/reader/binary_metadata.avro');
+# the Avro specification defines file metadata as a map of bytes, whose keys are strings: a value that is not valid UTF-8 is returned as is
+query I
+select count(*) from avro_metadata('data/avro/reader/binary_metadata.avro') where key = 'user.binary' and octet_length(value) > 0;
 ----
-Avro file "data/avro/reader/binary_metadata.avro" has a metadata value for "user.binary" that is not valid UTF-8
+1
 
 query I
 from read_avro('data/avro/reader/binary_metadata_key.avro');
@@ -29,6 +30,6 @@ from read_avro('data/avro/reader/binary_metadata_key.avro');
 1
 
 statement error
-from avro_metadata('data/avro/reader/binary_metadata_key.avro');
+select count(*) from avro_metadata('data/avro/reader/binary_metadata_key.avro');
 ----
-Avro file "data/avro/reader/binary_metadata_key.avro" has a metadata key that is not valid UTF-8
+has a metadata key that is not valid UTF-8

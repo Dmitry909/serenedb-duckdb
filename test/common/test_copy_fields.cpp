@@ -3,6 +3,7 @@
 #include "duckdb/formats/copy_encoding.hpp"
 #include "duckdb/formats/copy_fields.hpp"
 #include "duckdb/formats/copy_options.hpp"
+#include "duckdb/formats/row_input.hpp"
 #include "duckdb/formats/row_ranges.hpp"
 
 #include <random>
@@ -11,21 +12,6 @@ using namespace duckdb;
 
 namespace {
 
-class SpanSource : public RowSource {
-public:
-	explicit SpanSource(std::string_view bytes_p) : bytes(bytes_p) {
-	}
-
-	idx_t Read(char *data, idx_t count, idx_t offset) const override {
-		const idx_t available = offset < bytes.size() ? MinValue<idx_t>(count, bytes.size() - offset) : 0;
-		memcpy(data, bytes.data() + offset, available);
-		return available;
-	}
-
-private:
-	std::string_view bytes;
-};
-
 struct Lexed {
 	vector<vector<std::string_view>> rows;
 	bool unfinished = false;
@@ -33,9 +19,8 @@ struct Lexed {
 
 Lexed Lex(const RowDialect &dialect, idx_t columns, const string &input, idx_t max_rows) {
 	RowLexer lexer(dialect, columns, NumericLimits<idx_t>::Maximum(), true, false, true);
-	SpanSource source(input);
+	MemoryRowSource source(nullptr, input.data(), input.size());
 	RowRanges ranges(Allocator::DefaultAllocator(), lexer, source, 0, input.size(), DConstants::INVALID_INDEX, true);
-	ranges.SetWholeFile(nullptr, input.data());
 	RowRangeReader reader(ranges);
 	reader.Start(0, true, false, false);
 	Lexed result;
@@ -326,6 +311,26 @@ TEST_CASE("COPY's text format unescapes like PostgreSQL", "[copy]") {
 	REQUIRE_THROWS(UnescapePostgresText("a\\.b", &out[0], escaped_high_or_nul));
 }
 
+namespace {
+
+char FirstLineBreak(const CopyFormatOptions &options, const vector<std::string_view> &pieces) {
+	RowLineBreakSearch search(RowDialect::Postgres(options), false);
+	idx_t total = 0;
+	for (auto piece : pieces) {
+		total += piece.size();
+	}
+	string head;
+	for (auto piece : pieces) {
+		head.append(piece);
+		if (search.Feed(head.data(), head.size(), head.size() == total)) {
+			break;
+		}
+	}
+	return search.Kind() == NewLineIdentifier::SINGLE_R ? '\r' : '\n';
+}
+
+} // namespace
+
 TEST_CASE("COPY takes the line break of its first line, however its input is split", "[copy]") {
 	struct Case {
 		CopyFormat format;
@@ -347,15 +352,8 @@ TEST_CASE("COPY takes the line break of its first line, however its input is spl
 			options.escape = escape;
 			for (idx_t split = 0; split <= test.input.size(); split++) {
 				INFO("input " << Escaped(test.input) << " escape " << escape << " split " << split);
-				CopyLineBreakFinder finder(options);
-				char found = finder.Feed(std::string_view(test.input).substr(0, split));
-				if (found == '\0') {
-					found = finder.Feed(std::string_view(test.input).substr(split));
-				}
-				if (found == '\0') {
-					found = finder.Finish();
-				}
-				REQUIRE(found == test.expected);
+				const std::string_view input(test.input);
+				REQUIRE(FirstLineBreak(options, {input.substr(0, split), input.substr(split)}) == test.expected);
 			}
 		}
 	}
@@ -365,12 +363,8 @@ TEST_CASE("COPY takes the line break of its first line, however its input is spl
 	const string escaped_quote = "\"a\\\"\nb\"\r";
 	for (idx_t split = 0; split <= escaped_quote.size(); split++) {
 		INFO("split " << split);
-		CopyLineBreakFinder finder(options);
-		char found = finder.Feed(std::string_view(escaped_quote).substr(0, split));
-		if (found == '\0') {
-			found = finder.Feed(std::string_view(escaped_quote).substr(split));
-		}
-		REQUIRE((found == '\0' ? finder.Finish() : found) == '\r');
+		const std::string_view input(escaped_quote);
+		REQUIRE(FirstLineBreak(options, {input.substr(0, split), input.substr(split)}) == '\r');
 	}
 }
 
@@ -561,12 +555,14 @@ TEST_CASE("COPY reads PostgreSQL's encoding names", "[copy]") {
 	    {"UTF-16BE", "utf-16be"}, {"utf32", "utf-32le"},     {"UTF32LE", "utf-32le"}, {"utf_32_be", "utf-32be"},
 	};
 	for (auto &name : names) {
-		REQUIRE(CopyEncodingName(name.first) == name.second);
+		REQUIRE(CopyEncodingName(name.first, true) == name.second);
+		REQUIRE(CopyEncodingName(name.first, false) == name.second);
 		REQUIRE(CopyEncodingTitle(name.second) == StringUtil::Upper(StringUtil::Replace(name.second, "-", "")));
 	}
-	REQUIRE(ErrorOf([] { CopyEncodingName("WIN1252"); }) == "COPY ENCODING \"WIN1252\" is not supported");
-	REQUIRE(ErrorOf([] { CopyEncodingName("nope"); }) ==
+	REQUIRE(ErrorOf([] { CopyEncodingName("WIN1252", true); }) == "COPY ENCODING \"WIN1252\" is not supported");
+	REQUIRE(ErrorOf([] { CopyEncodingName("nope", true); }) ==
 	        "argument to option \"encoding\" must be a valid encoding name");
+	REQUIRE(CopyEncodingName("Shift-JIS", false) == "shift-jis");
 	REQUIRE(!CopyOutputEncoding("utf-8"));
 	REQUIRE(*CopyOutputEncoding("latin-1") == TextEncoding::LATIN1);
 	REQUIRE(*CopyOutputEncoding("utf-16be") == TextEncoding::UTF16_BE);

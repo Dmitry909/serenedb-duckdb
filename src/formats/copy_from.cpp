@@ -54,7 +54,7 @@ void DuckDBDefaults(CopyInfo &info) {
 
 unique_ptr<FunctionData> PostgresCopyFromBind(ClientContext &context, CopyFromFunctionBindInput &input,
                                               vector<Identifier> &expected_names, vector<LogicalType> &expected_types,
-                                              CopyFormat format) {
+                                              CopyFormat format, bool end_marker_stripped) {
 	auto options = ParseCopyFormatOptions(format, true, input.info.options);
 	if (!CopyFromKeepsOrder(context, input.table)) {
 		input.tf.get_partition_data = nullptr;
@@ -73,12 +73,14 @@ unique_ptr<FunctionData> PostgresCopyFromBind(ClientContext &context, CopyFromFu
 	for (auto &name : expected_names) {
 		rules->names.push_back(name.GetIdentifierName());
 	}
-	rules->force_not_null = CopyColumnMask(options.force_not_null, rules->names, "FORCE_NOT_NULL");
-	rules->force_null = CopyColumnMask(options.force_null, rules->names, "FORCE_NULL");
+	rules->force_not_null =
+	    CopyColumnMask(options.force_not_null, expected_names, "FORCE_NOT_NULL", CopyDialectKind::PG_COPY);
+	rules->force_null = CopyColumnMask(options.force_null, expected_names, "FORCE_NULL", CopyDialectKind::PG_COPY);
 	if (options.has_default) {
 		rules->defaults = BindDefaults(context, input.table, expected_names);
 	}
 	rules->options = std::move(options);
+	rules->end_marker_stripped = end_marker_stripped;
 	return TableFunctionMultiFileWrapper::MultiFileBindCopyRules(context, input, expected_names, expected_types,
 	                                                             std::move(rules));
 }

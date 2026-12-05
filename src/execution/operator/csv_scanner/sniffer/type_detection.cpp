@@ -2,14 +2,14 @@
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/operator/decimal_cast_operators.hpp"
-#include "duckdb/common/operator/double_cast_operator.hpp"
-#include "duckdb/common/operator/integer_cast_operator.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/types/bignum.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/execution/operator/csv_scanner/sniffer/csv_sniffer.hpp"
 #include "duckdb/formats/csv_grammar.hpp"
 #include "duckdb/formats/value_parsers.hpp"
+
+#include <absl/strings/ascii.h>
 
 namespace duckdb {
 struct TryCastFloatingOperator {
@@ -121,18 +121,10 @@ bool CSVSniffer::EmptyOrOnlyHeader() const {
 }
 
 bool CSVSniffer::CanYouCastBignum(const char *value_ptr, idx_t value_size) {
-	while (value_size > 0 && StringUtil::CharacterIsSpace(*value_ptr)) {
-		value_ptr++;
-		value_size--;
-	}
-	if (value_size == 0 || *value_ptr == '+') {
-		return false;
-	}
-	auto trimmed_size = value_size;
-	while (trimmed_size > 0 && StringUtil::CharacterIsSpace(value_ptr[trimmed_size - 1])) {
-		trimmed_size--;
-	}
-	if (trimmed_size == 0) {
+	const auto trimmed = absl::StripAsciiWhitespace(std::string_view(value_ptr, value_size));
+	value_ptr = trimmed.data();
+	const idx_t trimmed_size = trimmed.size();
+	if (trimmed_size == 0 || *value_ptr == '+') {
 		return false;
 	}
 	idx_t digit_pos = value_ptr[0] == '-' ? 1 : 0;
@@ -151,29 +143,18 @@ bool CSVSniffer::CanYouCastBignum(const char *value_ptr, idx_t value_size) {
 			return false;
 		}
 	}
-	try {
-		Bignum::VarcharToBignum(string_t(value_ptr, NumericCast<uint32_t>(trimmed_size)));
-		return true;
-	} catch (const ConversionException &) {
-		return false;
-	}
+	return true;
 }
 
 bool CSVSniffer::CanYouCastIt(ClientContext &context, const string_t value, const LogicalType &type,
                               const DialectOptions &dialect_options, const bool is_null, const char decimal_separator,
-                              const char thousands_separator) {
+                              const char thousands_separator, string &number_buffer) {
 	if (is_null) {
 		return true;
 	}
-	auto value_ptr = value.GetData();
-	auto value_size = value.GetSize();
-	string strip_thousands;
-	if ((type.IsNumeric() || type.id() == LogicalTypeId::BIGNUM) && thousands_separator != '\0') {
-		// If we have a thousands separator we should try to use that
-		strip_thousands = CsvStripSeparator(value_ptr, value_size, thousands_separator);
-		value_ptr = strip_thousands.c_str();
-		value_size = strip_thousands.size();
-	}
+	const auto number = CsvNumberText(type, value.AsView(), thousands_separator, number_buffer);
+	const auto value_ptr = number.data();
+	const auto value_size = number.size();
 	if (type.id() == LogicalTypeId::DECIMAL && decimal_separator != ',' && decimal_separator != '.') {
 		throw InvalidInputException("Decimals can only have ',' and '.' as decimal separators");
 	}
@@ -246,17 +227,10 @@ void CSVSniffer::InitializeDateAndTimeStampDetection(const string &separator, co
 	}
 }
 
-bool CSVSniffer::ParsesDirectly(const LogicalType &type, char thousands_separator) {
-	if (type.IsNumeric() && thousands_separator != '\0') {
-		return false;
-	}
-	return type.id() != LogicalTypeId::TIMESTAMP_TZ && HasValueParser(type);
-}
-
 ValueParseContext CSVSniffer::StrictParseContext(const DialectOptions &dialect_options, char decimal_separator) {
 	const auto &date_formats = dialect_options.date_format;
 	return {&date_formats.find(LogicalTypeId::DATE)->second.GetValue(),
-	        &date_formats.find(LogicalTypeId::TIMESTAMP)->second.GetValue(), nullptr, decimal_separator, true};
+	        &date_formats.find(LogicalTypeId::TIMESTAMP)->second.GetValue(), nullptr, decimal_separator};
 }
 
 static bool ParsesWithoutDetection(const LogicalType &type, const HasType &has_type, char thousands_separator) {
@@ -264,7 +238,7 @@ static bool ParsesWithoutDetection(const LogicalType &type, const HasType &has_t
 	if ((id == LogicalTypeId::DATE && !has_type.date) || (id == LogicalTypeId::TIMESTAMP && !has_type.timestamp)) {
 		return false;
 	}
-	return CSVSniffer::ParsesDirectly(type, thousands_separator);
+	return ParsesTextDirectly(type, thousands_separator, true);
 }
 
 static idx_t FirstUnparsedValue(const LogicalType &type, const string_t *values, const ValidityMask &validity,
@@ -276,20 +250,22 @@ static idx_t FirstUnparsedValue(const LogicalType &type, const string_t *values,
 				break;
 			}
 		}
-	}
+		return true;
+	});
 	return row;
 }
 
 idx_t CSVSniffer::FirstUncastValue(ClientContext &context, const string_t *values, const ValidityMask &validity,
                                    idx_t row, idx_t end, const LogicalType &type, const DialectOptions &dialect_options,
                                    char decimal_separator, char thousands_separator) {
-	if (ParsesDirectly(type, thousands_separator)) {
+	if (ParsesTextDirectly(type, thousands_separator, true)) {
 		return FirstUnparsedValue(type, values, validity, row, end,
 		                          StrictParseContext(dialect_options, decimal_separator));
 	}
+	string number_buffer;
 	for (; row < end; row++) {
 		if (!CanYouCastIt(context, values[row], type, dialect_options, !validity.RowIsValid(row), decimal_separator,
-		                  thousands_separator)) {
+		                  thousands_separator, number_buffer)) {
 			break;
 		}
 	}
@@ -360,6 +336,7 @@ void CSVSniffer::SniffTypes(DataChunk &data_chunk, CSVStateMachine &state_machin
 	const char decimal_separator = state_machine.options.decimal_separator[0];
 	const char thousands_separator = state_machine.options.thousands_separator;
 	const auto context = StrictParseContext(state_machine.dialect_options, decimal_separator);
+	string number_buffer;
 	for (idx_t col_idx = 0; col_idx < data_chunk.ColumnCount(); col_idx++) {
 		auto &cur_vector = data_chunk.data[col_idx];
 		D_ASSERT(cur_vector.GetVectorType() == VectorType::FLAT_VECTOR);
@@ -398,8 +375,8 @@ void CSVSniffer::SniffTypes(DataChunk &data_chunk, CSVStateMachine &state_machin
 					continue;
 				}
 				if (CanYouCastIt(buffer_manager->context, vector_data[row_idx], sql_type, state_machine.dialect_options,
-				                 !null_mask.RowIsValid(row_idx), state_machine.options.decimal_separator[0],
-				                 state_machine.options.thousands_separator)) {
+				                 !null_mask.RowIsValid(row_idx), decimal_separator, thousands_separator,
+				                 number_buffer)) {
 					break;
 				}
 				D_ASSERT(cur_top_candidate.id() == LogicalTypeId::VARCHAR || col_type_candidates.size() > 1);
@@ -456,7 +433,7 @@ void CSVSniffer::DetectTypes() {
 		return_types.assign(max_columns_found, LogicalType::VARCHAR);
 
 		// Reset candidate for parsing
-		auto candidate = candidate_cc->UpgradeToStringValueScanner();
+		auto candidate = candidate_cc->SniffScanner();
 		SetUserDefinedDateTimeFormat(*candidate->state_machine);
 		// Parse chunk and read csv with info-candidate
 		auto &data_chunk = candidate->ParseChunk().ToChunk();

@@ -57,23 +57,6 @@ static optional_ptr<Vector> Projected(const MarkdownFileGlobalState &state, cons
 // columns from each row's content via the same primitives the scalar
 // md_extract_wikilinks / md_extract_tags functions use).
 
-static LogicalType WikilinkStructType() {
-	child_list_t<LogicalType> fields;
-	fields.push_back({"target", LogicalType(LogicalTypeId::VARCHAR)});
-	fields.push_back({"alias", LogicalType(LogicalTypeId::VARCHAR)});
-	fields.push_back({"anchor", LogicalType(LogicalTypeId::VARCHAR)});
-	fields.push_back({"is_embed", LogicalType(LogicalTypeId::BOOLEAN)});
-	fields.push_back({"line_number", LogicalType(LogicalTypeId::BIGINT)});
-	return LogicalType::STRUCT(fields);
-}
-
-static LogicalType TagStructType() {
-	child_list_t<LogicalType> fields;
-	fields.push_back({"tag", LogicalType(LogicalTypeId::VARCHAR)});
-	fields.push_back({"line_number", LogicalType(LogicalTypeId::BIGINT)});
-	return LogicalType::STRUCT(fields);
-}
-
 static std::string UnescapeMarkdownInline(std::string_view in) {
 	std::string out;
 	out.reserve(in.size());
@@ -121,8 +104,6 @@ static void ParseMarkdownOptions(const named_argument_map_t &named_parameters,
 			options.include_stats = BooleanValue::Get(kv.second);
 		} else if (key == "normalize_content") {
 			options.normalize_content = BooleanValue::Get(kv.second);
-		} else if (key == "maximum_file_size") {
-			options.maximum_file_size = UBigIntValue::Get(kv.second);
 		} else if (key == "ignore_errors") {
 			options.ignore_errors = BooleanValue::Get(kv.second);
 		} else if (key == "include_content") {
@@ -133,16 +114,14 @@ static void ParseMarkdownOptions(const named_argument_map_t &named_parameters,
 			options.max_level = IntegerValue::Get(kv.second);
 		} else if (key == "include_empty_sections") {
 			options.include_empty_sections = BooleanValue::Get(kv.second);
-		} else if (key == "include_filepath" || key == "filename") {
+		} else if (key == "include_filepath") {
 			options.include_filepath = BooleanValue::Get(kv.second);
 		} else if (key == "content_as_varchar") {
 			options.content_as_varchar = BooleanValue::Get(kv.second);
 		} else if (key == "content_mode") {
 			auto mode = StringValue::Get(kv.second);
-			if (mode != "minimal" && mode != "full" && mode != "smart") {
-				throw InvalidInputException("content_mode must be 'minimal', 'full', or 'smart', got: %s", mode);
-			}
-			options.content_mode = mode;
+			markdown_utils::CheckContentMode(mode);
+			options.content_mode = std::move(mode);
 		} else if (key == "max_depth") {
 			options.max_depth = IntegerValue::Get(kv.second);
 			if (options.max_depth < 1 || options.max_depth > 6) {
@@ -153,14 +132,14 @@ static void ParseMarkdownOptions(const named_argument_map_t &named_parameters,
 		} else if (key == "section_filter") {
 			options.section_filter = StringValue::Get(kv.second);
 		} else if (key == "extract_extensions") {
-			// Opt-in add-on extractors. Comma-separated VARCHAR — each token is a flavor
-			// ('obsidian' → wikilinks + tags) or a feature ('wikilinks', 'tags').
+			// Opt-in add-on extractors. Comma-separated VARCHAR -- each token is a flavor
+			// ('obsidian' -> wikilinks + tags) or a feature ('wikilinks', 'tags').
 			// NULL/unset is the default (no extensions); unknown tokens throw.
 			if (!kv.second.IsNull()) {
 				auto raw = StringValue::Get(kv.second);
 				auto tokens = StringUtil::Split(raw, ",");
 				for (auto &tok : tokens) {
-					markdown_utils::TrimWhitespace(tok);
+					StringUtil::Trim(tok);
 					if (tok.empty()) {
 						continue;
 					}
@@ -228,28 +207,16 @@ static void AddTrailingColumns(const MarkdownReader::MarkdownReadOptions &option
 	// Optional add-on extractor columns (extract_extensions param)
 	if (options.extract_wikilinks) {
 		names.emplace_back("wikilinks");
-		return_types.emplace_back(LogicalType::LIST(WikilinkStructType()));
+		return_types.emplace_back(LogicalType::LIST(markdown_writer::WikilinkType()));
 	}
 	if (options.extract_tags) {
 		names.emplace_back("tags");
-		return_types.emplace_back(LogicalType::LIST(TagStructType()));
+		return_types.emplace_back(LogicalType::LIST(markdown_writer::TagType()));
 	}
 }
 
 static LogicalType ContentType(const MarkdownReader::MarkdownReadOptions &options) {
 	return options.content_as_varchar ? LogicalType(LogicalTypeId::VARCHAR) : MarkdownTypes::MarkdownType();
-}
-
-static LogicalType StatsType() {
-	child_list_t<LogicalType> stats_struct;
-	stats_struct.push_back(make_pair("word_count", LogicalType(LogicalTypeId::BIGINT)));
-	stats_struct.push_back(make_pair("char_count", LogicalType(LogicalTypeId::BIGINT)));
-	stats_struct.push_back(make_pair("line_count", LogicalType(LogicalTypeId::BIGINT)));
-	stats_struct.push_back(make_pair("heading_count", LogicalType(LogicalTypeId::BIGINT)));
-	stats_struct.push_back(make_pair("code_block_count", LogicalType(LogicalTypeId::BIGINT)));
-	stats_struct.push_back(make_pair("link_count", LogicalType(LogicalTypeId::BIGINT)));
-	stats_struct.push_back(make_pair("reading_time_minutes", LogicalType(LogicalTypeId::DOUBLE)));
-	return LogicalType::STRUCT(stats_struct);
 }
 
 static void MarkdownSchema(MarkdownReadKind kind, const MarkdownReader::MarkdownReadOptions &options,
@@ -264,7 +231,7 @@ static void MarkdownSchema(MarkdownReadKind kind, const MarkdownReader::Markdown
 		}
 		if (options.include_stats) {
 			names.emplace_back("stats");
-			return_types.emplace_back(StatsType());
+			return_types.emplace_back(markdown_writer::StatsType());
 		}
 		break;
 	}
@@ -287,7 +254,7 @@ static void MarkdownSchema(MarkdownReadKind kind, const MarkdownReader::Markdown
 		return_types.emplace_back(LogicalType(LogicalTypeId::BIGINT));
 		if (options.include_stats) {
 			names.emplace_back("stats");
-			return_types.emplace_back(StatsType());
+			return_types.emplace_back(markdown_writer::StatsType());
 		}
 		break;
 	case MarkdownReadKind::BLOCKS:
@@ -345,14 +312,12 @@ static unique_ptr<GlobalTableFunctionState> MarkdownFileInitGlobal(ClientContext
 	result->outputs.resize(bind.names.size());
 	for (idx_t i = 0; i < input.column_ids.size(); i++) {
 		const auto column_id = input.column_ids[i];
-		if (file_input.virtual_columns) {
-			auto entry = file_input.virtual_columns->find(column_id);
-			if (entry != file_input.virtual_columns->end()) {
-				if (entry->second == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
-					result->file_row_number = i;
-				}
-				continue;
+		const auto virtual_column_id = file_input.VirtualColumn(column_id);
+		if (virtual_column_id != DConstants::INVALID_INDEX) {
+			if (virtual_column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+				result->file_row_number = i;
 			}
+			continue;
 		}
 		result->outputs[column_id] = i;
 		const auto &name = bind.names[column_id];
@@ -386,7 +351,9 @@ static void LoadMarkdownFile(ClientContext &context, const MarkdownFileBindData 
 					fm_section.section_path = "frontmatter";
 					fm_section.level = 0; // Special level for frontmatter
 					fm_section.title = "frontmatter";
-					fm_section.content = options.include_content ? frontmatter : string();
+					if (options.include_content) {
+						fm_section.OwnContent(frontmatter);
+					}
 					fm_section.parent_id = "";
 					fm_section.position = 0;
 					fm_section.start_line = 1;
@@ -403,7 +370,8 @@ static void LoadMarkdownFile(ClientContext &context, const MarkdownFileBindData 
 					continue;
 				}
 				if (!options.include_content) {
-					section.content.clear();
+					section.content = std::string_view();
+					section.owned_content.reset();
 				}
 				state.sections.push_back(std::move(section));
 			}
@@ -413,20 +381,23 @@ static void LoadMarkdownFile(ClientContext &context, const MarkdownFileBindData 
 		case MarkdownReadKind::BLOCKS:
 			// Emit the canonical structured representation: rich text as kind='inline'
 			// child rows, not markdown syntax inside `content`.
-			state.blocks = markdown_utils::ParseBlocks(content, /*structured_inlines=*/true, options.extract_metadata);
+			state.blocks = markdown_utils::ParseBlocks(content, options.extract_metadata);
 			state.rows = state.blocks.size();
 			break;
 		}
-	} catch (const MarkdownFileTooLarge &e) {
-		// The user's own cap, so it propagates rather than skipping. Rebuilt as a
-		// clean message here instead of wrapping the inner exception.
-		throw InvalidInputException("File %s is too large (%llu bytes, maximum is %llu bytes)", e.file_path,
-		                            static_cast<unsigned long long>(e.file_size),
-		                            static_cast<unsigned long long>(e.maximum_file_size));
 	} catch (const std::exception &e) {
 		HandleUnreadableFile(context, options, file_path, e);
 		state.rows = 0;
 	}
+}
+
+static void WriteFilePath(Vector &target, idx_t output_idx, const string &file) {
+	if (output_idx == 0) {
+		markdown_writer::WriteCheckedString(target, 0, file);
+		return;
+	}
+	auto paths = FlatVector::GetDataMutable<string_t>(target);
+	paths[output_idx] = paths[output_idx - 1];
 }
 
 static void WriteDocumentRow(const MarkdownFileBindData &bind, const MarkdownFileGlobalState &state,
@@ -455,7 +426,7 @@ static void WriteDocumentRow(const MarkdownFileBindData &bind, const MarkdownFil
 	}
 	if (options.include_filepath) {
 		if (auto target = next()) {
-			markdown_writer::WriteCheckedString(*target, output_idx, bind.file);
+			WriteFilePath(*target, output_idx, bind.file);
 		}
 	}
 	if (options.extract_wikilinks) {
@@ -491,7 +462,15 @@ static void WriteSectionRow(const MarkdownFileBindData &bind, const MarkdownFile
 		markdown_writer::WriteString(*target, output_idx, section.title);
 	}
 	if (auto target = next()) {
-		markdown_writer::WriteString(*target, output_idx, section.content);
+		if (output_idx == 0) {
+			StringVector::AddAuxiliaryData(*target, make_uniq<RowBufferHolder>(state.content.owner));
+		}
+		if (section.owned_content) {
+			markdown_writer::WriteString(*target, output_idx, section.content);
+		} else {
+			FlatVector::GetDataMutable<string_t>(*target)[output_idx] =
+			    string_t(section.content.data(), NumericCast<uint32_t>(section.content.size()));
+		}
 	}
 	if (auto target = next()) {
 		markdown_writer::WriteOptionalString(*target, output_idx, section.parent_id);
@@ -509,7 +488,7 @@ static void WriteSectionRow(const MarkdownFileBindData &bind, const MarkdownFile
 	}
 	if (options.include_filepath) {
 		if (auto target = next()) {
-			markdown_writer::WriteCheckedString(*target, output_idx, bind.file);
+			WriteFilePath(*target, output_idx, bind.file);
 		}
 	}
 	if (options.extract_wikilinks) {
@@ -532,32 +511,14 @@ static void WriteBlockRow(const MarkdownFileBindData &bind, const MarkdownFileGl
 	auto next = [&]() {
 		return Projected(state, writing, output, column_idx++);
 	};
-	// kind ('block', or 'inline' for structured rich-text children)
-	if (auto target = next()) {
-		markdown_writer::WriteString(*target, output_idx, block.kind);
-	}
-	if (auto target = next()) {
-		markdown_writer::WriteString(*target, output_idx, block.block_type);
-	}
-	// content (NULL for containers whose text lives in structured inline children)
-	if (auto target = next()) {
-		markdown_writer::WriteOptionalString(*target, output_idx, block.content);
-	}
-	if (auto target = next()) {
-		markdown_writer::WriteNumber(*target, output_idx, block.level);
-	}
-	if (auto target = next()) {
-		markdown_writer::WriteString(*target, output_idx, block.encoding);
-	}
-	if (auto target = next()) {
-		markdown_writer::WriteStringMap(*target, output_idx, block.attributes);
-	}
-	if (auto target = next()) {
-		markdown_writer::WriteNumber(*target, output_idx, block.block_order);
+	for (idx_t field = 0; field <= MdBlockVocabulary::ELEMENT_ORDER_IDX; field++) {
+		if (auto target = next()) {
+			markdown_writer::WriteBlockField(*target, output_idx, block, field);
+		}
 	}
 	if (options.include_filepath) {
 		if (auto target = next()) {
-			markdown_writer::WriteCheckedString(*target, output_idx, bind.file);
+			WriteFilePath(*target, output_idx, bind.file);
 		}
 	}
 	if (options.extract_wikilinks) {
@@ -665,13 +626,6 @@ static void MarkdownFileLookup(ClientContext &context, TableFunctionInput &input
 	output.SetChildCardinality(found);
 }
 
-static virtual_column_map_t MarkdownFileVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
-	virtual_column_map_t result;
-	result.emplace(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
-	               TableColumn("file_row_number", LogicalType::BIGINT));
-	return result;
-}
-
 struct MarkdownNamedParam {
 	const char *name;
 	LogicalType type;
@@ -684,7 +638,6 @@ static TableFunction MarkdownKindFunction(const char *name, const vector<Markdow
 	vector<MarkdownNamedParam> params = {
 	    {"extract_metadata", LogicalType(LogicalTypeId::BOOLEAN)},
 	    {"normalize_content", LogicalType(LogicalTypeId::BOOLEAN)},
-	    {"maximum_file_size", LogicalType(LogicalTypeId::UBIGINT)},
 	    {"ignore_errors", LogicalType(LogicalTypeId::BOOLEAN)},
 	    {"extract_extensions", LogicalType(LogicalTypeId::VARCHAR)},
 	    {"include_filepath", LogicalType(LogicalTypeId::BOOLEAN)},
@@ -697,7 +650,7 @@ static TableFunction MarkdownKindFunction(const char *name, const vector<Markdow
 	});
 	function.projection_pushdown = true;
 	function.filter_pushdown = true;
-	function.get_virtual_columns = MarkdownFileVirtualColumns;
+	function.get_virtual_columns = MultiFileReader::FileRowNumberColumns;
 	function.cardinality = [](ClientContext &context, const FunctionData *bind_data) {
 		auto &bind = bind_data->Cast<MarkdownFileBindData>();
 		if (bind.bytes_per_row == 0) {
@@ -730,26 +683,26 @@ static TableFunction MarkdownFileFunction(MarkdownReadKind kind) {
 	switch (kind) {
 	case MarkdownReadKind::DOCUMENTS:
 		return MarkdownKindFunction<MarkdownReadKind::DOCUMENTS>(
-		    "read_markdown_file", {
-		                              {"include_stats", LogicalType(LogicalTypeId::BOOLEAN)},
-		                              {"content_as_varchar", LogicalType(LogicalTypeId::BOOLEAN)},
-		                          });
+		    "read_single_markdown_file", {
+		                                     {"include_stats", LogicalType(LogicalTypeId::BOOLEAN)},
+		                                     {"content_as_varchar", LogicalType(LogicalTypeId::BOOLEAN)},
+		                                 });
 	case MarkdownReadKind::SECTIONS:
 		return MarkdownKindFunction<MarkdownReadKind::SECTIONS>(
-		    "read_markdown_sections_file", {
-		                                       {"include_stats", LogicalType(LogicalTypeId::BOOLEAN)},
-		                                       {"content_as_varchar", LogicalType(LogicalTypeId::BOOLEAN)},
-		                                       {"include_content", LogicalType(LogicalTypeId::BOOLEAN)},
-		                                       {"min_level", LogicalType(LogicalTypeId::INTEGER)},
-		                                       {"max_level", LogicalType(LogicalTypeId::INTEGER)},
-		                                       {"include_empty_sections", LogicalType(LogicalTypeId::BOOLEAN)},
-		                                       {"content_mode", LogicalType(LogicalTypeId::VARCHAR)},
-		                                       {"max_depth", LogicalType(LogicalTypeId::INTEGER)},
-		                                       {"max_content_length", LogicalType(LogicalTypeId::UBIGINT)},
-		                                       {"section_filter", LogicalType(LogicalTypeId::VARCHAR)},
-		                                   });
+		    "read_single_markdown_sections_file", {
+		                                              {"include_stats", LogicalType(LogicalTypeId::BOOLEAN)},
+		                                              {"content_as_varchar", LogicalType(LogicalTypeId::BOOLEAN)},
+		                                              {"include_content", LogicalType(LogicalTypeId::BOOLEAN)},
+		                                              {"min_level", LogicalType(LogicalTypeId::INTEGER)},
+		                                              {"max_level", LogicalType(LogicalTypeId::INTEGER)},
+		                                              {"include_empty_sections", LogicalType(LogicalTypeId::BOOLEAN)},
+		                                              {"content_mode", LogicalType(LogicalTypeId::VARCHAR)},
+		                                              {"max_depth", LogicalType(LogicalTypeId::INTEGER)},
+		                                              {"max_content_length", LogicalType(LogicalTypeId::UBIGINT)},
+		                                              {"section_filter", LogicalType(LogicalTypeId::VARCHAR)},
+		                                          });
 	case MarkdownReadKind::BLOCKS:
-		return MarkdownKindFunction<MarkdownReadKind::BLOCKS>("read_markdown_blocks_file", {});
+		return MarkdownKindFunction<MarkdownReadKind::BLOCKS>("read_single_markdown_blocks_file", {});
 	}
 	throw InternalException("unknown Markdown read kind");
 }
@@ -764,25 +717,25 @@ static TableFunctionMultiFileSettings MarkdownFileSettings() {
 	return settings;
 }
 
-static optional<Value> TakeNamedParameter(named_argument_map_t &named_parameters, const string &name) {
-	for (auto it = named_parameters.begin(); it != named_parameters.end(); ++it) {
-		if (StringUtil::CIEquals(it->first.GetIdentifierName(), name)) {
-			auto value = it->second;
-			named_parameters.erase(it);
-			return value;
-		}
+static void ParseMarkdownFilename(ClientContext &context, named_argument_map_t &named_parameters) {
+	auto it = named_parameters.find("filename");
+	if (it == named_parameters.end()) {
+		return;
 	}
-	return nullopt;
+	MultiFileOptions file_options;
+	MultiFileReader::CreateDefault("read_markdown")->ParseOption(it->first, it->second, file_options, context);
+	if (file_options.filename_column != MultiFileOptions::DEFAULT_FILENAME_COLUMN) {
+		throw BinderException("The Markdown readers name the file column \"filename\": FILENAME takes a boolean");
+	}
+	named_parameters.erase(it);
+	named_parameters[Identifier("include_filepath")] = Value::BOOLEAN(file_options.filename);
 }
 
 template <MarkdownReadKind KIND>
 static unique_ptr<FunctionData> MarkdownBind(ClientContext &context, TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &named_parameters = input.named_parameters;
-	auto filename = TakeNamedParameter(named_parameters, "filename");
-	if (filename) {
-		named_parameters[Identifier("include_filepath")] = *filename;
-	}
+	ParseMarkdownFilename(context, named_parameters);
 	MarkdownReader::MarkdownReadOptions options;
 	ParseMarkdownOptions(named_parameters, options);
 
@@ -846,6 +799,10 @@ static void RegisterReader(ExtensionLoader &loader, const string &name, const st
 	desc.categories = {"markdown"};
 	info.descriptions.push_back(desc);
 	loader.RegisterFunction(std::move(info));
+	auto single_file_function = MarkdownFileFunction(KIND);
+	TableFunctionSet single_file_set(single_file_function.GetName());
+	single_file_set.AddFunction(std::move(single_file_function));
+	loader.RegisterFunction(std::move(single_file_set));
 }
 
 void MarkdownReader::RegisterFunction(ExtensionLoader &loader) {

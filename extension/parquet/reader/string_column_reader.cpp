@@ -46,43 +46,18 @@ string_t StringColumnReader::VerifyString(const char *str_data, uint32_t str_len
 	if (!is_varchar) {
 		return string_t(str_data, str_len);
 	}
-	if (Utf8Proc::IsValid(str_data, str_len)) {
+	string_t repaired;
+	switch (ValidateOrRepairUtf8(reader.parquet_options.utf8_validation_option, current_plain_result.get(), str_data,
+	                             str_len, repaired)) {
+	case Utf8Checked::VALID:
 		return string_t(str_data, str_len);
+	case Utf8Checked::REPAIRED:
+		return repaired;
+	case Utf8Checked::INVALID:
+		break;
 	}
-
-	switch (reader.parquet_options.utf8_validation_option) {
-	case StringColumnReader::Utf8ValidationOption::STRICT_UTF8:
-		throw InvalidInputException(
-		    "Invalid string encoding found in Parquet file \"%s\": value \"%s\" is not valid UTF8!",
-		    reader.GetFileName(), Blob::ToString(string_t(str_data, str_len)));
-
-	case StringColumnReader::Utf8ValidationOption::REPLACE_UTF8: {
-		if (!current_plain_result) {
-			throw InternalException("VerifyString: REPLACE mode requires current_plain_result to be set");
-		}
-		auto target = StringVector::EmptyString(*current_plain_result, str_len);
-		auto output = target.GetDataWriteable();
-		memcpy(output, str_data, str_len);
-		Utf8Proc::MakeValid(output, str_len);
-		target.Finalize();
-		return target;
-	}
-
-	case StringColumnReader::Utf8ValidationOption::IGNORE_UTF8: {
-		if (!current_plain_result) {
-			throw InternalException("VerifyString: IGNORE mode requires current_plain_result to be set");
-		}
-		auto new_str = Utf8Proc::RemoveInvalid(str_data, str_len);
-		auto target = StringVector::EmptyString(*current_plain_result, new_str.size());
-		auto output = target.GetDataWriteable();
-		memcpy(output, new_str.data(), new_str.size()); // NOLINT(bugprone-not-null-terminated-result)
-		target.Finalize();
-		return target;
-	}
-
-	default:
-		throw InternalException("Unimplemented Utf8ValidationOption");
-	}
+	throw InvalidInputException("Invalid string encoding found in Parquet file \"%s\": value \"%s\" is not valid UTF8!",
+	                            reader.GetFileName(), Blob::ToString(string_t(str_data, str_len)));
 }
 
 string_t StringColumnReader::VerifyString(const char *str_data, uint32_t str_len) const {
@@ -147,28 +122,36 @@ void StringColumnReader::PlainPage(const ByteBuffer &values) {
 		return;
 	}
 	const auto data = const_char_ptr_cast(values.ptr);
-	if (simdutf::validate_ascii(data, values.len)) {
+	const idx_t size = values.len;
+	if (Utf8Proc::IsAscii(data, size)) {
 		ascii_page = true;
 		return;
 	}
-	uint64_t bits = 0;
-	idx_t pos = 0;
-	while (values.len - pos >= sizeof(uint32_t)) {
-		const auto length = Load<uint32_t>(const_data_ptr_cast(data + pos));
-		pos += sizeof(uint32_t);
-		if (length > values.len - pos) {
-			return;
+	idx_t prefix = 0;
+	bool ascii = true;
+	const auto next_value = [&]() {
+		if (size - prefix < sizeof(uint32_t)) {
+			return false;
 		}
-		idx_t i = 0;
-		for (; i + sizeof(uint64_t) <= length; i += sizeof(uint64_t)) {
-			bits |= Load<uint64_t>(const_data_ptr_cast(data + pos + i));
+		const auto length = Load<uint32_t>(const_data_ptr_cast(data + prefix));
+		if (length > size - prefix - sizeof(uint32_t)) {
+			return false;
 		}
-		for (; i < length; i++) {
-			bits |= static_cast<uint8_t>(data[pos + i]);
+		prefix += sizeof(uint32_t) + length;
+		return true;
+	};
+	ForEachNonAscii(std::string_view(data, size), [&](idx_t at) -> idx_t {
+		while (ascii && at >= prefix + sizeof(uint32_t)) {
+			if (!next_value() || at < prefix) {
+				ascii = false;
+			}
 		}
-		pos += length;
+		return ascii ? at + 1 : size;
+	});
+	while (ascii && prefix < size) {
+		ascii = next_value();
 	}
-	ascii_page = pos == values.len && (bits & 0x8080808080808080ULL) == 0;
+	ascii_page = ascii && prefix == size;
 }
 
 bool StringColumnReader::PlainFilters(const TableFilter &filter) {

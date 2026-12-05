@@ -3,10 +3,6 @@
 
 namespace duckdb {
 
-static inline optional<string_t> GetType(const JSONNode *val, JSONFunctionLocalState &, Vector &) {
-	return JSONCommon::ValTypeToStringT(*val);
-}
-
 static void UnaryTypeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &lstate = JSONFunctionLocalState::ResetAndGet(state);
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, [&](string_t input) -> optional<string_t> {
@@ -16,12 +12,12 @@ static void UnaryTypeFunction(DataChunk &args, ExpressionState &state, Vector &r
 		if (root < size && lstate.parser.IsPlain(data, size)) {
 			return string_t(data[root] == '{' ? JSONCommon::TYPE_STRING_OBJECT : JSONCommon::TYPE_STRING_ARRAY);
 		}
-		return GetType(&JSONCommon::ReadBorrowedDocument(lstate.parser, input), lstate, result);
+		return JSONCommon::ValTypeToStringT(JSONCommon::ReadBorrowedDocument(lstate.parser, input));
 	});
 }
 
 static void BinaryTypeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	JSONExecutors::ExecutePath<JSONPathOutput::TYPE>(args, state, result, GetType);
+	JSONExecutors::ExecutePath<JSONPathOutput::TYPE>(args, state, result);
 }
 
 static void ManyTypeFunction(DataChunk &args, ExpressionState &state, Vector &result) {

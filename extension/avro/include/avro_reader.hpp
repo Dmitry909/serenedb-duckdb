@@ -16,6 +16,7 @@
 #include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/formats/pushed_filters.hpp"
 #include "duckdb/formats/row_input.hpp"
+#include "duckdb/formats/utf8_validation.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
 
@@ -81,7 +82,7 @@ enum class AvroFast : uint8_t {
 };
 
 struct AvroNode {
-	static AvroNode Plan(const AvroType &type);
+	static AvroNode Plan(const AvroType &type, Utf8Validation utf8_validation, bool ascii);
 
 	AvroDecode decode = AvroDecode::NULL_VALUE;
 	AvroKind kind = AvroKind::NULL_TYPE;
@@ -91,6 +92,8 @@ struct AvroNode {
 	PhysicalType physical = PhysicalType::INVALID;
 	idx_t size = 0;
 	bool strings = false;
+	bool ascii = false;
+	Utf8Validation utf8_validation = Utf8Validation::STRICT_UTF8;
 	vector<AvroNode> children;
 	vector<idx_t> members;
 };
@@ -99,6 +102,7 @@ enum class AvroFieldRole : uint8_t { SKIP, DECODE, DEFER };
 
 struct AvroField {
 	AvroNode node;
+	AvroNode ascii_node;
 	AvroFieldRole role = AvroFieldRole::SKIP;
 	idx_t output = DConstants::INVALID_INDEX;
 	idx_t deferred = DConstants::INVALID_INDEX;
@@ -110,11 +114,6 @@ struct AvroTarget {
 	ValidityMask *validity = nullptr;
 };
 
-struct AvroReaderFilter {
-	idx_t output_column;
-	reference<const TableFilter> filter;
-};
-
 struct AvroReaderColumn {
 	idx_t file_column;
 	idx_t output_column;
@@ -122,8 +121,9 @@ struct AvroReaderColumn {
 
 struct AvroReaderColumns {
 	vector<AvroReaderColumn> reads;
-	vector<AvroReaderFilter> filters;
+	optional_ptr<const TableFilterSet> filters;
 	idx_t file_row_number = DConstants::INVALID_INDEX;
+	Utf8Validation utf8_validation = Utf8Validation::STRICT_UTF8;
 };
 
 class AvroReaderGlobal {
@@ -153,7 +153,9 @@ public:
 	unique_ptr<RowRanges> ranges;
 	idx_t stream_bytes = 0;
 	idx_t deferred = 0;
+	vector<bool> deferred_outputs;
 	bool walk = false;
+	bool ascii_blocks = false;
 
 private:
 	mutex chain_lock;
@@ -165,6 +167,10 @@ private:
 class AvroReader {
 public:
 	explicit AvroReader(AvroReaderGlobal &global);
+	void UseFilterOrder(optional_ptr<AdaptiveFilter> order) {
+		pushed_filters.UseOrder(order);
+	}
+	bool Park(TableFunctionInput &input);
 	~AvroReader();
 
 	bool Claim();
@@ -193,6 +199,7 @@ private:
 	}
 	bool ParseBlock(idx_t start, int64_t &count, idx_t &data_start, idx_t &size);
 	void OpenBlock(idx_t data_start, idx_t size);
+	void InstallBlock(const char *data, idx_t size, shared_ptr<RowBytes> source);
 	shared_ptr<RowBytes> PoolBuffer();
 	bool LookupBlock(RowLookup &lookup, idx_t block, idx_t &records);
 	void Pin(const shared_ptr<RowBytes> &bytes);
@@ -224,6 +231,7 @@ private:
 	idx_t record_index = 0;
 	const char *cursor = nullptr;
 	const char *block_end = nullptr;
+	bool block_ascii = false;
 	shared_ptr<RowBytes> block_bytes;
 	unique_ptr<RowLookup> row_lookup;
 	vector<shared_ptr<RowBytes>> pins;

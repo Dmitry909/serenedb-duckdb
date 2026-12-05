@@ -48,7 +48,7 @@ SELECT count(*) FROM read_markdown('data/markdown/markdown/simple.md', normalize
 1
 
 query I
-SELECT count(*) FROM read_markdown('data/markdown/markdown/simple.md', maximum_file_size := 1000000);
+SELECT count(*) FROM read_markdown('data/markdown/markdown/simple.md');
 ----
 1
 
@@ -89,7 +89,7 @@ SELECT count(*) > 0 FROM read_markdown_sections('data/markdown/markdown/simple.m
 true
 
 query I
-SELECT count(*) > 0 FROM read_markdown_sections('data/markdown/markdown/simple.md', maximum_file_size := 1000000);
+SELECT count(*) > 0 FROM read_markdown_sections('data/markdown/markdown/simple.md');
 ----
 true
 
@@ -165,7 +165,7 @@ SELECT count(*) > 0 FROM read_markdown_blocks('data/markdown/markdown/simple.md'
 true
 
 query I
-SELECT count(*) > 0 FROM read_markdown_blocks('data/markdown/markdown/simple.md', maximum_file_size := 1000000);
+SELECT count(*) > 0 FROM read_markdown_blocks('data/markdown/markdown/simple.md');
 ----
 true
 
@@ -198,3 +198,19 @@ SELECT count(*) FROM read_markdown_sections('data/markdown/markdown/simple.md', 
 statement error
 SELECT count(*) FROM read_markdown_blocks('data/markdown/markdown/simple.md', no_such_parameter := true);
 ----
+
+# filename names no other column: a column name is a binder error, never a cast of the name to BOOLEAN
+statement error
+SELECT * FROM read_markdown('data/markdown/markdown/simple.md', filename := 'col');
+----
+FILENAME takes a boolean
+
+statement error
+SELECT * FROM read_markdown_blocks('data/markdown/markdown/simple.md', filename := 'col');
+----
+FILENAME takes a boolean
+
+query I
+SELECT count(filename) FROM read_markdown('data/markdown/markdown/simple.md', FILENAME := true);
+----
+1

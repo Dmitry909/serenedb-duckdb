@@ -118,13 +118,6 @@ const char *EnumUtil::ToChars<ParquetPrefetchStrategyOption>(ParquetPrefetchStra
 template <>
 ParquetPrefetchStrategyOption EnumUtil::FromString<ParquetPrefetchStrategyOption>(std::string_view value);
 
-template <>
-const char *EnumUtil::ToChars<StringColumnReader::Utf8ValidationOption>(StringColumnReader::Utf8ValidationOption value);
-
-template <>
-StringColumnReader::Utf8ValidationOption
-EnumUtil::FromString<StringColumnReader::Utf8ValidationOption>(std::string_view value);
-
 struct ParquetScanFilter {
 	ParquetScanFilter(ClientContext &context, ProjectionIndex filter_idx, TableFilter &filter);
 	~ParquetScanFilter();
@@ -235,6 +228,11 @@ public:
 
 	//! Per-thread adaptive filter cache
 	MultiFileAdaptiveFilterCache adaptive_filter_cache;
+	optional_ptr<AdaptiveFilter> filter_order;
+
+	AdaptiveFilter &FilterOrder() {
+		return filter_order ? *filter_order : adaptive_filter_cache.GetAdaptiveFilter();
+	}
 	//! Table filter list
 	vector<ParquetScanFilter> scan_filters;
 	//! The position in scan_filters of the filter on each column
@@ -293,8 +291,7 @@ struct ParquetOptions {
 	idx_t explicit_cardinality = 0;
 	bool can_have_nan = false; // if floats or doubles can contain NaN values (ignored if nan_count is present)
 	ParquetPrefetchStrategyOption prefetch_strategy = ParquetPrefetchStrategyOption::AUTO;
-	StringColumnReader::Utf8ValidationOption utf8_validation_option =
-	    StringColumnReader::Utf8ValidationOption::STRICT_UTF8;
+	Utf8Validation utf8_validation_option = Utf8Validation::STRICT_UTF8;
 };
 
 struct ParquetOptionsSerialization {
@@ -389,7 +386,8 @@ public:
 	AsyncResult ScheduleIO(ClientContext &context, GlobalTableFunctionState &gstate,
 	                       LocalTableFunctionState &lstate) override;
 	AsyncResult Scan(ClientContext &context, GlobalTableFunctionState &global_state,
-	                 LocalTableFunctionState &local_state, DataChunk &chunk) override;
+	                 LocalTableFunctionState &local_state, DataChunk &chunk,
+	                 optional_ptr<const InterruptState> interrupt_state) override;
 	void FinishFile(ClientContext &context, GlobalTableFunctionState &gstate_p) override;
 	//! Skip `num_rows` forward in the currently-open row group WITHOUT decoding them -- each column reader
 	//! walks page headers (ColumnReader::Skip) instead of decompressing -- and advance offset_in_group. Lets

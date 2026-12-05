@@ -22,13 +22,14 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/atomic.hpp"
-#include "duckdb/common/serializer/async_file_writer.hpp"
+#include "duckdb/formats/copy_file_writer.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/function/copy_function.hpp"
 #include "parquet_statistics.hpp"
 #include "column_writer.hpp"
-#include "parquet_field_id.hpp"
+#include "duckdb/formats/field_ids.hpp"
 #include "parquet_shredding.hpp"
+#include "duckdb/formats/block_codecs.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
 #include "parquet_types.h"
 #include "thrift_compact_writer.hpp"
@@ -71,6 +72,7 @@ struct PreparedRowGroup {
 	duckdb_parquet::RowGroup row_group;
 	vector<unique_ptr<ColumnWriterState>> states;
 	PreparedParquetLayout layout;
+	shared_ptr<ArenaAllocator> arena;
 };
 
 struct ParquetBloomFilterEntry {
@@ -132,9 +134,11 @@ public:
 	unique_ptr<ParquetWriteTransformData> transform_data;
 };
 
-struct ParquetWriteGlobalState : public GlobalFunctionData {
+struct ParquetWriteGlobalState final : public CopyFileGlobalState {
 public:
 	ParquetWriteGlobalState();
+	CopyFileWriter &File() final;
+	void SetWrittenStatistics(CopyFunctionFileStatistics &statistics) final;
 
 public:
 	unique_ptr<ParquetWriter> writer;
@@ -148,8 +152,6 @@ public:
 struct ParquetWriterOptions {
 	//! The file path to use for the written parquet file
 	string file_name;
-	//! The flags to use when opening the written parquet file
-	FileOpenFlags open_flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW;
 	//! Types of the columns
 	vector<LogicalType> sql_types;
 	//! Names of the columns
@@ -210,17 +212,17 @@ public:
 	}
 	std::string_view KeepString(std::string_view value) {
 		lock_guard<mutex> guard(arena_lock);
-		return ArenaString(arena, value);
+		return ArenaString(*arena, value);
 	}
 	template <class T>
 	void Append(ArenaSpan<T> &list, const T &value) {
 		lock_guard<mutex> guard(arena_lock);
-		list.push_back(arena, value);
+		list.push_back(*arena, value);
 	}
 	template <class T>
 	ArenaSpan<T> KeepList(const vector<T> &values) {
 		lock_guard<mutex> guard(arena_lock);
-		auto result = ArenaSpan<T>::Allocate(arena, values.size());
+		auto result = ArenaSpan<T>::Allocate(*arena, values.size());
 		std::copy(values.begin(), values.end(), result.begin());
 		return result;
 	}
@@ -233,11 +235,11 @@ public:
 	LogicalType GetSQLType(idx_t schema_idx) const {
 		return options.sql_types[schema_idx];
 	}
-	AsyncFileWriter &GetWriter() {
-		return *writer;
+	idx_t GetTotalWritten() const {
+		return batch->GetTotalWritten();
 	}
-	idx_t FileSize() const {
-		return writer->GetTotalWritten();
+	CopyFileWriter &File() {
+		return *file;
 	}
 	optional_idx DictionarySizeLimit() const {
 		return options.dictionary_size_limit;
@@ -256,6 +258,9 @@ public:
 	}
 	int64_t CompressionLevel() const {
 		return options.compression_level;
+	}
+	BlockCompressorPool &Compressors() {
+		return *compressors;
 	}
 	idx_t NumberOfRowGroups() const {
 		return row_groups.size();
@@ -305,9 +310,10 @@ public:
 	void InitializeSchemaElements();
 
 private:
+	void WriteFooter();
 	unique_ptr<AsyncWriteBuffer> PrepareWriteBytes(string bytes);
 	unique_ptr<AsyncWriteBuffer> PrepareEncrypted(const_data_ptr_t data, idx_t size);
-	void GatherWrittenStatistics();
+	void GatherWrittenStatistics(CopyFunctionFileStatistics &written_stats);
 	void InitializeColumnOrders(idx_t unique_columns);
 	void InitializeStatsUnifiers();
 	void InitializeSchemaFromPreparedRowGroup(const PreparedRowGroup &prepared);
@@ -325,21 +331,23 @@ private:
 	ParquetWriterOptions options;
 	shared_ptr<EncryptionUtil> encryption_util;
 
-	unique_ptr<AsyncFileWriter> writer;
+	unique_ptr<CopyFileWriter> file;
+	unique_ptr<CopyFileWriter::Batch> batch;
 	duckdb_parquet::FileMetaData file_meta_data;
 	vector<duckdb_parquet::SchemaElement> schema;
 	vector<duckdb_parquet::RowGroup> row_groups;
 	vector<duckdb_parquet::KeyValue> key_values;
 	mutex lock;
 	mutex arena_lock;
-	ArenaAllocator arena;
+	shared_ptr<ArenaAllocator> arena;
+	vector<shared_ptr<ArenaAllocator>> flushed_arenas;
+	unique_ptr<BlockCompressorPool> compressors;
 
 	vector<unique_ptr<ColumnWriter>> column_writers;
 
 	unique_ptr<GeoParquetFileMetadata> geoparquet_data;
 	vector<ParquetBloomFilterEntry> bloom_filters;
 
-	optional_ptr<CopyFunctionFileStatistics> written_stats;
 	unique_ptr<ParquetStatsAccumulator> stats_accumulator;
 };
 

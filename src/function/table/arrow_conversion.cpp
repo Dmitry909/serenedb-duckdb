@@ -12,12 +12,14 @@
 #include "duckdb/common/types/arrow_aux_data.hpp"
 #include "duckdb/common/types/arrow_string_view_type.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/formats/value_parsers.hpp"
 #include "duckdb/function/table/arrow.hpp"
 
 #include "simdutf.h"
+#include "utf8proc_wrapper.hpp"
 
 #include <algorithm>
 
@@ -424,11 +426,17 @@ static void ArrowToDuckDBMapVerify(const Vector &vector, idx_t count) {
 	}
 }
 
-static void VerifyUtf8(const char *data, idx_t size) {
-	if (!Utf8Proc::IsValid(data, size)) {
-		throw InvalidInputException("Invalid string encoding found in Arrow data: value \"%s\" is not valid UTF8!",
-		                            Blob::ToString(string_t(data, UnsafeNumericCast<uint32_t>(size))));
+static bool VerifyUtf8(const char *data, idx_t size, Utf8Validation mode, Vector &vector, string_t &out) {
+	switch (ValidateOrRepairUtf8(mode, &vector, data, size, out)) {
+	case Utf8Checked::VALID:
+		return false;
+	case Utf8Checked::REPAIRED:
+		return true;
+	case Utf8Checked::INVALID:
+		break;
 	}
+	throw InvalidInputException("Invalid string encoding found in Arrow data: value \"%s\" is not valid UTF8!",
+	                            Blob::ToString(string_t(data, UnsafeNumericCast<uint32_t>(size))));
 }
 
 template <class T>
@@ -455,7 +463,8 @@ static bool IsUtf8Run(const char *cdata, const T *offsets, idx_t size) {
 }
 
 template <class T, class ROWS>
-static void SetVectorString(Vector &vector, idx_t size, char *cdata, T *offsets, const ROWS &rows, bool utf8) {
+static void SetVectorString(Vector &vector, idx_t size, char *cdata, T *offsets, const ROWS &rows, bool utf8,
+                            Utf8Validation mode) {
 	if (utf8 && !ROWS::SELECTED && size > 0 && IsUtf8Run(cdata, offsets, size)) {
 		utf8 = false;
 	}
@@ -472,8 +481,8 @@ static void SetVectorString(Vector &vector, idx_t size, char *cdata, T *offsets,
 		if (str_len > NumericLimits<uint32_t>::Maximum()) { // LCOV_EXCL_START
 			throw ConversionException("Strings over 4GB are not supported");
 		} // LCOV_EXCL_STOP
-		if (utf8) {
-			VerifyUtf8(cptr, str_len);
+		if (utf8 && VerifyUtf8(cptr, str_len, mode, vector, strings[row_idx])) {
+			continue;
 		}
 		MakeString(cptr, str_len, limit, strings[row_idx]);
 	}
@@ -481,7 +490,7 @@ static void SetVectorString(Vector &vector, idx_t size, char *cdata, T *offsets,
 
 template <class ROWS>
 static void SetVectorStringView(Vector &vector, idx_t size, ArrowArray &array, idx_t current_pos, const ROWS &rows,
-                                bool utf8) {
+                                bool utf8, Utf8Validation mode) {
 	auto strings = FlatVector::GetDataMutable<string_t>(vector);
 	const auto &validity = FlatVector::Validity(vector);
 	auto arrow_string = ArrowBufferData<arrow_string_view_t>(array, 1) + current_pos;
@@ -509,8 +518,8 @@ static void SetVectorStringView(Vector &vector, idx_t size, ArrowArray &array, i
 			D_ASSERT(array.n_buffers > 2 + buffer_index);
 			data = ArrowBufferData<char>(array, 2 + buffer_index) + offset;
 		}
-		if (utf8) {
-			VerifyUtf8(data, length);
+		if (utf8 && VerifyUtf8(data, length, mode, vector, strings[row_idx])) {
+			continue;
 		}
 		MakeString(data, length, reinterpret_cast<const char *>(&source) + sizeof(source), strings[row_idx]);
 	}
@@ -536,10 +545,7 @@ static void TimeConversion(Vector &vector, ArrowArray &array, idx_t chunk_offset
 	const int64_t day = Interval::MICROS_PER_DAY / conversion;
 	if (validity_mask.CannotHaveNull()) {
 		for (idx_t row = 0; row < size; row++) {
-			const auto value = static_cast<int64_t>(src_ptr[rows[row]]);
-			if (value < 0 || value > day) {
-				throw ConversionException("Arrow time %lld is outside of a day", value);
-			}
+			const auto value = Time::CheckInDay(static_cast<int64_t>(src_ptr[rows[row]]), day, "Arrow");
 			tgt_writer.WriteValue(dtime_t(value * conversion));
 		}
 	} else {
@@ -548,10 +554,7 @@ static void TimeConversion(Vector &vector, ArrowArray &array, idx_t chunk_offset
 				tgt_writer.WriteNull();
 				continue;
 			}
-			const auto value = static_cast<int64_t>(src_ptr[rows[row]]);
-			if (value < 0 || value > day) {
-				throw ConversionException("Arrow time %lld is outside of a day", value);
-			}
+			const auto value = Time::CheckInDay(static_cast<int64_t>(src_ptr[rows[row]]), day, "Arrow");
 			tgt_writer.WriteValue(dtime_t(value * conversion));
 		}
 	}
@@ -567,10 +570,7 @@ static void TimeNSConversion(Vector &vector, ArrowArray &array, idx_t chunk_offs
 	const int64_t day = Interval::NANOS_PER_DAY / conversion;
 	if (validity_mask.CannotHaveNull()) {
 		for (idx_t row = 0; row < size; row++) {
-			const auto value = static_cast<int64_t>(src_ptr[rows[row]]);
-			if (value < 0 || value > day) {
-				throw ConversionException("Arrow time %lld is outside of a day", value);
-			}
+			const auto value = Time::CheckInDay(static_cast<int64_t>(src_ptr[rows[row]]), day, "Arrow");
 			tgt_ptr[row].value = value * conversion;
 		}
 	} else {
@@ -578,10 +578,7 @@ static void TimeNSConversion(Vector &vector, ArrowArray &array, idx_t chunk_offs
 			if (!validity_mask.RowIsValid(row)) {
 				continue;
 			}
-			const auto value = static_cast<int64_t>(src_ptr[rows[row]]);
-			if (value < 0 || value > day) {
-				throw ConversionException("Arrow time %lld is outside of a day", value);
-			}
+			const auto value = Time::CheckInDay(static_cast<int64_t>(src_ptr[rows[row]]), day, "Arrow");
 			tgt_ptr[row].value = value * conversion;
 		}
 	}
@@ -966,7 +963,7 @@ void ConvertDecimal(const SRC *src_ptr, Vector &vector, ArrowArray &array, idx_t
 template <class ROWS>
 static bool ColumnArrowToDuckDBFlat(Vector &vector, ArrowArray &array, idx_t chunk_offset, idx_t size,
                                     const ArrowType &arrow_type, int64_t nested_offset, uint64_t parent_offset,
-                                    const ROWS &rows) {
+                                    const ROWS &rows, Utf8Validation utf8_validation) {
 	switch (vector.GetType().id()) {
 	case LogicalTypeId::SQLNULL:
 		ConstantVector::SetNull(vector, count_t(size));
@@ -1037,21 +1034,21 @@ static bool ColumnArrowToDuckDBFlat(Vector &vector, ArrowArray &array, idx_t chu
 			auto cdata = ArrowBufferData<char>(array, 2);
 			auto offsets = ArrowBufferData<uint64_t>(array, 1) +
 			               GetEffectiveOffset(array, NumericCast<int64_t>(parent_offset), chunk_offset, nested_offset);
-			SetVectorString(vector, size, cdata, offsets, rows, utf8);
+			SetVectorString(vector, size, cdata, offsets, rows, utf8, utf8_validation);
 			break;
 		}
 		case ArrowVariableSizeType::NORMAL: {
 			auto cdata = ArrowBufferData<char>(array, 2);
 			auto offsets = ArrowBufferData<uint32_t>(array, 1) +
 			               GetEffectiveOffset(array, NumericCast<int64_t>(parent_offset), chunk_offset, nested_offset);
-			SetVectorString(vector, size, cdata, offsets, rows, utf8);
+			SetVectorString(vector, size, cdata, offsets, rows, utf8, utf8_validation);
 			break;
 		}
 		case ArrowVariableSizeType::VIEW: {
 			SetVectorStringView(
 			    vector, size, array,
-			    GetEffectiveOffset(array, NumericCast<int64_t>(parent_offset), chunk_offset, nested_offset), rows,
-			    utf8);
+			    GetEffectiveOffset(array, NumericCast<int64_t>(parent_offset), chunk_offset, nested_offset), rows, utf8,
+			    utf8_validation);
 			break;
 		}
 		case ArrowVariableSizeType::FIXED_SIZE: {
@@ -1121,8 +1118,13 @@ static bool ColumnArrowToDuckDBFlat(Vector &vector, ArrowArray &array, idx_t chu
 			auto tgt_ptr = FlatVector::GetDataMutable<dtime_t>(vector);
 			auto src_ptr = ArrowBufferData<int64_t>(array, 1) +
 			               GetEffectiveOffset(array, NumericCast<int64_t>(parent_offset), chunk_offset, nested_offset);
+			auto &validity_mask = FlatVector::ValidityMutable(vector);
 			for (idx_t row = 0; row < size; row++) {
-				tgt_ptr[row].value = src_ptr[rows[row]] / 1000;
+				if (!validity_mask.RowIsValid(row)) {
+					continue;
+				}
+				const auto value = Time::CheckInDay(src_ptr[rows[row]], Interval::NANOS_PER_DAY, "Arrow");
+				tgt_ptr[row].value = value / Interval::NANOS_PER_MICRO;
 			}
 			break;
 		}
@@ -1183,7 +1185,7 @@ static bool ColumnArrowToDuckDBFlat(Vector &vector, ArrowArray &array, idx_t chu
 			auto src_ptr = ArrowBufferData<int64_t>(array, 1) +
 			               GetEffectiveOffset(array, NumericCast<int64_t>(parent_offset), chunk_offset, nested_offset);
 			for (idx_t row = 0; row < size; row++) {
-				tgt_ptr[row].value = src_ptr[rows[row]] / 1000;
+				tgt_ptr[row] = Timestamp::FromEpochNanoSecondsPossiblyInfinite(src_ptr[rows[row]]);
 			}
 			break;
 		}
@@ -1443,7 +1445,7 @@ void ArrowToDuckDBConversion::ColumnArrowToDuckDB(Vector &vector, ArrowArray &ar
 	}
 	default:
 		if (!ColumnArrowToDuckDBFlat(vector, array, chunk_offset, size, arrow_type, nested_offset, parent_offset,
-		                             ArrowSliceRows())) {
+		                             ArrowSliceRows(), array_state.utf8_validation)) {
 			throw NotImplementedException("Unsupported type for arrow conversion: %s", vector.GetType().ToString());
 		}
 	}
@@ -1659,6 +1661,110 @@ void ArrowToDuckDBConversion::ColumnArrowToDuckDBDictionary(Vector &vector, Arro
 	vector.Verify();
 }
 
+template <class T>
+static void GatherDictionaryIndices(const_data_ptr_t indices_p, const SelectionVector &rows, idx_t count,
+                                    idx_t dictionary_length, ValidityMask &mask, SelectionVector &positions) {
+	auto indices = reinterpret_cast<const T *>(indices_p);
+	for (idx_t i = 0; i < count; i++) {
+		if (!mask.RowIsValid(i)) {
+			positions.set_index(i, 0);
+			continue;
+		}
+		const auto index = indices[rows.get_index(i)];
+		bool negative = false;
+		if constexpr (std::is_signed<T>::value) {
+			negative = index < 0;
+		}
+		if (negative || static_cast<uint64_t>(index) >= dictionary_length) {
+			throw InvalidInputException("Arrow dictionary index %s is out of range for a dictionary of %llu values",
+			                            std::to_string(index), dictionary_length);
+		}
+		positions.set_index(i, static_cast<idx_t>(index));
+	}
+}
+
+static bool GatherDictionaryRows(Vector &vector, ArrowArray &array, idx_t chunk_offset,
+                                 ArrowArrayScanState &array_state, const SelectionVector &rows, idx_t count,
+                                 const ArrowType &arrow_type) {
+	auto &dictionary_type = arrow_type.GetDictionary();
+	auto &dictionary = *array.dictionary;
+	const auto dictionary_length = NumericCast<idx_t>(dictionary.length);
+	if (!array_state.CacheOutdated(array.dictionary) || dictionary_length == 0 || vector.GetType().IsNested() ||
+	    dictionary_type.GetPhysicalType() != ArrowArrayPhysicalType::DEFAULT ||
+	    (dictionary_type.HasExtension() && dictionary_type.extension_data->arrow_to_duckdb)) {
+		return false;
+	}
+	if (array_state.gathered_dictionary.get() != array.dictionary) {
+		array_state.gathered_dictionary = array.dictionary;
+		array_state.gathered_rows = 0;
+	}
+	array_state.gathered_rows += count;
+	if (array_state.gathered_rows >= dictionary_length) {
+		return false;
+	}
+	ValidityMask index_validity(count);
+	if (array.null_count != 0 && array.n_buffers != 0 && array.buffers[0]) {
+		const auto bit_offset = GetEffectiveOffset(array, 0, chunk_offset);
+		const auto bits = ArrowBufferData<uint8_t>(array, 0);
+		for (idx_t i = 0; i < count; i++) {
+			const auto bit = bit_offset + rows.get_index(i);
+			if (!(bits[bit / 8] & (1 << (bit % 8)))) {
+				index_validity.SetInvalid(i);
+			}
+		}
+	}
+	const auto offset_type = arrow_type.GetDuckType();
+	const auto indices = ArrowBufferData<data_t>(array, 1) +
+	                     GetTypeIdSize(offset_type.InternalType()) * GetEffectiveOffset(array, 0, chunk_offset);
+	SelectionVector positions(count);
+	switch (offset_type.id()) {
+	case LogicalTypeId::UTINYINT:
+		GatherDictionaryIndices<uint8_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	case LogicalTypeId::TINYINT:
+		GatherDictionaryIndices<int8_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	case LogicalTypeId::USMALLINT:
+		GatherDictionaryIndices<uint16_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	case LogicalTypeId::SMALLINT:
+		GatherDictionaryIndices<int16_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	case LogicalTypeId::UINTEGER:
+		GatherDictionaryIndices<uint32_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	case LogicalTypeId::INTEGER:
+		GatherDictionaryIndices<int32_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	case LogicalTypeId::UBIGINT:
+		GatherDictionaryIndices<uint64_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	case LogicalTypeId::BIGINT:
+		GatherDictionaryIndices<int64_t>(indices, rows, count, dictionary_length, index_validity, positions);
+		break;
+	default:
+		return false;
+	}
+	ArrowSelectedRows selected {positions};
+	SetValidityRows(vector, dictionary, 0, count, 0, -1, selected);
+	if (!ColumnArrowToDuckDBFlat(vector, dictionary, 0, count, dictionary_type, -1, 0, selected,
+	                             array_state.utf8_validation)) {
+		return false;
+	}
+	if (!index_validity.AllValid()) {
+		auto &mask = FlatVector::ValidityMutable(vector);
+		for (idx_t i = 0; i < count; i++) {
+			if (!index_validity.RowIsValid(i)) {
+				mask.SetInvalid(i);
+			}
+		}
+	}
+	if (vector.GetBufferRef()) {
+		vector.BufferMutable().AddAuxiliaryData(make_uniq<ArrowAuxiliaryData>(array_state.owned_data));
+	}
+	return true;
+}
+
 static void ArrowRowNumbers(const ArrowScanLocalState &scan_state, Vector &vector,
                             optional_ptr<const SelectionVector> rows, idx_t count) {
 	auto first = NumericCast<int64_t>(scan_state.row_number + scan_state.chunk_offset);
@@ -1693,7 +1799,8 @@ static void ArrowColumnToDuckDB(ArrowScanLocalState &scan_state, const arrow_col
 	    !(arrow_type.HasExtension() && arrow_type.extension_data->arrow_to_duckdb)) {
 		ArrowSelectedRows selected {*rows};
 		SetValidityRows(vector, array, scan_state.chunk_offset, count, parent_array.offset, -1, selected);
-		if (!ColumnArrowToDuckDBFlat(vector, array, scan_state.chunk_offset, count, arrow_type, -1, 0, selected)) {
+		if (!ColumnArrowToDuckDBFlat(vector, array, scan_state.chunk_offset, count, arrow_type, -1, 0, selected,
+		                             array_state.utf8_validation)) {
 			throw NotImplementedException("Unsupported type for arrow conversion: %s", vector.GetType().ToString());
 		}
 		if (vector.GetBufferRef()) {
@@ -1703,6 +1810,11 @@ static void ArrowColumnToDuckDB(ArrowScanLocalState &scan_state, const arrow_col
 		return;
 	}
 
+	if (rows && array_physical_type == ArrowArrayPhysicalType::DICTIONARY_ENCODED &&
+	    GatherDictionaryRows(vector, array, scan_state.chunk_offset, array_state, *rows, count, arrow_type)) {
+		FlatVector::SetSize(vector, count);
+		return;
+	}
 	switch (array_physical_type) {
 	case ArrowArrayPhysicalType::DICTIONARY_ENCODED:
 		ArrowToDuckDBConversion::ColumnArrowToDuckDBDictionary(vector, array, scan_state.chunk_offset, array_state,
@@ -1787,32 +1899,34 @@ static void ArrowScanColumnToDuckDB(ArrowScanLocalState &scan_state, const arrow
 idx_t ArrowTableFunction::ArrowToDuckDBFiltered(ArrowScanLocalState &scan_state,
                                                 const arrow_column_map_t &arrow_convert_data, DataChunk &output,
                                                 idx_t size, optional_ptr<const SelectionVector> rows, idx_t count) {
+	idx_t composed = 0;
+	const auto source = [&](const SelectionVector *kept, idx_t n) -> optional_ptr<const SelectionVector> {
+		if (!kept) {
+			return rows;
+		}
+		if (!rows) {
+			return kept;
+		}
+		if (composed == scan_state.filter_rows.size()) {
+			scan_state.filter_rows.emplace_back(STANDARD_VECTOR_SIZE);
+		}
+		auto &target = scan_state.filter_rows[composed++];
+		for (idx_t i = 0; i < n; i++) {
+			target.set_index(i, rows->get_index(kept->get_index(i)));
+		}
+		return &target;
+	};
 	auto &filters = scan_state.scan_filters;
-	for (idx_t i = 0; i < filters.Count(); i++) {
-		ArrowScanColumnToDuckDB(scan_state, arrow_convert_data, output, filters.Column(i), size, rows, count);
-	}
-	auto &selection = scan_state.filter_selection;
-	selection.Initialize(nullptr);
-	const auto approved = filters.Apply(selection, output, count, count);
+	const auto approved = filters.Scan(output, count, [&](idx_t column, const SelectionVector *kept, idx_t n) {
+		ArrowScanColumnToDuckDB(scan_state, arrow_convert_data, output, column, size, source(kept, n), n);
+	});
 	if (approved == 0) {
 		return 0;
 	}
-	if (approved < count) {
-		for (idx_t i = 0; i < filters.Count(); i++) {
-			output.data[filters.Column(i)].Slice(selection, approved);
-		}
-		if (rows) {
-			for (idx_t i = 0; i < approved; i++) {
-				scan_state.filter_rows.set_index(i, rows->get_index(selection.get_index(i)));
-			}
-			rows = scan_state.filter_rows;
-		} else {
-			rows = selection;
-		}
-	}
+	const auto remaining = source(approved < count ? &filters.Rows() : nullptr, approved);
 	for (idx_t idx = 0; idx < output.ColumnCount(); idx++) {
 		if (!scan_state.filtered_columns[idx]) {
-			ArrowScanColumnToDuckDB(scan_state, arrow_convert_data, output, idx, size, rows, approved);
+			ArrowScanColumnToDuckDB(scan_state, arrow_convert_data, output, idx, size, remaining, approved);
 		}
 	}
 	output.SetChildCardinality(approved);

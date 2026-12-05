@@ -4,6 +4,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -18,7 +19,6 @@
 #include "duckdb/formats/value_parsers.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
-#include "simdutf.h"
 #include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
@@ -26,7 +26,6 @@ namespace duckdb {
 namespace {
 
 constexpr idx_t HEADER_READ_BYTES = 64 * 1024;
-constexpr idx_t LOOKUP_BYTES = 64 * 1024;
 constexpr idx_t READ_BYTES = 1024 * 1024;
 constexpr idx_t MIN_RANGE_BYTES = 1024 * 1024;
 constexpr idx_t MAX_RANGE_BYTES = 8 * 1024 * 1024;
@@ -92,13 +91,6 @@ inline idx_t ReadBranch(const AvroNode &node, const char *&pos, const char *end)
 	return static_cast<idx_t>(branch);
 }
 
-[[gnu::always_inline]] inline int64_t TimeMicros(int64_t micros) {
-	if (micros < 0 || micros > Interval::MICROS_PER_DAY) {
-		ThrowData("a time value is outside of a day");
-	}
-	return micros;
-}
-
 [[gnu::always_inline]] inline void StringRef(const char *pos, idx_t length, const char *end, string_t &out) {
 	if (length > NumericLimits<uint32_t>::Maximum()) {
 		ThrowData("a string or bytes value is larger than 4 GiB");
@@ -110,6 +102,20 @@ inline idx_t ReadBranch(const AvroNode &node, const char *&pos, const char *end)
 	if (!Utf8Proc::IsValid(pos, length)) {
 		ThrowData("a string is not valid UTF-8");
 	}
+}
+
+void DecodeValidatedString(const AvroNode &node, const char *&pos, const char *end, Vector &target, string_t &out) {
+	const idx_t length = ReadLength(pos, end);
+	switch (ValidateOrRepairUtf8(node.utf8_validation, &target, pos, length, out)) {
+	case Utf8Checked::VALID:
+		StringRef(pos, length, end, out);
+		break;
+	case Utf8Checked::REPAIRED:
+		break;
+	case Utf8Checked::INVALID:
+		ThrowData("a string is not valid UTF-8");
+	}
+	pos += length;
 }
 
 bool CanBeEmpty(const AvroNode &node) {
@@ -334,10 +340,13 @@ void DecodeMap(const AvroNode &node, const char *&pos, const char *end, Vector &
 		auto &values = MapVector::GetValues(target);
 		auto key_data = FlatVector::GetDataMutableUnsafe<string_t>(MapVector::GetKeys(target));
 		for (idx_t i = 0; i < count; i++) {
-			const idx_t length = ReadLength(pos, end);
-			CheckUtf8(pos, length);
-			StringRef(pos, length, end, key_data[first + i]);
-			pos += length;
+			if (node.ascii) {
+				const idx_t length = ReadLength(pos, end);
+				StringRef(pos, length, end, key_data[first + i]);
+				pos += length;
+			} else {
+				DecodeValidatedString(node, pos, end, MapVector::GetKeys(target), key_data[first + i]);
+			}
 			Decode(node.children[0], pos, end, values, first + i);
 		}
 	});
@@ -389,7 +398,7 @@ void Decode(const AvroNode &node, const char *&pos, const char *end, Vector &tar
 	case AvroDecode::DOUBLE:
 		return DecodeScalar<AvroDecode::DOUBLE>(pos, end, FlatVector::GetDataMutableUnsafe(target), row);
 	case AvroDecode::STRING:
-		return DecodeScalar<AvroDecode::STRING>(pos, end, FlatVector::GetDataMutableUnsafe(target), row);
+		return DecodeValidatedString(node, pos, end, target, FlatVector::GetDataMutableUnsafe<string_t>(target)[row]);
 	case AvroDecode::UUID_STRING: {
 		const idx_t length = ReadLength(pos, end);
 		hugeint_t value;
@@ -600,6 +609,18 @@ AvroFast FastOf(AvroDecode decode) {
 	}
 }
 
+bool ValidatesUtf8(const AvroNode &node) {
+	if (node.decode == AvroDecode::STRING || node.decode == AvroDecode::MAP) {
+		return true;
+	}
+	for (auto &child : node.children) {
+		if (ValidatesUtf8(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void HoldStrings(Vector &target, const vector<shared_ptr<RowBytes>> &pins) {
 	switch (target.GetType().InternalType()) {
 	case PhysicalType::VARCHAR:
@@ -622,9 +643,11 @@ void HoldStrings(Vector &target, const vector<shared_ptr<RowBytes>> &pins) {
 
 } // namespace
 
-AvroNode AvroNode::Plan(const AvroType &type) {
+AvroNode AvroNode::Plan(const AvroType &type, Utf8Validation utf8_validation, bool ascii) {
 	AvroNode node;
 	node.kind = type.kind;
+	node.utf8_validation = utf8_validation;
+	node.ascii = ascii;
 	const auto id = type.duckdb_type.id();
 	switch (type.kind) {
 	case AvroKind::NULL_TYPE:
@@ -650,7 +673,9 @@ AvroNode AvroNode::Plan(const AvroType &type) {
 		node.decode = AvroDecode::DOUBLE;
 		break;
 	case AvroKind::STRING:
-		node.decode = id == LogicalTypeId::UUID ? AvroDecode::UUID_STRING : AvroDecode::STRING;
+		node.decode = id == LogicalTypeId::UUID ? AvroDecode::UUID_STRING
+		              : ascii                   ? AvroDecode::BYTES
+		                                        : AvroDecode::STRING;
 		break;
 	case AvroKind::BYTES:
 		node.physical = type.duckdb_type.InternalType();
@@ -672,21 +697,21 @@ AvroNode AvroNode::Plan(const AvroType &type) {
 	case AvroKind::RECORD:
 		node.decode = id == LogicalTypeId::SQLNULL ? AvroDecode::EMPTY_RECORD : AvroDecode::RECORD;
 		for (auto &child : type.children) {
-			node.children.push_back(Plan(child.second));
+			node.children.push_back(Plan(child.second, utf8_validation, ascii));
 		}
 		break;
 	case AvroKind::ARRAY:
 		node.decode = id == LogicalTypeId::MAP ? AvroDecode::ARRAY_MAP : AvroDecode::ARRAY;
-		node.children.push_back(Plan(type.children[0].second));
+		node.children.push_back(Plan(type.children[0].second, utf8_validation, ascii));
 		break;
 	case AvroKind::MAP:
 		node.decode = AvroDecode::MAP;
-		node.children.push_back(Plan(type.children[1].second));
+		node.children.push_back(Plan(type.children[1].second, utf8_validation, ascii));
 		break;
 	case AvroKind::UNION:
 		node.decode = type.union_child_map.size() >= 2 ? AvroDecode::UNION : AvroDecode::NULLABLE;
 		for (idx_t i = 0; i < type.children.size(); i++) {
-			node.children.push_back(Plan(type.children[i].second));
+			node.children.push_back(Plan(type.children[i].second, utf8_validation, ascii));
 			auto member = type.union_child_map.find(i);
 			node.members.push_back(member == type.union_child_map.end() ? DConstants::INVALID_INDEX
 			                                                            : member->second.GetIndex());
@@ -698,7 +723,9 @@ AvroNode AvroNode::Plan(const AvroType &type) {
 	for (auto &child : node.children) {
 		node.strings = node.strings || child.strings;
 	}
-	node.fast = FastOf(node.decode);
+	node.fast = node.decode == AvroDecode::STRING && utf8_validation != Utf8Validation::STRICT_UTF8
+	                ? AvroFast::NONE
+	                : FastOf(node.decode);
 	if (node.decode == AvroDecode::NULLABLE && node.children.size() == 2) {
 		const idx_t value = node.members[0] == DConstants::INVALID_INDEX ? 1 : 0;
 		const idx_t null = 1 - value;
@@ -751,28 +778,39 @@ AvroReaderGlobal::AvroReaderGlobal(ClientContext &context_p, shared_ptr<AvroSour
 	}
 	if (record->duckdb_type.id() == LogicalTypeId::STRUCT) {
 		if (record != &root) {
-			root_union = make_uniq<AvroNode>(AvroNode::Plan(root));
+			root_union = make_uniq<AvroNode>(AvroNode::Plan(root, columns.utf8_validation, false));
 		}
 		for (auto &child : record->children) {
-			fields.push_back(AvroField {AvroNode::Plan(child.second)});
+			fields.push_back(AvroField {AvroNode::Plan(child.second, columns.utf8_validation, false),
+			                            AvroNode::Plan(child.second, columns.utf8_validation, true)});
 		}
 	} else {
-		fields.push_back(AvroField {AvroNode::Plan(root)});
+		fields.push_back(AvroField {AvroNode::Plan(root, columns.utf8_validation, false),
+		                            AvroNode::Plan(root, columns.utf8_validation, true)});
 	}
 	vector<bool> filtered;
-	for (auto &filter : columns.filters) {
-		if (filter.output_column >= filtered.size()) {
-			filtered.resize(filter.output_column + 1, false);
+	const bool has_filters = columns.filters && columns.filters->FilterCount() > 0;
+	if (columns.filters) {
+		for (auto &entry : *columns.filters) {
+			const auto column = entry.GetIndex().GetIndex();
+			if (column >= filtered.size()) {
+				filtered.resize(column + 1, false);
+			}
+			filtered[column] = true;
 		}
-		filtered[filter.output_column] = true;
 	}
 	for (auto &read : columns.reads) {
 		auto &field = fields[read.file_column];
 		field.output = read.output_column;
+		ascii_blocks = ascii_blocks || ValidatesUtf8(field.node);
 		const bool filter = read.output_column < filtered.size() && filtered[read.output_column];
-		if (!columns.filters.empty() && !filter) {
+		if (has_filters && !filter) {
 			field.role = AvroFieldRole::DEFER;
 			field.deferred = deferred++;
+			if (read.output_column >= deferred_outputs.size()) {
+				deferred_outputs.resize(read.output_column + 1, false);
+			}
+			deferred_outputs[read.output_column] = true;
 		} else {
 			field.role = AvroFieldRole::DECODE;
 		}
@@ -832,9 +870,7 @@ idx_t AvroReaderGlobal::MaxThreads() const {
 AvroReader::AvroReader(AvroReaderGlobal &global_p)
     : global(global_p), header(global_p.source->header), window(*global_p.ranges),
       decompressor(BufferAllocator::Get(global_p.context)) {
-	for (auto &filter : global.columns.filters) {
-		pushed_filters.Add(global.context, filter.filter.get(), filter.output_column);
-	}
+	pushed_filters.Initialize(global.context, global.columns.filters);
 	positions.resize(global.deferred * STANDARD_VECTOR_SIZE);
 	targets.resize(global.fields.size());
 }
@@ -843,6 +879,10 @@ AvroReader::~AvroReader() {
 	if (claimed && !loaded && global.ranges->Intake()) {
 		global.ranges->FailIntake();
 	}
+}
+
+bool AvroReader::Park(TableFunctionInput &input) {
+	return claimed && !loaded && global.ranges->Intake() && global.ranges->Park(range, input);
 }
 
 bool AvroReader::Claim() {
@@ -1040,21 +1080,24 @@ void AvroReader::Pin(const shared_ptr<RowBytes> &bytes) {
 }
 
 void AvroReader::OpenBlock(idx_t data_start, idx_t size) {
-	if (header.codec == AvroCodec::NONE) {
-		cursor = At(data_start);
-		block_end = cursor + size;
-		block_bytes = window.bytes;
-		Pin(block_bytes);
-		return;
+	InstallBlock(At(data_start), size, window.bytes);
+}
+
+void AvroReader::InstallBlock(const char *data, idx_t size, shared_ptr<RowBytes> source) {
+	if (header.codec) {
+		auto buffer = PoolBuffer();
+		const idx_t length = decompressor.Decompress(*header.codec, data, size, buffer->owned);
+		buffer->data = const_char_ptr_cast(buffer->owned.get());
+		buffer->size = length;
+		buffer->capacity = buffer->owned.GetSize();
+		data = buffer->data;
+		size = length;
+		source = std::move(buffer);
 	}
-	auto buffer = PoolBuffer();
-	const idx_t length = decompressor.Decompress(header.codec, At(data_start), size, buffer->owned);
-	buffer->data = const_char_ptr_cast(buffer->owned.get());
-	buffer->size = length;
-	buffer->capacity = buffer->owned.GetSize();
-	cursor = buffer->data;
-	block_end = cursor + length;
-	block_bytes = std::move(buffer);
+	cursor = data;
+	block_end = data + size;
+	block_ascii = global.ascii_blocks && Utf8Proc::IsAscii(data, size);
+	block_bytes = std::move(source);
 	Pin(block_bytes);
 }
 
@@ -1142,7 +1185,7 @@ void AvroReader::Walk(idx_t first, idx_t count, DataChunk &output) {
 				SkipFast(field.node, pos, end);
 				break;
 			case AvroFieldRole::DECODE:
-				DecodeFast(field.node, pos, end, targets[f], row);
+				DecodeFast(block_ascii ? field.ascii_node : field.node, pos, end, targets[f], row);
 				break;
 			case AvroFieldRole::DEFER:
 				positions[field.deferred * STANDARD_VECTOR_SIZE + row] = pos;
@@ -1208,20 +1251,10 @@ idx_t AvroReader::ApplyFilters(DataChunk &output, idx_t rows, bool lookup) {
 	if (approved == rows) {
 		return rows;
 	}
-	const auto &kept = pushed_filters.Rows();
-	const auto slice = [&](idx_t column) {
-		if (!pushed_filters.Filters(column)) {
-			output.data[column].Slice(kept, approved);
-		}
-	};
-	for (auto &field : global.fields) {
-		if (field.role == AvroFieldRole::DECODE || (lookup && field.role == AvroFieldRole::DEFER)) {
-			slice(field.output);
-		}
-	}
-	if (global.columns.file_row_number != DConstants::INVALID_INDEX) {
-		slice(global.columns.file_row_number);
-	}
+	pushed_filters.SliceRest(output, approved, [&](idx_t column) {
+		return column == global.columns.file_row_number ||
+		       (lookup && column < global.deferred_outputs.size() && global.deferred_outputs[column]);
+	});
 	return approved;
 }
 
@@ -1240,7 +1273,7 @@ idx_t AvroReader::Complete(DataChunk &output, idx_t rows) {
 	}
 	output.SetChildCardinality(rows);
 	idx_t count = rows;
-	if (!global.columns.filters.empty()) {
+	if (!pushed_filters.Empty()) {
 		count = ApplyFilters(output, rows, false);
 		if (count == 0) {
 			return 0;
@@ -1320,13 +1353,13 @@ bool AvroReader::LookupBlock(RowLookup &lookup, idx_t block, idx_t &records) {
 	if (block < global.ranges->start) {
 		return false;
 	}
-	const auto found = lookup.Find(block, block, LOOKUP_BYTES);
+	const auto found = lookup.Find(block, block, ROW_LOOKUP_BYTES);
 	if (!found.IsValid()) {
 		return false;
 	}
 	const idx_t base = found.GetIndex();
 	if (lookup.End() - base < 2 * AVRO_MAX_VARINT_SIZE && !lookup.Eof()) {
-		lookup.Extend(LOOKUP_BYTES);
+		lookup.Extend(ROW_LOOKUP_BYTES);
 	}
 	const char *begin = lookup.At(base);
 	const char *pos = begin;
@@ -1349,24 +1382,7 @@ bool AvroReader::LookupBlock(RowLookup &lookup, idx_t block, idx_t &records) {
 	if (memcmp(data + length, header.sync, AVRO_SYNC_SIZE) != 0) {
 		return false;
 	}
-	if (header.codec == AvroCodec::NONE) {
-		cursor = data;
-		block_end = data + length;
-		block_bytes = lookup.bytes;
-		Pin(block_bytes);
-		block_offset = block;
-		records = static_cast<idx_t>(count);
-		return true;
-	}
-	auto buffer = PoolBuffer();
-	const idx_t decoded = decompressor.Decompress(header.codec, data, length, buffer->owned);
-	buffer->data = const_char_ptr_cast(buffer->owned.get());
-	buffer->size = decoded;
-	buffer->capacity = buffer->owned.GetSize();
-	cursor = buffer->data;
-	block_end = cursor + decoded;
-	block_bytes = std::move(buffer);
-	Pin(block_bytes);
+	InstallBlock(data, length, lookup.bytes);
 	block_offset = block;
 	records = static_cast<idx_t>(count);
 	return true;
@@ -1412,7 +1428,7 @@ idx_t AvroReader::Lookup(std::span<const int64_t> rows, std::span<idx_t> survivo
 			for (; next_record < index; next_record++) {
 				if (RootBranch(cursor, block_end)) {
 					for (auto &field : global.fields) {
-						Skip(field.node, cursor, block_end);
+						SkipFast(field.node, cursor, block_end);
 					}
 				}
 			}
@@ -1420,10 +1436,11 @@ idx_t AvroReader::Lookup(std::span<const int64_t> rows, std::span<idx_t> survivo
 			for (auto &field : global.fields) {
 				if (field.role == AvroFieldRole::SKIP) {
 					if (present) {
-						Skip(field.node, cursor, block_end);
+						SkipFast(field.node, cursor, block_end);
 					}
 				} else if (present) {
-					Decode(field.node, cursor, block_end, output.data[field.output], found);
+					Decode(block_ascii ? field.ascii_node : field.node, cursor, block_end, output.data[field.output],
+					       found);
 				} else {
 					SetNull(output.data[field.output], found);
 				}
@@ -1441,10 +1458,10 @@ idx_t AvroReader::Lookup(std::span<const int64_t> rows, std::span<idx_t> survivo
 		}
 	}
 	output.SetChildCardinality(found);
-	if (!global.columns.filters.empty() && found != 0) {
+	if (!pushed_filters.Empty() && found != 0) {
 		const idx_t approved = ApplyFilters(output, found, true);
-		for (idx_t r = 0; r < approved && approved != found; r++) {
-			survivors[r] = survivors[pushed_filters.Rows().get_index(r)];
+		if (approved != found) {
+			pushed_filters.Remap(survivors, approved);
 		}
 		found = approved;
 		output.SetChildCardinality(found);

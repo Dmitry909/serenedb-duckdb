@@ -47,16 +47,6 @@ bool CSVFileHandle::CanSeek() const {
 	return can_seek;
 }
 
-void CSVFileHandle::Seek(const idx_t position) const {
-	if (!can_seek) {
-		if (is_pipe) {
-			throw InternalException("Trying to seek a piped CSV File.");
-		}
-		throw InternalException("Trying to seek a compressed CSV File.");
-	}
-	file_handle->Seek(position);
-}
-
 bool CSVFileHandle::OnDiskFile() const {
 	return on_disk_file;
 }
@@ -66,6 +56,12 @@ void CSVFileHandle::Reset() {
 	encoder.Reset();
 	finished = false;
 	requested_bytes = 0;
+}
+
+void CSVFileHandle::IgnoreChecksums() {
+	if (auto compressed = dynamic_cast<CompressedFile *>(file_handle.get())) {
+		compressed->IgnoreChecksums();
+	}
 }
 
 bool CSVFileHandle::IsPipe() const {
@@ -124,10 +120,6 @@ void CSVFileHandle::ReadAt(void *buffer, idx_t nr_bytes, idx_t position) {
 	D_ASSERT(HasKnownBufferRanges());
 	D_ASSERT(position + nr_bytes <= file_size);
 	file_handle->Read(context, buffer, nr_bytes, position);
-}
-
-void CSVFileHandle::ReadInPlace(idx_t nr_bytes, idx_t position) const {
-	file_handle->ReadInPlace(context, nr_bytes, position);
 }
 
 string CSVFileHandle::ReadLine() {

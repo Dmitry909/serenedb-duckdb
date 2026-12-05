@@ -174,57 +174,194 @@ struct JSONParseError {
 enum class JSONPathStepType : uint8_t { KEY, INDEX, MEMBER, ELEMENTS, MEMBERS, DESCENT };
 
 struct JSONPathStep {
-	static JSONPathStep Key(std::string_view key) {
-		return {true, false, false, key.find('\\') != std::string_view::npos, key, 0};
+	static JSONPathStep Key(std::string_view key, bool fold = false) {
+		return {JSONPathStepType::KEY, false, fold, Escaped(key), key, 0};
 	}
-	static JSONPathStep Index(idx_t index) {
-		return {false, true, false, false, std::string_view(), index};
+	static JSONPathStep Index(idx_t index, bool from_end = false) {
+		return {JSONPathStepType::INDEX, from_end, false, false, std::string_view(), index};
 	}
-	static JSONPathStep ReverseIndex(idx_t index) {
-		return {false, true, true, false, std::string_view(), index};
+	static JSONPathStep Member(std::string_view key, idx_t index, bool from_end = false) {
+		return {JSONPathStepType::MEMBER, from_end, false, Escaped(key), key, index};
 	}
-	static JSONPathStep Pointer(std::string_view key, bool is_index, idx_t index) {
-		return {true, is_index, false, key.find('\\') != std::string_view::npos, key, index};
+	static JSONPathStep Wildcard(JSONPathStepType type) {
+		return {type, false, false, false, std::string_view(), 0};
 	}
 
 	bool operator==(const JSONPathStep &other) const {
-		return is_key == other.is_key && is_index == other.is_index && reverse == other.reverse &&
-		       (!is_key || key == other.key) && (!is_index || index == other.index);
+		return type == other.type && from_end == other.from_end && fold == other.fold && key == other.key &&
+		       index == other.index;
+	}
+	bool IsKey() const {
+		return type == JSONPathStepType::KEY || type == JSONPathStepType::MEMBER;
+	}
+	bool IsIndex() const {
+		return type == JSONPathStepType::INDEX || type == JSONPathStepType::MEMBER;
 	}
 
-	bool is_key;
-	bool is_index;
-	bool reverse;
+	JSONPathStepType type;
+	bool from_end;
+	bool fold;
 	bool escaped;
 	std::string_view key;
 	idx_t index;
+
+private:
+	static bool Escaped(std::string_view key) {
+		return key.find('\\') != std::string_view::npos;
+	}
 };
 
-enum class JSONPathOutput : uint8_t { JSON, TEXT, SCALAR, EXISTS, LENGTH, TYPE, KEYS };
+inline uint64_t JSONKeyPrefix(std::string_view key) {
+	uint64_t prefix = 0;
+	const idx_t head = key.size() < 8 ? key.size() : 8;
+	for (idx_t i = 0; i < head; i++) {
+		prefix |= static_cast<uint64_t>(static_cast<uint8_t>(key[i])) << (8 * i);
+	}
+	return prefix;
+}
 
-struct JSONPathMatch {
-	idx_t generation;
-	idx_t offset;
-	idx_t size;
+struct JSONPathKey {
+	uint64_t prefix;
+	uint32_t size;
+	uint32_t child;
 };
 
-struct JSONPathMatches {
-	bool Found(idx_t path) const {
-		return items[path].generation == generation;
+struct JSONPathNode {
+	JSONPathStep step {};
+	vector<uint32_t> children;
+	vector<JSONPathKey> keyed;
+	vector<uint32_t> folded;
+	vector<uint32_t> spread;
+	vector<uint32_t> paths;
+	uint32_t keys = 0;
+	uint32_t indexes = 0;
+	bool from_end = false;
+	bool wild = false;
+};
+
+class JSONPathTree {
+public:
+	JSONPathTree() {
+		Clear();
 	}
 
-	vector<JSONPathMatch> items;
-	idx_t generation = 0;
-	optional_ptr<Vector> key_list;
-	optional_ptr<ArenaAllocator> key_arena;
+	void Clear();
+	bool Add(const vector<JSONPathStep> &steps, idx_t path);
+
+	const JSONPathNode &Node(idx_t id) const {
+		return nodes[id];
+	}
+	idx_t NodeCount() const {
+		return size;
+	}
+	idx_t FindKey(const JSONPathNode &node, std::string_view key, uint64_t prefix) const {
+		if (node.keyed.size() > SCANNED_KEYS) {
+			return FindSortedKey(node, key, prefix);
+		}
+		for (const auto &known : node.keyed) {
+			if (known.size == key.size() && known.prefix == prefix &&
+			    (key.size() <= 8 || nodes[known.child].step.key.substr(8) == key.substr(8))) {
+				return known.child;
+			}
+		}
+		return DConstants::INVALID_INDEX;
+	}
+	idx_t PathCount() const {
+		return paths;
+	}
+	idx_t Depth() const {
+		return depth;
+	}
+	bool Descends() const {
+		return descends;
+	}
+	bool Wildcard() const {
+		return wildcard;
+	}
+
+private:
+	static constexpr idx_t SCANNED_KEYS = 8;
+
+	idx_t FindSortedKey(const JSONPathNode &node, std::string_view key, uint64_t prefix) const;
+
+	vector<JSONPathNode> nodes;
+	idx_t size = 0;
+	idx_t paths = 0;
+	idx_t depth = 0;
+	bool wildcard = false;
+	bool descends = false;
+};
+
+enum class JSONPathOutput : uint8_t { JSON, TEXT, SCALAR, EXISTS, LENGTH, TYPE, KEYS, JSON_RAW, TEXT_RAW, LEAF };
+
+enum class JSONPathLeafKind : uint8_t { UNKNOWN, MISSING, STRING, BOOLEAN, NUMBER };
+
+struct JSONPathLeaf {
+	JSONPathLeafKind kind = JSONPathLeafKind::UNKNOWN;
+	bool boolean = false;
+	bool integral = false;
+	int64_t integer = 0;
+	double real = 0;
+	std::string_view text;
+};
+
+template <JSONPathOutput OUTPUT>
+struct JSONPathValue {
+	using T = string_t;
+};
+template <>
+struct JSONPathValue<JSONPathOutput::EXISTS> {
+	using T = bool;
+};
+template <>
+struct JSONPathValue<JSONPathOutput::LENGTH> {
+	using T = uint64_t;
+};
+template <>
+struct JSONPathValue<JSONPathOutput::TYPE> {
+	using T = JSONValueType;
+};
+template <>
+struct JSONPathValue<JSONPathOutput::KEYS> {
+	using T = list_entry_t;
+};
+template <>
+struct JSONPathValue<JSONPathOutput::LEAF> {
+	using T = JSONPathLeaf;
+};
+
+template <class T>
+struct JSONPathMatches {
+	void Reset(idx_t paths) {
+		found.assign(paths, 0);
+		if constexpr (std::is_same<T, JSONPathLeaf>::value) {
+			values.assign(paths, T());
+		} else if (values.size() < paths) {
+			values.resize(paths);
+		}
+		items.clear();
+		valid.clear();
+		names.clear();
+		nul = false;
+	}
+
+	vector<T> values;
+	vector<uint8_t> found;
+	vector<T> items;
+	vector<uint8_t> valid;
+	vector<string_t> names;
+	bool named = false;
+	bool borrowed = false;
+	bool nul = false;
+	JSONValueType root = JSONValueType::INVALID;
+	optional_ptr<ArenaAllocator> arena;
+	optional_ptr<Vector> keys;
 	idx_t key_rows = 0;
 	idx_t key_expected = 0;
 };
 
 struct JSONTreeParserState;
 class JSONStringWriter;
-class JSONPathTrie;
-struct JSONPathTrieState;
 
 class JSONTreeParser {
 public:
@@ -248,9 +385,9 @@ public:
 	optional_idx ParseAppend(const char *data, idx_t len, idx_t readable, JSONParseError &error);
 	bool Validate(const char *data, idx_t len, idx_t readable, JSONParseError &error);
 	bool Write(const char *data, idx_t len, JSONStringWriter &writer, JSONParseError &error);
-	template <JSONPathOutput OUTPUT, bool VALIDATE>
-	bool MatchPaths(const char *data, idx_t len, const JSONPathTrie &trie, JSONPathTrieState &walk,
-	                JSONStringWriter &writer, JSONPathMatches &matches, JSONParseError &error);
+	template <JSONPathOutput OUTPUT>
+	bool MatchPaths(const char *data, idx_t len, const JSONPathTree &tree,
+	                JSONPathMatches<typename JSONPathValue<OUTPUT>::T> &matches, JSONParseError &error);
 	bool IsValid(const char *data, idx_t len, JSONParseError &error);
 	bool IsPlain(const char *data, idx_t len);
 	bool IsPlain(const char *data, idx_t len, optional_idx &root_size);
@@ -263,6 +400,7 @@ public:
 		return flags;
 	}
 	void SetFlags(JSONReadFlags flags);
+	void SetUtf8Replacement(std::string_view replacement);
 
 private:
 	friend class JSONReader;
@@ -271,8 +409,12 @@ private:
 	unique_ptr<JSONTreeParserState> state;
 };
 
-inline bool JSONPaddingReadable(const char *data, idx_t len) {
-	return len != 0 && ReadableWithinPage(data + len - 1, JSONTreeParser::PADDING + 1);
+inline const char *JSONPaddingReadable(const char *data, idx_t len) {
+	if (len == 0) {
+		return nullptr;
+	}
+	const char *last = ReadableWithinPage(data + len - 1, JSONTreeParser::PADDING + 1);
+	return last ? last - (len - 1) : nullptr;
 }
 
 inline void CopyPaddedJSON(char *out, const char *data, idx_t len) {
@@ -328,20 +470,12 @@ public:
 	void String(std::string_view value);
 	void StartObject();
 	void Key(std::string_view key, bool verbatim = false);
-	void Items(std::string_view text, uint32_t items) {
-		if (counts.back() > 0) {
-			Put(',');
-		}
-		counts.back() += items;
-		Put(text.data(), text.size());
-	}
 	bool Pretty() const {
 		return pretty;
 	}
 	JSONWriteFlags Flags() const {
 		return flags;
 	}
-	void VerbatimString(std::string_view value);
 	void EndObject();
 	void StartArray();
 	void EndArray();

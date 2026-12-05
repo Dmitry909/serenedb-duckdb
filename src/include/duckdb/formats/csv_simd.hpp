@@ -8,9 +8,12 @@
 
 #pragma once
 
+#include "duckdb/common/read_within_page.hpp"
 #include "duckdb/common/typedefs.hpp"
 
+#include <bit>
 #include <cstring>
+#include <string_view>
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -311,8 +314,11 @@ inline uint64_t BlockMask(idx_t available) {
 }
 
 inline CsvVector LoadBlock(const char *block, idx_t available) {
-	if (available >= CSV_BLOCK_BYTES || ReadableWithinPage(block, CSV_BLOCK_BYTES)) {
+	if (available >= CSV_BLOCK_BYTES) {
 		return CsvVector(block);
+	}
+	if (const char *readable = ReadableWithinPage(block, CSV_BLOCK_BYTES)) {
+		return CsvVector(readable);
 	}
 	char padded[CSV_BLOCK_BYTES];
 	memset(padded, 0, CSV_BLOCK_BYTES);

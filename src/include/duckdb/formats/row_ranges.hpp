@@ -32,6 +32,15 @@ public:
 	}
 };
 
+template <class T>
+class HeldRowBuffer final : public RowBuffer {
+public:
+	explicit HeldRowBuffer(T held_p) : held(std::move(held_p)) {
+	}
+
+	const T held;
+};
+
 struct RowBytes {
 	shared_ptr<RowBuffer> buffer;
 	AllocatedData owned;
@@ -41,23 +50,8 @@ struct RowBytes {
 	idx_t size = 0;
 };
 
-class RowBytesHolder : public AuxiliaryDataHolder {
-public:
-	explicit RowBytesHolder(shared_ptr<RowBytes> bytes_p) : bytes(std::move(bytes_p)) {
-	}
-
-private:
-	shared_ptr<RowBytes> bytes;
-};
-
-class RowBufferHolder : public AuxiliaryDataHolder {
-public:
-	explicit RowBufferHolder(shared_ptr<RowBuffer> buffer_p) : buffer(std::move(buffer_p)) {
-	}
-
-private:
-	shared_ptr<RowBuffer> buffer;
-};
+using RowBytesHolder = SharedDataHolder<RowBytes>;
+using RowBufferHolder = SharedDataHolder<RowBuffer>;
 
 struct RowMemory {
 	shared_ptr<RowBuffer> buffer;
@@ -76,16 +70,23 @@ public:
 	virtual ~RowSourceCursor() = default;
 
 	virtual idx_t Read(char *data, idx_t count, idx_t offset) = 0;
+	virtual void ReadInPlace(idx_t begin, idx_t end) {
+	}
+	virtual void Expect(idx_t begin, idx_t end) {
+	}
 };
+
+constexpr idx_t ROW_STREAM_READ_BYTES = idx_t(1) << 16;
+constexpr idx_t ROW_PREFETCH_BYTES = idx_t(1) << 22;
+constexpr idx_t ROW_PREFETCH_STEP = idx_t(1) << 20;
+constexpr idx_t ROW_LOOKUP_BYTES = idx_t(1) << 13;
 
 class RowSource {
 public:
 	virtual ~RowSource() = default;
 
 	virtual idx_t Read(char *data, idx_t count, idx_t offset) const = 0;
-	virtual unique_ptr<RowSourceCursor> Cursor() const {
-		return nullptr;
-	}
+	virtual unique_ptr<RowSourceCursor> Cursor();
 	virtual RowMemory Memory() const {
 		return {};
 	}
@@ -114,6 +115,13 @@ public:
 	}
 	virtual bool Available(idx_t offset) const {
 		return true;
+	}
+	virtual bool Park(idx_t offset, const InterruptState &state) {
+		return false;
+	}
+	virtual void Parked() {
+	}
+	virtual void IgnoreChecksums() {
 	}
 	virtual void Nudge() {
 	}
@@ -197,7 +205,8 @@ public:
 		return intake;
 	}
 	void FoundEnd(idx_t end);
-	bool Park(TableFunctionInput &input);
+	void SourceEnded(idx_t read_to);
+	bool Park(idx_t range, TableFunctionInput &input);
 	idx_t RangeBegin(idx_t range, idx_t size_p) const {
 		return MinValue(Bound(range), size_p);
 	}
@@ -222,7 +231,6 @@ public:
 	CsvRangeEntry LexTransfer(const RowBytes &bytes, idx_t begin, idx_t end, CSVState origin) const;
 	idx_t SyncAt(idx_t position);
 	idx_t SyncIn(RowBytes &bytes, idx_t from, idx_t &want, idx_t position);
-	void SetWholeFile(shared_ptr<RowBuffer> buffer, const char *data);
 	bool WholeFile() const {
 		return whole_data != nullptr;
 	}
@@ -256,7 +264,9 @@ private:
 	atomic<idx_t> size;
 	atomic<idx_t> range_count;
 	vector<idx_t> bounds;
-	vector<InterruptState> parked;
+	void WakeParked(vector<InterruptState> &wake) ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock);
+	void WakeAllParked(vector<InterruptState> &wake) ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock);
+	vector<pair<idx_t, InterruptState>> parked;
 	bool intake = false;
 	shared_ptr<RowBuffer> whole_buffer;
 	const char *whole_data = nullptr;
@@ -274,6 +284,7 @@ private:
 	idx_t reading = 0;
 	idx_t read_pos = 0;
 	idx_t serving = 0;
+	bool intake_drained = false;
 	bool failed = false;
 	RowChain<CsvRangeStart, CsvRangeEntry, CSV_RANGE_ORIGINS> chain;
 };
@@ -284,8 +295,6 @@ class RowWindow {
 public:
 	static constexpr idx_t PADDING = 64;
 	static constexpr idx_t PIECE = 1 << 16;
-	static constexpr idx_t PREFETCH_BYTES = 1 << 22;
-	static constexpr idx_t PREFETCH_STEP = 1 << 20;
 	static constexpr idx_t STITCH_BYTES = 1 << 7;
 
 	explicit RowWindow(RowRanges &ranges);
@@ -297,6 +306,8 @@ public:
 	void Read(idx_t keep_from, idx_t piece = PIECE);
 	bool Waits() const;
 	void StartParts(vector<RowView> views, idx_t begin);
+	void StartViews(idx_t begin);
+	void Share(const RowWindow &other);
 	void Rewind(idx_t from);
 	bool Parted() const {
 		return parted;
@@ -327,7 +338,10 @@ public:
 
 private:
 	void Prepare(idx_t keep_from, idx_t need);
+	RowSourceCursor &Cursor();
 	idx_t ReadSource(char *data, idx_t count, idx_t offset);
+	void AppendParts(vector<RowView> &views);
+	bool Pull(idx_t want);
 	idx_t PartIndex(idx_t position) const;
 	void Present(idx_t index, idx_t from);
 	void Stitch(idx_t keep_from, idx_t index);
@@ -335,14 +349,13 @@ private:
 private:
 	shared_ptr<RowBytes> spare;
 	bool release = false;
-	idx_t wanted_to = 0;
 	unique_ptr<RowSourceCursor> cursor;
-	bool cursor_opened = false;
 	vector<RowView> parts;
 	idx_t parts_begin = 0;
 	idx_t parts_end = 0;
 	idx_t stitch_bytes = 0;
 	bool parted = false;
+	bool pulls = false;
 };
 
 class RowIntake {
@@ -377,7 +390,6 @@ private:
 class RowLookup {
 public:
 	static constexpr idx_t SEGMENT_BYTES = idx_t(1) << 20;
-	static constexpr idx_t STREAM_READ_BYTES = idx_t(1) << 16;
 
 	explicit RowLookup(RowRanges &ranges);
 
@@ -404,6 +416,24 @@ public:
 			}
 			Extend(grow);
 			grow *= 2;
+		}
+	}
+	template <class RECORD_SIZE>
+	optional_idx Record(idx_t offset, idx_t &end, RECORD_SIZE &&record_size) {
+		const auto found = Find(offset, offset, ROW_LOOKUP_BYTES);
+		if (!found.IsValid()) {
+			return optional_idx();
+		}
+		const idx_t begin = found.GetIndex();
+		end = ReadUntil(ROW_LOOKUP_BYTES, [&]() {
+			const optional_idx size = record_size(At(begin), End() - begin);
+			return size.IsValid() ? optional_idx(begin + size.GetIndex()) : optional_idx();
+		});
+		return begin;
+	}
+	void Pin(vector<shared_ptr<RowBytes>> &held) const {
+		if (held.empty() || held.back() != bytes) {
+			held.push_back(bytes);
 		}
 	}
 

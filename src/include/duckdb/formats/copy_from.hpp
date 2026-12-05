@@ -30,6 +30,7 @@ struct CopyFromRules {
 	vector<bool> force_null;
 	vector<unique_ptr<Expression>> defaults;
 	bool protocol = true;
+	bool end_marker_stripped = false;
 
 	bool Text() const {
 		return options.format == CopyFormat::TEXT;
@@ -38,7 +39,7 @@ struct CopyFromRules {
 
 unique_ptr<FunctionData> PostgresCopyFromBind(ClientContext &context, CopyFromFunctionBindInput &input,
                                               vector<Identifier> &expected_names, vector<LogicalType> &expected_types,
-                                              CopyFormat format);
+                                              CopyFormat format, bool end_marker_stripped);
 
 bool CopyFromKeepsOrder(ClientContext &context, TableCatalogEntry &table);
 

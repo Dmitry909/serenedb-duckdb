@@ -10,8 +10,13 @@
 
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/compressed_file_system.hpp"
+#include "duckdb/common/query_context.hpp"
 #include "duckdb/execution/operator/csv_scanner/csv_buffer_manager.hpp"
+#include "duckdb/formats/block_codecs.hpp"
 #include "duckdb/formats/row_ranges.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/formats/row_remote.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 
 namespace duckdb {
@@ -22,10 +27,20 @@ inline unique_ptr<NodeStatistics> EstimateRows(idx_t file_size, idx_t bytes_per_
 
 class FileRowSource : public RowSource {
 public:
-	FileRowSource(CSVBufferManager &manager, idx_t size, optional_ptr<atomic<idx_t>> bytes_read);
+	static constexpr idx_t STREAM_CHUNK_BYTES = idx_t(1) << 21;
+	static constexpr idx_t STREAM_AHEAD_CHUNKS = 2;
+
+	FileRowSource(CSVBufferManager &manager, idx_t size, optional_ptr<atomic<idx_t>> bytes_read,
+	              TaskScheduler &scheduler);
+	~FileRowSource() override;
 
 	idx_t Read(char *data, idx_t count, idx_t offset) const override;
+	bool Viewable() const override {
+		return stream && in_order;
+	}
+	idx_t View(idx_t offset, idx_t want, vector<RowView> &views) const override;
 	void Release(idx_t position) override;
+	void IgnoreChecksums() override;
 	optional_idx End() const override {
 		return manager.KnownEnd();
 	}
@@ -36,6 +51,33 @@ public:
 	optional_ptr<atomic<idx_t>> bytes_read;
 	idx_t released = 0;
 	bool in_order = false;
+
+private:
+	friend class StreamAheadTask;
+
+	struct StreamChunk {
+		idx_t offset;
+		idx_t size;
+		shared_ptr<RowBuffer> owner;
+		const char *data;
+	};
+
+	void Produce() const;
+	void ProduceAhead(idx_t until) const DUCKDB_REQUIRES(ahead_lock);
+	void Restart(idx_t offset) const DUCKDB_REQUIRES(ahead_lock);
+
+	const bool stream;
+	TaskScheduler &scheduler;
+	mutable annotated_mutex ahead_lock;
+	mutable vector<StreamChunk> chunks DUCKDB_GUARDED_BY(ahead_lock);
+	mutable idx_t first_chunk DUCKDB_GUARDED_BY(ahead_lock) = 0;
+	mutable idx_t produced_to DUCKDB_GUARDED_BY(ahead_lock) = 0;
+	mutable idx_t wanted_to DUCKDB_GUARDED_BY(ahead_lock) = 0;
+	mutable bool started DUCKDB_GUARDED_BY(ahead_lock) = false;
+	mutable bool producing DUCKDB_GUARDED_BY(ahead_lock) = false;
+	mutable bool ended DUCKDB_GUARDED_BY(ahead_lock) = false;
+	mutable ErrorData error DUCKDB_GUARDED_BY(ahead_lock);
+	mutable unique_ptr<TaskExecutor> executor;
 };
 
 static constexpr idx_t MAPPED_FILE_MIN_BYTES = idx_t(1) << 21;
@@ -43,27 +85,30 @@ static constexpr idx_t MAPPED_FILE_MIN_BYTES = idx_t(1) << 21;
 unique_ptr<MemoryMappedFile> MapForReading(ClientContext &context, const string &path, bool on_disk, idx_t size,
                                            idx_t tail);
 
-class WholeFile : public RowBuffer {
+class MemoryRowSource : public RowSource {
 public:
-	static shared_ptr<WholeFile> Read(ClientContext &context, FileHandle &handle);
+	MemoryRowSource(shared_ptr<RowBuffer> buffer, const char *data, idx_t size);
 
-	const char *data = nullptr;
-	idx_t size = 0;
+	idx_t Read(char *data, idx_t count, idx_t offset) const override;
+	optional_idx End() const override {
+		return size;
+	}
+	RowMemory Memory() const override {
+		return {buffer, data};
+	}
 
 private:
-	static constexpr idx_t STREAM_READ_BYTES = idx_t(1) << 16;
-
-	void ReadStream(ClientContext &context, FileHandle &handle);
-
-	unique_ptr<MemoryMappedFile> mapping;
-	AllocatedData owned;
+	shared_ptr<RowBuffer> buffer;
+	const char *data;
+	idx_t size;
 };
 
 class MappedRowSource : public RowSource {
 public:
-	static shared_ptr<MappedRowSource> Open(ClientContext &context, CSVFileHandle &handle, const string &path);
+	static shared_ptr<MappedRowSource> Open(ClientContext &context, FileHandle &handle, const string &path, idx_t size);
 
-	explicit MappedRowSource(shared_ptr<MemoryMappedFile> mapping, optional_ptr<CSVFileHandle> handle = nullptr);
+	explicit MappedRowSource(shared_ptr<MemoryMappedFile> mapping, QueryContext context = QueryContext(),
+	                         optional_ptr<FileHandle> handle = nullptr);
 
 	idx_t Read(char *data, idx_t count, idx_t offset) const override;
 	optional_idx End() const override {
@@ -75,13 +120,17 @@ public:
 	void Want(idx_t begin, idx_t end) override;
 	void ReadInPlace(idx_t begin, idx_t end) override;
 	void Done(idx_t begin, idx_t end) override;
+	const shared_ptr<MemoryMappedFile> &Mapping() const {
+		return mapping;
+	}
 
 private:
 	void Fetch(idx_t begin, idx_t end) const;
 	void Report(idx_t begin, idx_t end) const;
 
 	shared_ptr<MemoryMappedFile> mapping;
-	optional_ptr<CSVFileHandle> handle;
+	QueryContext context;
+	mutable optional_ptr<FileHandle> handle;
 	shared_ptr<RowBuffer> buffer;
 	const char *data;
 	idx_t size;
@@ -89,16 +138,18 @@ private:
 	mutable atomic<idx_t> reported_to {0};
 };
 
+idx_t ReadFileToEnd(ClientContext &context, FileHandle &handle, const string &path, Allocator &allocator,
+                    AllocatedData &data, idx_t padding, idx_t max_size = NumericLimits<idx_t>::Maximum());
+shared_ptr<RowSource> ReadWholeFile(ClientContext &context, FileHandle &handle, const string &path);
+
 class PiecedRowSource : public RowSource {
 public:
-	static constexpr idx_t PREFETCH_BYTES = idx_t(1) << 22;
-
 	static shared_ptr<PiecedRowSource> Open(ClientContext &context, const string &path,
 	                                        const FileCompressionType &compression, bool on_disk, idx_t size);
 	PiecedRowSource(shared_ptr<MemoryMappedFile> mapping, CompressedFileSystem &compressed, vector<PieceSpan> pieces);
 
 	idx_t Read(char *data, idx_t count, idx_t offset) const override;
-	unique_ptr<RowSourceCursor> Cursor() const override;
+	unique_ptr<RowSourceCursor> Cursor() override;
 	idx_t PieceStart(idx_t offset) const override;
 	optional_idx End() const override {
 		return size;
@@ -112,16 +163,12 @@ public:
 private:
 	friend class PiecedRowCursor;
 
-	unique_ptr<PieceDecompressor> Take() const;
-	void Give(unique_ptr<PieceDecompressor> decompressor) const;
-
 	shared_ptr<MemoryMappedFile> mapping;
 	CompressedFileSystem &compressed;
 	vector<PieceSpan> pieces;
 	const_data_ptr_t data;
 	idx_t size;
-	mutable mutex lock;
-	mutable vector<unique_ptr<PieceDecompressor>> idle;
+	mutable BlockCodecPool<PieceDecompressor> decompressors;
 };
 
 class RowInput {
@@ -149,6 +196,9 @@ public:
 		if (mapped) {
 			return *mapped;
 		}
+		if (remote) {
+			return *remote;
+		}
 		return *file;
 	}
 	void ReadInOrder() {
@@ -161,6 +211,7 @@ public:
 	shared_ptr<RowSource> host_stream;
 	shared_ptr<PiecedRowSource> pieced;
 	shared_ptr<MappedRowSource> mapped;
+	shared_ptr<RemoteRowSource> remote;
 	unique_ptr<FileRowSource> file;
 	bool stream;
 	idx_t size;

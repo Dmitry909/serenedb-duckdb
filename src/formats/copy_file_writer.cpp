@@ -29,27 +29,107 @@ private:
 };
 
 unique_ptr<AsyncFileWriter> OpenCopyFile(ClientContext &context, FileSystem &fs, const string &path,
-                                         const FileCompressionType &compression) {
+                                         const FileCompressionType &compression, bool async_local_writes) {
 	auto flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW | compression;
 	if (!FileSystem::IsRemoteFile(path) && !fs.FileExists(path) && !fs.IsPipe(path)) {
 		flags |= FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE;
 	}
-	return make_uniq<AsyncFileWriter>(QueryContext(context), fs, path, flags, true);
+	return make_uniq<AsyncFileWriter>(QueryContext(context), fs, path, flags, !async_local_writes);
+}
+
+void GetWrittenStatistics(ClientContext &, FunctionData &, GlobalFunctionData &gstate,
+                          CopyFunctionFileStatistics &statistics) {
+	gstate.Cast<CopyFileGlobalState>().SetWrittenStatistics(statistics);
+}
+
+idx_t FileSizeBytes(GlobalFunctionData &gstate) {
+	return gstate.Cast<CopyFileGlobalState>().File().FileSize();
 }
 
 } // namespace
 
+void SetCopyFileCallbacks(CopyFunction &function) {
+	function.copy_to_get_written_statistics = GetWrittenStatistics;
+	function.file_size_bytes = FileSizeBytes;
+}
+
+CopyFileWriter::Batch::Batch(CopyFileWriter &writer_p) : writer(writer_p), guard(writer_p.lock) {
+	writer.AwaitIdle();
+	if (!writer.pieced) {
+		file_batch = make_uniq<AsyncFileWriter::BatchGuard>(writer.file->StartBatch());
+	}
+}
+
+CopyFileWriter::Batch::~Batch() {
+	if (file_batch) {
+		file_batch->Abandon();
+	}
+}
+
+void CopyFileWriter::Batch::Fail() {
+	writer.error = std::current_exception();
+	file_batch->Abandon();
+	file_batch.reset();
+	std::rethrow_exception(writer.error);
+}
+
+void CopyFileWriter::Batch::Overflow(const_data_ptr_t buffer, idx_t write_size) {
+	if (writer.pieced) {
+		writer.EnqueueBytes(buffer, write_size);
+		return;
+	}
+	try {
+		writer.file->WriteData(buffer, write_size);
+	} catch (...) {
+		Fail();
+	}
+	writer.written += write_size;
+}
+
+void CopyFileWriter::Batch::WriteData(unique_ptr<AsyncWritePayload> payload) {
+	if (writer.pieced) {
+		writer.EnqueueBytes(payload->Ptr(), payload->Size());
+		return;
+	}
+	const auto size = payload->Size();
+	try {
+		writer.file->WriteData(std::move(payload));
+	} catch (...) {
+		Fail();
+	}
+	writer.written += size;
+}
+
+void CopyFileWriter::Batch::Finish() {
+	if (writer.pieced) {
+		writer.Drain(guard);
+		return;
+	}
+	try {
+		file_batch->Finish();
+	} catch (...) {
+		Fail();
+	}
+	file_batch.reset();
+}
+
 CopyFileWriter::CopyFileWriter(ClientContext &context, const string &path, const FileCompressionType &compression,
-                               string separator_p)
-    : CopyFileWriter(context, FileSystem::GetFileSystem(context), path, compression, std::move(separator_p)) {
+                               string separator_p, optional<int64_t> level, bool async_local_writes)
+    : CopyFileWriter(context, FileSystem::GetFileSystem(context), path, compression, std::move(separator_p), level,
+                     async_local_writes) {
 }
 
 CopyFileWriter::CopyFileWriter(ClientContext &context, FileSystem &fs, const string &path,
-                               const FileCompressionType &compression, string separator_p)
-    : pieced(CreatePiecedFile(fs, compression, path)),
+                               const FileCompressionType &compression, string separator_p, optional<int64_t> level,
+                               bool async_local_writes)
+    : pieced(CreatePiecedFile(fs, compression, path, level)),
       stream_compressed(!pieced && compression != FileCompressionType::UNCOMPRESSED),
       separator(std::move(separator_p)) {
-	file = OpenCopyFile(context, fs, path, pieced ? FileCompressionType::UNCOMPRESSED : compression);
+	if (level && !pieced) {
+		throw InvalidInputException("COMPRESSION_LEVEL needs a gzip or zstd compressed file: %s", path);
+	}
+	file =
+	    OpenCopyFile(context, fs, path, pieced ? FileCompressionType::UNCOMPRESSED : compression, async_local_writes);
 	if (pieced) {
 		compressor = pieced->CreateCompressor();
 		const auto head = pieced->Head();
@@ -106,17 +186,52 @@ void CopyFileWriter::WriteRows(const_data_ptr_t data, idx_t size) {
 	Write(guard, data, size);
 }
 
-idx_t CopyFileWriter::FileSize() {
-	unique_lock<mutex> guard(lock);
-	if (!stream_compressed) {
-		return written;
+void CopyFileWriter::WriteRows(const_data_ptr_t data, idx_t size, unique_ptr<PieceCompressor> &rows_compressor) {
+	if (!pieced) {
+		WriteRows(data, size);
+		return;
 	}
+	const std::span<const data_t> rows(data, size);
+	WriteRows(Compress({&rows, 1}, rows_compressor));
+}
+
+idx_t CopyFileWriter::FileSize() {
+	if (!stream_compressed) {
+		return written.load(std::memory_order_relaxed);
+	}
+	unique_lock<mutex> guard(lock);
 	const auto idle = [&]() {
 		return !writing;
 	};
 	lock.Await(absl::Condition(&idle));
 	Drain(guard);
 	return file->GetPhysicalFileSize();
+}
+
+bool CopyFileWriter::OverwritesInPlace() {
+	lock_guard<mutex> guard(lock);
+	return !pieced && !stream_compressed && file->OverwritesInPlace();
+}
+
+void CopyFileWriter::Overwrite(const_data_ptr_t data, idx_t size, idx_t offset) {
+	lock_guard<mutex> guard(lock);
+	AwaitIdle();
+	try {
+		file->Overwrite(data, size, offset);
+	} catch (...) {
+		error = std::current_exception();
+		throw;
+	}
+}
+
+void CopyFileWriter::AwaitIdle() {
+	const auto idle = [&]() {
+		return !writing;
+	};
+	lock.Await(absl::Condition(&idle));
+	if (error) {
+		std::rethrow_exception(error);
+	}
 }
 
 idx_t CopyFileWriter::Close() {
@@ -131,6 +246,10 @@ idx_t CopyFileWriter::Close() {
 	}
 	Drain(guard);
 	file->Close();
+	if (written_stats) {
+		written_stats->file_size_bytes = written;
+		written_stats->row_count = rows;
+	}
 	return written;
 }
 

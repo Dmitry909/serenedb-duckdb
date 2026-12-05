@@ -1,4 +1,5 @@
 #include "parquet_writer.hpp"
+#include "parquet_codecs.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -373,10 +374,10 @@ void ParquetWriter::SetSchemaProperties(const LogicalType &duckdb_type, duckdb_p
 
 uint32_t ParquetWriter::WriteData(const const_data_ptr_t buffer, const uint32_t buffer_size) {
 	if (options.encryption_config) {
-		return ParquetCrypto::WriteData(*writer, buffer, buffer_size, options.encryption_config->GetFooterKey(),
+		return ParquetCrypto::WriteData(*batch, buffer, buffer_size, options.encryption_config->GetFooterKey(),
 		                                *encryption_util);
 	}
-	writer->WriteData(buffer, buffer_size);
+	batch->WriteData(buffer, buffer_size);
 	return buffer_size;
 }
 
@@ -404,7 +405,7 @@ unique_ptr<AsyncWriteBuffer> ParquetWriter::PrepareEncrypted(const_data_ptr_t da
 
 uint32_t ParquetWriter::WriteData(unique_ptr<AsyncWriteBuffer> buffer) {
 	auto buffer_size = NumericCast<uint32_t>(buffer->Size());
-	writer->WriteData(std::move(buffer));
+	batch->WriteData(std::move(buffer));
 	return buffer_size;
 }
 
@@ -489,20 +490,25 @@ ColumnDataCollection &ParquetWriteTransformData::ApplyTransform(ColumnDataCollec
 
 ParquetWriter::ParquetWriter(ClientContext &context, FileSystem &fs, ParquetWriterOptions &&options_p,
                              const vector<pair<string, string>> &kv_metadata)
-    : context(context), options(std::move(options_p)), arena(BufferAllocator::Get(context)) {
+    : context(context), options(std::move(options_p)),
+      arena(make_shared_ptr<ArenaAllocator>(BufferAllocator::Get(context))) {
+	BlockCodec block_codec;
+	if (TryGetParquetBlockCodec(options.codec, block_codec)) {
+		compressors = make_uniq<BlockCompressorPool>(block_codec, NumericCast<int>(options.compression_level));
+	}
 	// initialize the file writer
-	writer = make_uniq<AsyncFileWriter>(context, fs, options.file_name.c_str(), options.open_flags);
-
+	file = make_uniq<CopyFileWriter>(context, fs, options.file_name, FileCompressionType::UNCOMPRESSED, string(),
+	                                 nullopt, true);
 	if (options.encryption_config) {
 		// Get the encryption util
 		encryption_util = context.db->GetEncryptionUtil(false);
 		// encrypted parquet files start with the string "PARE"
-		writer->WriteData(const_data_ptr_cast("PARE"), 4);
+		file->WriteFrame(const_data_ptr_cast("PARE"), 4);
 		// we only support this one for now, not "AES_GCM_CTR_V1"
 		file_meta_data.encryption_algorithm.__isset.AES_GCM_V1 = true;
 	} else {
 		// parquet files start with the string "PAR1"
-		writer->WriteData(const_data_ptr_cast("PAR1"), 4);
+		file->WriteFrame(const_data_ptr_cast("PAR1"), 4);
 	}
 
 	file_meta_data.num_rows = 0;
@@ -707,6 +713,7 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 		lock_guard<mutex> glock(lock);
 		result.layout = ExportPreparedLayout();
 	}
+	result.arena = arena;
 
 	auto &states = result.states;
 	D_ASSERT(buffer.ColumnCount() == column_writers.size());
@@ -803,26 +810,29 @@ static void ValidateColumnOffsets(const string &filename, idx_t file_length, con
 }
 
 void ParquetWriter::FlushRowGroup(PreparedRowGroup &prepared) {
-	auto batch_guard = writer->StartBatch();
-	{
+	batch = make_uniq<CopyFileWriter::Batch>(*file);
+	try {
 		lock_guard<mutex> glock(lock);
 		auto &row_group = prepared.row_group;
 		auto &states = prepared.states;
 		if (states.empty()) {
 			throw InternalException("Attempting to flush a row group with no rows");
 		}
+		if (prepared.arena != arena) {
+			flushed_arenas.push_back(prepared.arena);
+		}
 		InitializeSchemaFromPreparedRowGroup(prepared);
 		VerifyPreparedRowGroup(prepared);
-		row_group.file_offset = NumericCast<int64_t>(writer->GetTotalWritten());
+		row_group.file_offset = NumericCast<int64_t>(batch->GetTotalWritten());
 		for (idx_t col_idx = 0; col_idx < states.size(); col_idx++) {
 			const auto &col_writer = column_writers[col_idx];
 			auto write_state = std::move(states[col_idx]);
 			col_writer->FinalizeWrite(*write_state);
 		}
 		// let's make sure all offsets are ay-okay
-		ValidateColumnOffsets(options.file_name, writer->GetTotalWritten(), row_group);
+		ValidateColumnOffsets(options.file_name, batch->GetTotalWritten(), row_group);
 
-		row_group.total_compressed_size = NumericCast<int64_t>(writer->GetTotalWritten()) - row_group.file_offset;
+		row_group.total_compressed_size = NumericCast<int64_t>(batch->GetTotalWritten()) - row_group.file_offset;
 		row_group.__isset.total_compressed_size = true;
 
 		if (options.encryption_config) {
@@ -837,8 +847,13 @@ void ParquetWriter::FlushRowGroup(PreparedRowGroup &prepared) {
 		// append the row group to the file metadata
 		row_groups.push_back(row_group);
 		file_meta_data.num_rows += row_group.num_rows;
+		file->AddRows(NumericCast<idx_t>(row_group.num_rows));
+		batch->Finish();
+	} catch (...) {
+		batch.reset();
+		throw;
 	}
-	batch_guard.Finish();
+	batch.reset();
 }
 
 void ParquetWriter::Flush(ColumnDataCollection &buffer, unique_ptr<ParquetWriteTransformData> &transform_data) {
@@ -1186,7 +1201,7 @@ static void GetStatsUnifier(const ColumnWriter &column_writer, ParquetStatsAccum
 }
 
 void ParquetWriter::FlushNestedColumnStats(idx_t schema_idx, idx_t null_count, idx_t num_values) {
-	if (!written_stats) {
+	if (!stats_accumulator) {
 		return;
 	}
 	auto entry = stats_accumulator->nested_stats.find(schema_idx);
@@ -1198,7 +1213,7 @@ void ParquetWriter::FlushNestedColumnStats(idx_t schema_idx, idx_t null_count, i
 
 void ParquetWriter::FlushColumnStats(idx_t col_idx, duckdb_parquet::ColumnChunk &column,
                                      optional_ptr<ColumnWriterStatistics> writer_stats) {
-	if (!written_stats) {
+	if (!stats_accumulator) {
 		return;
 	}
 
@@ -1243,15 +1258,13 @@ void ParquetWriter::FlushColumnStats(idx_t col_idx, duckdb_parquet::ColumnChunk 
 	}
 }
 
-void ParquetWriter::GatherWrittenStatistics() {
-	written_stats->row_count = file_meta_data.num_rows;
-
+void ParquetWriter::GatherWrittenStatistics(CopyFunctionFileStatistics &written_stats) {
 	for (auto &entry : stats_accumulator->nested_stats) {
 		auto &stats = entry.second;
 		case_insensitive_map_t<Value> column_stats;
 		column_stats["null_count"] = Value::UBIGINT(stats.null_count);
 		column_stats["num_values"] = Value::UBIGINT(stats.num_values);
-		written_stats->column_statistics.emplace(stats.column_name, std::move(column_stats));
+		written_stats.column_statistics.emplace(stats.column_name, std::move(column_stats));
 	}
 
 	// finalize the min/max values and write to column stats
@@ -1311,7 +1324,7 @@ void ParquetWriter::GatherWrittenStatistics() {
 				column_stats["geo_types"] = Value::LIST(type_strings);
 			}
 		}
-		written_stats->column_statistics.emplace(stats_unifier->column_name, std::move(column_stats));
+		written_stats.column_statistics.emplace(stats_unifier->column_name, std::move(column_stats));
 	}
 }
 
@@ -1353,7 +1366,7 @@ void ParquetWriter::InitializeColumnOrders(idx_t unique_columns) {
 }
 
 void ParquetWriter::InitializeStatsUnifiers() {
-	if (!written_stats || !stats_accumulator->stats_unifiers.empty()) {
+	if (!stats_accumulator || !stats_accumulator->stats_unifiers.empty()) {
 		return;
 	}
 	for (auto &column_writer : column_writers) {
@@ -1386,7 +1399,20 @@ void ParquetWriter::InitializeSchemaFromPreparedRowGroup(const PreparedRowGroup 
 
 void ParquetWriter::Finalize() {
 	InitializeSchemaElements();
+	batch = make_uniq<CopyFileWriter::Batch>(*file);
+	try {
+		WriteFooter();
+		batch->Finish();
+	} catch (...) {
+		batch.reset();
+		throw;
+	}
+	batch.reset();
+	file->Close();
+	file.reset();
+}
 
+void ParquetWriter::WriteFooter() {
 	// dump the bloom filters right before footer, not if stuff is encrypted
 
 	for (auto &bloom_filter_entry : bloom_filters) {
@@ -1403,7 +1429,7 @@ void ParquetWriter::Finalize() {
 		auto &column_chunk = row_groups[bloom_filter_entry.row_group_idx].columns[bloom_filter_entry.column_idx];
 
 		column_chunk.meta_data.__isset.bloom_filter_offset = true;
-		column_chunk.meta_data.bloom_filter_offset = NumericCast<int64_t>(writer->GetTotalWritten());
+		column_chunk.meta_data.bloom_filter_offset = NumericCast<int64_t>(batch->GetTotalWritten());
 
 		auto bloom_filter_header_size = Write(filter_header);
 		// write actual data
@@ -1414,7 +1440,7 @@ void ParquetWriter::Finalize() {
 		    NumericCast<int32_t>(bloom_filter_header_size + bloom_filter_bytes->len);
 	}
 
-	const auto metadata_start_offset = writer->GetTotalWritten();
+	const auto metadata_start_offset = batch->GetTotalWritten();
 	if (options.encryption_config) {
 		// Crypto metadata is written unencrypted
 		FileCryptoMetaData crypto_metadata;
@@ -1423,7 +1449,7 @@ void ParquetWriter::Finalize() {
 		alg.__set_AES_GCM_V1(aes_gcm_v1);
 		crypto_metadata.__set_encryption_algorithm(alg);
 		const auto bytes = ThriftSerialize(crypto_metadata);
-		writer->WriteData(const_data_ptr_cast(bytes.data()), bytes.size());
+		batch->WriteData(const_data_ptr_cast(bytes.data()), bytes.size());
 	}
 
 	// Add geoparquet metadata to the file metadata
@@ -1442,27 +1468,22 @@ void ParquetWriter::Finalize() {
 
 	Write(file_meta_data);
 
-	auto footer_size = NumericCast<uint32_t>(writer->GetTotalWritten() - metadata_start_offset);
-	writer->Write<uint32_t>(footer_size);
+	auto footer_size = NumericCast<uint32_t>(batch->GetTotalWritten() - metadata_start_offset);
+	batch->Write<uint32_t>(footer_size);
 
 	if (options.encryption_config) {
 		// encrypted parquet files also end with the string "PARE"
-		writer->WriteData(const_data_ptr_cast("PARE"), 4);
+		batch->WriteData(const_data_ptr_cast("PARE"), 4);
 	} else {
 		// parquet files also end with the string "PAR1"
-		writer->WriteData(const_data_ptr_cast("PAR1"), 4);
+		batch->WriteData(const_data_ptr_cast("PAR1"), 4);
 	}
-	if (written_stats) {
+	if (auto written_stats = file->WrittenStatistics()) {
 		// gather written statistics from the metadata
-		GatherWrittenStatistics();
-		written_stats->file_size_bytes = writer->GetTotalWritten();
+		GatherWrittenStatistics(*written_stats);
 		written_stats->footer_size_bytes = Value::UBIGINT(footer_size);
 		written_stats->extra_info["row_group_count"] = Value::UBIGINT(NumberOfRowGroups());
 	}
-
-	// flush to disk
-	writer->Close();
-	writer.reset();
 }
 
 GeoParquetFileMetadata &ParquetWriter::GetGeoParquetData() {
@@ -1483,12 +1504,20 @@ void ParquetWriter::BufferBloomFilter(idx_t col_idx, unique_ptr<ParquetBloomFilt
 	bloom_filters.push_back(std::move(new_entry));
 }
 
-void ParquetWriter::SetWrittenStatistics(CopyFunctionFileStatistics &written_stats_p) {
-	written_stats = written_stats_p;
+void ParquetWriter::SetWrittenStatistics(CopyFunctionFileStatistics &written_stats) {
+	file->SetWrittenStatistics(written_stats);
 	stats_accumulator = make_uniq<ParquetStatsAccumulator>();
 	//! NOTE: the actual accumulators for the writers are created after FinalizeSchema() is called
 }
 
 ParquetWriteGlobalState::ParquetWriteGlobalState() = default;
+
+CopyFileWriter &ParquetWriteGlobalState::File() {
+	return writer->File();
+}
+
+void ParquetWriteGlobalState::SetWrittenStatistics(CopyFunctionFileStatistics &statistics) {
+	writer->SetWrittenStatistics(statistics);
+}
 
 } // namespace duckdb

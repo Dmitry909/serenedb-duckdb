@@ -1,4 +1,5 @@
 #include "markdown_copy.hpp"
+#include "markdown_utils.hpp"
 #include "md_block_vocabulary.hpp"
 #include "md_block_functions.hpp"
 #include "markdown_types.hpp"
@@ -9,6 +10,7 @@
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/formats/copy_options.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 
@@ -25,16 +27,9 @@ void MarkdownCopyFunction::Register(ExtensionLoader &loader) {
 	func.extension = "md";
 
 	func.copy_to_bind = Bind;
-	func.copy_to_initialize_global = InitializeGlobal;
-	func.copy_to_initialize_local = InitializeLocal;
-	func.copy_to_sink = Sink;
-	func.copy_to_combine = Combine;
-	func.copy_to_finalize = Finalize;
 	func.copy_options = CopyOptions;
+	SetCopyRowsCallbacks(func);
 	func.execution_mode = ExecutionMode;
-	func.prepare_batch = PrepareBatch;
-	func.flush_batch = FlushBatch;
-	func.parallel_sink = true;
 
 	loader.RegisterFunction(func);
 }
@@ -88,6 +83,9 @@ unique_ptr<FunctionData> MarkdownCopyFunction::Bind(ClientContext &context, Copy
 		result->column_names.push_back(name.GetIdentifierName());
 	}
 	result->column_types = sql_types;
+	auto compression = ParseCompressionOptions(options);
+	result->compression = std::move(compression.file);
+	result->compression_level = compression.level;
 
 	// Parse options
 	for (auto &option : options) {
@@ -108,16 +106,12 @@ unique_ptr<FunctionData> MarkdownCopyFunction::Bind(ClientContext &context, Copy
 			}
 		} else if (loption == "null_value") {
 			result->null_value = StringValue::Get(value[0]);
-		} else if (loption == "compression") {
-			result->compression = FileCompressionType(StringValue::Get(value[0]));
-		} else if (loption == "compression_level") {
-			result->compression_level = value[0].GetValue<int64_t>();
 		} else if (loption == "header") {
-			result->header = BooleanValue::Get(value[0]);
+			result->header = CopyOptionBool(value, option.first);
 		} else if (loption == "escape_pipes") {
-			result->escape_pipes = BooleanValue::Get(value[0]);
+			result->escape_pipes = CopyOptionBool(value, option.first);
 		} else if (loption == "escape_newlines") {
-			result->escape_newlines = BooleanValue::Get(value[0]);
+			result->escape_newlines = CopyOptionBool(value, option.first);
 		} else if (loption == "frontmatter") {
 			result->frontmatter = StringValue::Get(value[0]);
 		} else if (loption == "content_column") {
@@ -148,18 +142,16 @@ unique_ptr<FunctionData> MarkdownCopyFunction::Bind(ClientContext &context, Copy
 		}
 	}
 
+	const auto find_column = [&](const string &column) {
+		const auto found = FindCopyColumn(names, column);
+		return found.IsValid() ? found.GetIndex() : DConstants::INVALID_INDEX;
+	};
+
 	// For document mode, resolve column indices
 	if (result->markdown_mode == WriteMarkdownBindData::MarkdownMode::DOCUMENT) {
-		for (idx_t i = 0; i < names.size(); i++) {
-			auto lower_name = StringUtil::Lower(names[i].GetIdentifierName());
-			if (lower_name == StringUtil::Lower(result->level_column)) {
-				result->level_col_idx = i;
-			} else if (lower_name == StringUtil::Lower(result->title_column)) {
-				result->title_col_idx = i;
-			} else if (lower_name == StringUtil::Lower(result->content_column)) {
-				result->content_col_idx = i;
-			}
-		}
+		result->level_col_idx = find_column(result->level_column);
+		result->title_col_idx = find_column(result->title_column);
+		result->content_col_idx = find_column(result->content_column);
 
 		// Validate required columns for document mode
 		if (result->level_col_idx == DConstants::INVALID_INDEX) {
@@ -173,22 +165,12 @@ unique_ptr<FunctionData> MarkdownCopyFunction::Bind(ClientContext &context, Copy
 
 	// For blocks mode, resolve column indices (uses md_block naming)
 	if (result->markdown_mode == WriteMarkdownBindData::MarkdownMode::BLOCKS) {
-		for (idx_t i = 0; i < names.size(); i++) {
-			auto lower_name = StringUtil::Lower(names[i].GetIdentifierName());
-			if (lower_name == StringUtil::Lower(result->kind_column)) {
-				result->kind_col_idx = i;
-			} else if (lower_name == StringUtil::Lower(result->element_type_column)) {
-				result->element_type_col_idx = i;
-			} else if (lower_name == StringUtil::Lower(result->content_column)) {
-				result->content_col_idx = i;
-			} else if (lower_name == StringUtil::Lower(result->level_column)) {
-				result->level_col_idx = i;
-			} else if (lower_name == StringUtil::Lower(result->encoding_column)) {
-				result->encoding_col_idx = i;
-			} else if (lower_name == StringUtil::Lower(result->attributes_column)) {
-				result->attributes_col_idx = i;
-			}
-		}
+		result->kind_col_idx = find_column(result->kind_column);
+		result->element_type_col_idx = find_column(result->element_type_column);
+		result->content_col_idx = find_column(result->content_column);
+		result->level_col_idx = find_column(result->level_column);
+		result->encoding_col_idx = find_column(result->encoding_column);
+		result->attributes_col_idx = find_column(result->attributes_column);
 
 		// Validate required columns for blocks mode
 		if (result->element_type_col_idx == DConstants::INVALID_INDEX) {
@@ -207,185 +189,138 @@ unique_ptr<FunctionData> MarkdownCopyFunction::Bind(ClientContext &context, Copy
 // Initialize Global
 //===--------------------------------------------------------------------===//
 
-unique_ptr<GlobalFunctionData> MarkdownCopyFunction::InitializeGlobal(ClientContext &context, FunctionData &bind_data_p,
-                                                                      const string &file_path) {
-	auto &bind_data = bind_data_p.Cast<WriteMarkdownBindData>();
-	auto result = make_uniq<WriteMarkdownGlobalState>(context, file_path, bind_data);
+void WriteMarkdownBindData::WriteHeader(ClientContext &, message::Buffer &out) const {
 	string head;
-	if (bind_data.markdown_mode == WriteMarkdownBindData::MarkdownMode::TABLE) {
-		if (bind_data.header) {
-			head = RenderTableHeader(bind_data) + RenderTableSeparator(bind_data);
+	if (markdown_mode == MarkdownMode::TABLE) {
+		if (header) {
+			head = MarkdownCopyFunction::RenderTableHeader(*this);
 		}
-	} else if (!bind_data.frontmatter.empty()) {
-		head = RenderFrontmatter(bind_data);
+	} else if (!frontmatter.empty()) {
+		head = MarkdownCopyFunction::RenderFrontmatter(*this);
 	}
-	result->file.WriteFrame(const_data_ptr_cast(head.data()), head.size());
-	return std::move(result);
+	if (!head.empty()) {
+		message::Writer writer(out);
+		writer.Write(head);
+		writer.Commit(false);
+	}
 }
 
 //===--------------------------------------------------------------------===//
 // Initialize Local
 //===--------------------------------------------------------------------===//
 
-static constexpr idx_t WRITE_BUFFER_BYTES = idx_t(4) << 20;
-static constexpr idx_t MAX_ESCAPED_BYTE = 4;
-
-static inline char *CopyCell(char *out, std::string_view value) {
-	memcpy(out, value.data(), value.size());
-	return out + value.size();
-}
-
-static char *WriteEscapedCell(char *out, std::string_view value, const WriteMarkdownBindData &bind_data) {
-	for (const char c : value) {
-		if (c == '|' && bind_data.escape_pipes) {
-			*out++ = '\\';
-			*out++ = '|';
-		} else if (c == '\n' && bind_data.escape_newlines) {
-			memcpy(out, "<br>", MAX_ESCAPED_BYTE);
-			out += MAX_ESCAPED_BYTE;
-		} else if (c != '\r' || !bind_data.escape_newlines) {
-			*out++ = c;
-		}
-	}
-	return out;
-}
-
-static MarkdownCellColumn Direct(MarkdownCellFormat format, idx_t max_length) {
-	MarkdownCellColumn column;
-	column.format = format;
-	column.check = false;
-	column.max_length = max_length;
-	return column;
-}
-
-static MarkdownCellColumn CellColumn(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::BOOLEAN:
-		return Direct(MarkdownCellFormat::BOOLEAN, 5);
-	case LogicalTypeId::TINYINT:
-		return Direct(MarkdownCellFormat::INT8, 4);
-	case LogicalTypeId::SMALLINT:
-		return Direct(MarkdownCellFormat::INT16, 6);
-	case LogicalTypeId::INTEGER:
-		return Direct(MarkdownCellFormat::INT32, 11);
-	case LogicalTypeId::BIGINT:
-		return Direct(MarkdownCellFormat::INT64, 20);
-	case LogicalTypeId::UTINYINT:
-		return Direct(MarkdownCellFormat::UINT8, 3);
-	case LogicalTypeId::USMALLINT:
-		return Direct(MarkdownCellFormat::UINT16, 5);
-	case LogicalTypeId::UINTEGER:
-		return Direct(MarkdownCellFormat::UINT32, 10);
-	case LogicalTypeId::UBIGINT:
-		return Direct(MarkdownCellFormat::UINT64, 20);
-	case LogicalTypeId::DECIMAL: {
-		auto format = MarkdownCellFormat::DECIMAL128;
-		switch (type.InternalType()) {
-		case PhysicalType::INT16:
-			format = MarkdownCellFormat::DECIMAL16;
-			break;
-		case PhysicalType::INT32:
-			format = MarkdownCellFormat::DECIMAL32;
-			break;
-		case PhysicalType::INT64:
-			format = MarkdownCellFormat::DECIMAL64;
-			break;
-		default:
-			break;
-		}
-		auto column = Direct(format, DecimalType::GetWidth(type) + idx_t(3));
-		column.width = DecimalType::GetWidth(type);
-		column.scale = DecimalType::GetScale(type);
-		return column;
-	}
-	case LogicalTypeId::DATE:
-		return Direct(MarkdownCellFormat::DATE, DateToStringCast::MAX_LENGTH);
-	case LogicalTypeId::TIME:
-		return Direct(MarkdownCellFormat::TIME, TimeToStringCast::MAX_LENGTH);
-	case LogicalTypeId::TIME_NS:
-		return Direct(MarkdownCellFormat::TIME_NS, TimeToStringCast::MAX_LENGTH);
-	case LogicalTypeId::TIMESTAMP:
-		return Direct(MarkdownCellFormat::TIMESTAMP, TimestampToStringCast::MAX_LENGTH);
-	case LogicalTypeId::TIMESTAMP_NS:
-		return Direct(MarkdownCellFormat::TIMESTAMP_NS, TimestampToStringCast::MAX_LENGTH);
-	case LogicalTypeId::INTERVAL:
-		return Direct(MarkdownCellFormat::INTERVAL, IntervalToStringCast::MAX_LENGTH);
-	case LogicalTypeId::UUID:
-		return Direct(MarkdownCellFormat::UUID, UUID::STRING_SIZE);
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UHUGEINT:
-	case LogicalTypeId::FLOAT:
-	case LogicalTypeId::DOUBLE:
-	case LogicalTypeId::TIME_TZ:
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_TZ:
-	case LogicalTypeId::TIMESTAMP_TZ_NS: {
-		MarkdownCellColumn column;
-		column.check = false;
-		return column;
-	}
-	default:
-		return MarkdownCellColumn();
-	}
-}
-
-unique_ptr<WriteMarkdownLocalState> MarkdownCopyFunction::CreateLocalState(const WriteMarkdownBindData &bind_data) {
-	auto result = make_uniq<WriteMarkdownLocalState>();
+static ByteSet CellSpecials(const WriteMarkdownBindData &bind_data) {
+	ByteSet specials;
 	if (bind_data.escape_pipes) {
-		result->cell_specials.Add('|');
+		specials.Add('|');
 	}
 	if (bind_data.escape_newlines) {
-		result->cell_specials.Add('\n');
-		result->cell_specials.Add('\r');
+		specials.Add('\n');
+		specials.Add('\r');
 	}
+	return specials;
+}
+
+struct MarkdownCellEscape {
+	static idx_t Size(std::string_view value, const void *specials) {
+		return markdown_utils::TableCellSize(value, *static_cast<const ByteSet *>(specials));
+	}
+	static constexpr idx_t PLAIN_EXTRA = 0;
+	static char *Write(char *out, std::string_view value, const void *specials) {
+		return markdown_utils::WriteTableCell(out, value, *static_cast<const ByteSet *>(specials));
+	}
+	static char *WritePlain(char *out, std::string_view value) {
+		memcpy(out, value.data(), value.size());
+		return out + value.size();
+	}
+};
+
+void MarkdownCopyFunction::InitializeLocalState(const WriteMarkdownBindData &bind_data,
+                                                WriteMarkdownLocalState &lstate) {
+	auto result = &lstate;
+	result->cell_specials = CellSpecials(bind_data);
+	result->cell_sources.reserve(bind_data.column_types.size());
 	for (const auto &type : bind_data.column_types) {
-		result->cell_columns.push_back(CellColumn(type));
+		result->cell_sources.push_back(ValueTextColumn::Source(type));
 	}
+	const auto columns = bind_data.column_types.size();
+	result->cell_data.resize(columns);
+	result->cell_values.resize(columns);
+	result->cell_texts.resize(columns);
+	result->cell_columns.resize(columns);
 	result->block_type = MarkdownTypes::MdBlockType();
 	const auto &null_value = bind_data.null_value;
-	result->escaped_null.resize_and_overwrite(null_value.size() * MAX_ESCAPED_BYTE, [&](char *data, size_t) {
-		return static_cast<size_t>(WriteEscapedCell(data, null_value, bind_data) - data);
+	const auto null_size = markdown_utils::TableCellSize(null_value, result->cell_specials);
+	result->escaped_null.resize_and_overwrite(null_size, [&](char *out, size_t) {
+		markdown_utils::WriteTableCell(out, null_value, result->cell_specials);
+		return null_size;
 	});
-	return result;
 }
 
-unique_ptr<LocalFunctionData> MarkdownCopyFunction::InitializeLocal(ExecutionContext &context,
-                                                                    FunctionData &bind_data_p) {
-	return CreateLocalState(bind_data_p.Cast<WriteMarkdownBindData>());
-}
+namespace {
 
-//===--------------------------------------------------------------------===//
-// Sink
-//===--------------------------------------------------------------------===//
-
-void MarkdownCopyFunction::Sink(ExecutionContext &context, FunctionData &bind_data_p, GlobalFunctionData &gstate_p,
-                                LocalFunctionData &lstate_p, DataChunk &input) {
-	auto &lstate = lstate_p.Cast<WriteMarkdownLocalState>();
-	RenderChunk(bind_data_p.Cast<WriteMarkdownBindData>(), lstate, input);
-	if (lstate.buffer.size() >= WRITE_BUFFER_BYTES) {
-		WriteBuffer(gstate_p.Cast<WriteMarkdownGlobalState>(), lstate);
+class MarkdownCopyEncoder final : public CopyRowsEncoder {
+public:
+	MarkdownCopyEncoder(ClientContext &context, const WriteMarkdownBindData &bind_data) : bind_data(bind_data) {
+		MarkdownCopyFunction::InitializeLocalState(bind_data, lstate);
+		lstate.zone = TimestampTzZone::ForContext(context);
 	}
+
+	void Encode(DataChunk &chunk, message::Buffer &out) final {
+		MarkdownCopyFunction::RenderChunk(bind_data, lstate, chunk, out);
+	}
+
+	void Finish(message::Buffer &out) final {
+		MarkdownCopyFunction::RenderBlocks(lstate, out);
+	}
+
+private:
+	const WriteMarkdownBindData &bind_data;
+	WriteMarkdownLocalState lstate;
+};
+
+} // namespace
+
+unique_ptr<CopyRowsEncoder> WriteMarkdownBindData::MakeEncoder(ClientContext &context) const {
+	return make_uniq<MarkdownCopyEncoder>(context, *this);
 }
 
 void MarkdownCopyFunction::RenderChunk(const WriteMarkdownBindData &bind_data, WriteMarkdownLocalState &lstate,
-                                       DataChunk &input) {
+                                       DataChunk &input, message::Buffer &out) {
 	if (bind_data.markdown_mode == WriteMarkdownBindData::MarkdownMode::TABLE) {
 		// Table mode: render rows
 		const auto count = input.size();
+		lstate.cell_arena.Reset();
 		vector<Vector> texts;
 		texts.reserve(input.ColumnCount());
-		vector<UnifiedVectorFormat> columns(input.ColumnCount());
+		ValueTextFraming framing;
+		framing.null_text = lstate.escaped_null;
+		framing.zone = lstate.zone.get();
 		for (idx_t col_idx = 0; col_idx < input.ColumnCount(); col_idx++) {
-			if (lstate.cell_columns[col_idx].format != MarkdownCellFormat::TEXT) {
-				input.data[col_idx].ToUnifiedFormat(columns[col_idx]);
+			auto &data = lstate.cell_data[col_idx];
+			const auto source = lstate.cell_sources[col_idx];
+			auto &vector = input.data[col_idx];
+			if (source == ValueTextSource::VALUE) {
+				vector.ToUnifiedFormat(count, data);
+				lstate.cell_columns[col_idx] =
+				    lstate.cell_values[col_idx].Bind<TextForm::DuckDB>(vector.GetType(), data, framing);
 				continue;
 			}
-			texts.emplace_back(LogicalType::VARCHAR);
-			VectorOperations::DefaultCast(input.data[col_idx], texts.back(), count);
-			texts.back().ToUnifiedFormat(columns[col_idx]);
+			if (source == ValueTextSource::STRING) {
+				vector.ToUnifiedFormat(count, data);
+			} else {
+				texts.emplace_back(LogicalType::VARCHAR);
+				VectorOperations::DefaultCast(vector, texts.back(), count);
+				texts.back().ToUnifiedFormat(count, data);
+			}
+			auto &cell = lstate.cell_texts[col_idx];
+			cell.data = &data;
+			cell.context = &lstate.cell_specials;
+			cell.null_text = lstate.escaped_null;
+			cell.arena = &lstate.cell_arena;
+			lstate.cell_columns[col_idx] = BindTextStrings<MarkdownCellEscape>(cell);
 		}
-		AppendTableRows(lstate, columns, count, bind_data);
+		AppendTableRows(lstate, count, out);
 	} else if (bind_data.markdown_mode == WriteMarkdownBindData::MarkdownMode::DOCUMENT) {
 		// Document mode: render sections
 		const auto count = input.size();
@@ -410,6 +345,7 @@ void MarkdownCopyFunction::RenderChunk(const WriteMarkdownBindData &bind_data, W
 			VectorOperations::DefaultCast(input.data[bind_data.content_col_idx], contents, count);
 			contents.ToUnifiedFormat(content_data);
 		}
+		message::Writer writer(out);
 		for (idx_t row_idx = 0; row_idx < count; row_idx++) {
 			int32_t level = 1;
 			if (has_level) {
@@ -418,23 +354,24 @@ void MarkdownCopyFunction::RenderChunk(const WriteMarkdownBindData &bind_data, W
 					level = UnifiedVectorFormat::GetData<int32_t>(level_data)[idx];
 				}
 			}
-			string title;
+			std::string_view title;
 			if (has_title) {
 				const auto idx = title_data.sel->get_index(row_idx);
 				if (title_data.validity.RowIsValid(idx)) {
-					title = UnifiedVectorFormat::GetData<string_t>(title_data)[idx].GetString();
+					title = UnifiedVectorFormat::GetData<string_t>(title_data)[idx].AsView();
 				}
 			}
-			string content;
+			std::string_view content;
 			if (has_content) {
 				const auto idx = content_data.sel->get_index(row_idx);
 				if (content_data.validity.RowIsValid(idx)) {
-					content = UnifiedVectorFormat::GetData<string_t>(content_data)[idx].GetString();
+					content = UnifiedVectorFormat::GetData<string_t>(content_data)[idx].AsView();
 				}
 			}
 
-			lstate.buffer += RenderSection(level, title, content, bind_data);
+			WriteSection(writer, level, title, content, bind_data);
 		}
+		writer.Commit(false);
 	} else {
 		const auto count = input.size();
 		const auto &block_type = lstate.block_type;
@@ -463,35 +400,60 @@ void MarkdownCopyFunction::RenderChunk(const WriteMarkdownBindData &bind_data, W
 		load(bind_data.content_col_idx, contents, content_data);
 		const bool has_level = load(bind_data.level_col_idx, levels, level_data);
 		const bool has_encoding = load(bind_data.encoding_col_idx, encodings, encoding_data);
-		UnifiedVectorFormat attribute_data;
-		const bool has_attributes = load(bind_data.attributes_col_idx, attributes, attribute_data);
-		const auto text = [](bool present, const UnifiedVectorFormat &data, idx_t row_idx, const char *absent) {
+		RecursiveUnifiedVectorFormat attribute_data;
+		const bool has_attributes = bind_data.attributes_col_idx != DConstants::INVALID_INDEX;
+		if (has_attributes) {
+			VectorOperations::DefaultCast(input.data[bind_data.attributes_col_idx], attributes, count);
+			Vector::RecursiveToUnifiedFormat(attributes, attribute_data);
+		}
+		auto &arena = lstate.block_arena;
+		const auto own = [&](std::string_view text) {
+			if (text.empty()) {
+				return std::string_view();
+			}
+			auto data = char_ptr_cast(arena.Allocate(text.size()));
+			memcpy(data, text.data(), text.size());
+			return std::string_view(data, text.size());
+		};
+		const auto text = [&](bool present, const UnifiedVectorFormat &data, idx_t row_idx, const char *absent) {
 			if (present) {
 				const auto idx = data.sel->get_index(row_idx);
 				if (data.validity.RowIsValid(idx)) {
-					return Value(UnifiedVectorFormat::GetData<string_t>(data)[idx].GetString());
+					const auto &value = UnifiedVectorFormat::GetData<string_t>(data)[idx];
+					return own(std::string_view(value.GetData(), value.GetSize()));
 				}
 			}
-			return Value(absent);
+			return std::string_view(absent);
 		};
+		vector<std::pair<std::string_view, std::string_view>> row_attributes;
 		for (idx_t row_idx = 0; row_idx < count; row_idx++) {
-			vector<Value> fields;
-			fields.reserve(Vocab::ELEMENT_ORDER_IDX + 1);
-			fields.push_back(text(has_kind, kind_data, row_idx, "block"));
-			fields.push_back(text(true, element_type_data, row_idx, ""));
-			fields.push_back(text(true, content_data, row_idx, ""));
-			Value level(LogicalType::INTEGER);
+			MdBlockView block;
+			block.valid = true;
+			block.kind = text(has_kind, kind_data, row_idx, Vocab::KIND_BLOCK);
+			block.element_type = text(true, element_type_data, row_idx, "");
+			block.content = text(true, content_data, row_idx, "");
 			if (has_level) {
 				const auto level_idx = level_data.sel->get_index(row_idx);
 				if (level_data.validity.RowIsValid(level_idx)) {
-					level = Value::INTEGER(UnifiedVectorFormat::GetData<int32_t>(level_data)[level_idx]);
+					block.level = UnifiedVectorFormat::GetData<int32_t>(level_data)[level_idx];
+					block.has_level = true;
 				}
 			}
-			fields.push_back(std::move(level));
-			fields.push_back(text(has_encoding, encoding_data, row_idx, Vocab::ENCODING_TEXT));
-			fields.push_back(has_attributes ? attributes.GetValue(row_idx) : Value(attributes_type));
-			fields.push_back(Value(LogicalType::INTEGER));
-			lstate.elements.push_back(Value::STRUCT(block_type, std::move(fields)));
+			block.encoding = text(has_encoding, encoding_data, row_idx, Vocab::ENCODING_TEXT);
+			if (has_attributes) {
+				row_attributes.clear();
+				ForEachMdBlockAttribute(attribute_data, row_idx, [&](std::string_view key, std::string_view value) {
+					row_attributes.emplace_back(own(key), own(value));
+				});
+				if (!row_attributes.empty()) {
+					auto entries = reinterpret_cast<std::pair<std::string_view, std::string_view> *>(
+					    arena.AllocateAligned(row_attributes.size() * sizeof(row_attributes[0])));
+					std::copy(row_attributes.begin(), row_attributes.end(), entries);
+					block.attributes.entries = entries;
+					block.attributes.count = row_attributes.size();
+				}
+			}
+			lstate.blocks.push_back(block);
 		}
 	}
 }
@@ -509,106 +471,21 @@ CopyFunctionExecutionMode MarkdownCopyFunction::ExecutionMode(bool preserve_inse
 	return CopyFunction::ParallelUnlessOrdered(preserve_insertion_order, supports_batch_index, bind_data);
 }
 
-namespace {
-
-struct WriteMarkdownBatchData : public PreparedBatchData {
-	explicit WriteMarkdownBatchData(unique_ptr<WriteMarkdownLocalState> local_state_p)
-	    : local_state(std::move(local_state_p)) {
-	}
-
-	unique_ptr<WriteMarkdownLocalState> local_state;
-};
-
-} // namespace
-
-unique_ptr<PreparedBatchData> MarkdownCopyFunction::PrepareBatch(ClientContext &context, FunctionData &bind_data_p,
-                                                                 GlobalFunctionData &gstate_p,
-                                                                 unique_ptr<ColumnDataCollection> collection) {
-	auto &bind_data = bind_data_p.Cast<WriteMarkdownBindData>();
-	auto &gstate = gstate_p.Cast<WriteMarkdownGlobalState>();
-	unique_ptr<WriteMarkdownLocalState> lstate;
-	{
-		lock_guard<mutex> guard(gstate.local_states_lock);
-		if (!gstate.local_states.empty()) {
-			lstate = std::move(gstate.local_states.back());
-			gstate.local_states.pop_back();
-		}
-	}
-	if (!lstate) {
-		lstate = CreateLocalState(bind_data);
-	}
-	for (auto &chunk : collection->Chunks()) {
-		RenderChunk(bind_data, *lstate, chunk);
-	}
-	if (gstate.file.Pieced() && !lstate->buffer.empty()) {
-		const std::span<const data_t> rows(const_data_ptr_cast(lstate->buffer.data()), lstate->buffer.size());
-		lstate->piece = gstate.file.Compress({&rows, 1}, lstate->compressor);
-		lstate->buffer.clear();
-	}
-	return make_uniq<WriteMarkdownBatchData>(std::move(lstate));
-}
-
-void MarkdownCopyFunction::FlushBatch(ClientContext &context, FunctionData &bind_data_p, GlobalFunctionData &gstate_p,
-                                      PreparedBatchData &batch_p) {
-	auto &gstate = gstate_p.Cast<WriteMarkdownGlobalState>();
-	auto &batch = batch_p.Cast<WriteMarkdownBatchData>();
-	auto &lstate = *batch.local_state;
-	for (auto &element : lstate.elements) {
-		gstate.elements.push_back(std::move(element));
-	}
-	lstate.elements.clear();
-	if (lstate.piece) {
-		gstate.file.WriteRows(std::move(lstate.piece));
-	}
-	WriteBuffer(gstate, lstate);
-	lock_guard<mutex> guard(gstate.local_states_lock);
-	gstate.local_states.push_back(std::move(batch.local_state));
-}
-
-//===--------------------------------------------------------------------===//
-// Combine
-//===--------------------------------------------------------------------===//
-
-void MarkdownCopyFunction::Combine(ExecutionContext &context, FunctionData &bind_data_p, GlobalFunctionData &gstate_p,
-                                   LocalFunctionData &lstate_p) {
-	auto &gstate = gstate_p.Cast<WriteMarkdownGlobalState>();
-	auto &lstate = lstate_p.Cast<WriteMarkdownLocalState>();
-
-	if (!lstate.elements.empty()) {
-		// ONE renderer for md_blocks, shared with md_blocks_to_md. This path
-		// used to have its own row-at-a-time walk, which could not absorb inline
-		// runs and rendered `# H` + empty paragraph + inlines with two spurious
-		// blank lines between heading and body.
-		JSONTreeParser parser;
-		lstate.buffer += MdBlockFunctions::RenderMdBlocksToMarkdown(
-		    parser, Value::LIST(lstate.block_type, std::move(lstate.elements)));
-		lstate.elements.clear();
-	}
-
-	WriteBuffer(gstate, lstate);
-}
-
-void MarkdownCopyFunction::WriteBuffer(WriteMarkdownGlobalState &gstate, WriteMarkdownLocalState &lstate) {
-	if (lstate.buffer.empty()) {
+void MarkdownCopyFunction::RenderBlocks(WriteMarkdownLocalState &lstate, message::Buffer &out) {
+	if (lstate.blocks.empty()) {
 		return;
 	}
-	gstate.file.WriteRows(const_data_ptr_cast(lstate.buffer.data()), lstate.buffer.size(), lstate.compressor);
-	lstate.buffer.clear();
-}
-
-//===--------------------------------------------------------------------===//
-// Finalize
-//===--------------------------------------------------------------------===//
-
-void MarkdownCopyFunction::Finalize(ClientContext &context, FunctionData &bind_data_p, GlobalFunctionData &gstate_p) {
-	auto &gstate = gstate_p.Cast<WriteMarkdownGlobalState>();
-	if (!gstate.elements.empty()) {
-		JSONTreeParser parser;
-		const auto text = MdBlockFunctions::RenderMdBlocksToMarkdown(
-		    parser, Value::LIST(MarkdownTypes::MdBlockType(), std::move(gstate.elements)));
-		gstate.file.WriteRows(const_data_ptr_cast(text.data()), text.size());
-	}
-	gstate.file.Close();
+	// ONE renderer for md_blocks, shared with md_blocks_to_md. This path
+	// used to have its own row-at-a-time walk, which could not absorb inline
+	// runs and rendered `# H` + empty paragraph + inlines with two spurious
+	// blank lines between heading and body.
+	JSONTreeParser parser;
+	const auto text = MdBlockFunctions::RenderMdBlocksToMarkdown(parser, lstate.blocks);
+	lstate.blocks.clear();
+	lstate.block_arena.Reset();
+	message::Writer writer(out);
+	writer.Write(text);
+	writer.Commit(false);
 }
 
 //===--------------------------------------------------------------------===//
@@ -639,155 +516,27 @@ string MarkdownCopyFunction::DetectAlignment(const LogicalType &type) {
 }
 
 string MarkdownCopyFunction::RenderTableHeader(const WriteMarkdownBindData &bind_data) {
-	string result = "|";
-	for (const auto &name : bind_data.column_names) {
-		result += " " + name + " |";
-	}
-	result += "\n";
+	string result;
+	markdown_utils::AppendTableRow(result, bind_data.column_names, CellSpecials(bind_data));
+	markdown_utils::AppendTableSeparator(result, bind_data.alignments.size(), bind_data.alignments);
 	return result;
 }
 
-string MarkdownCopyFunction::RenderTableSeparator(const WriteMarkdownBindData &bind_data) {
-	string result = "|";
-	for (const auto &alignment : bind_data.alignments) {
-		if (alignment == "right") {
-			result += "---:|";
-		} else if (alignment == "center") {
-			result += ":---:|";
-		} else {
-			result += "---|";
-		}
+void MarkdownCopyFunction::AppendTableRows(WriteMarkdownLocalState &lstate, idx_t count, message::Buffer &out) {
+	TextRowShape shape;
+	shape.before = "| ";
+	shape.delimiter = " | ";
+	shape.after = " |\n";
+	lstate.rows.Measure(lstate.cell_columns, 0, count, shape);
+	idx_t total = 0;
+	for (idx_t row = 0; row < count; row++) {
+		total += lstate.rows.RowSize(row);
 	}
-	result += "\n";
-	return result;
-}
-
-template <class T>
-static char *WriteInteger(char *out, T value) {
-	using UNSIGNED = typename MakeUnsigned<T>::type;
-	auto magnitude = static_cast<UNSIGNED>(value);
-	idx_t sign = 0;
-	if constexpr (std::is_signed<T>::value) {
-		if (value < 0) {
-			magnitude = static_cast<UNSIGNED>(UNSIGNED(0) - magnitude);
-			*out = '-';
-			sign = 1;
-		}
-	}
-	const auto end = out + sign + NumericHelper::UnsignedLength<UNSIGNED>(magnitude);
-	NumericHelper::FormatUnsigned<UNSIGNED>(magnitude, end);
-	return end;
-}
-
-template <class T>
-static char *WriteDecimal(char *out, T value, const MarkdownCellColumn &column) {
-	const auto length = UnsafeNumericCast<idx_t>(DecimalToString::DecimalLength<T>(value, column.width, column.scale));
-	DecimalToString::FormatDecimal<T>(value, column.width, column.scale, out, length);
-	return out + length;
-}
-
-template <class T>
-static const T &CellValue(const UnifiedVectorFormat &column, idx_t idx) {
-	return UnifiedVectorFormat::GetData<T>(column)[idx];
-}
-
-static char *WriteCell(char *out, const MarkdownCellColumn &cell, const UnifiedVectorFormat &column, idx_t idx,
-                       const WriteMarkdownLocalState &lstate, const WriteMarkdownBindData &bind_data) {
-	switch (cell.format) {
-	case MarkdownCellFormat::TEXT: {
-		const auto &text = CellValue<string_t>(column, idx);
-		const std::string_view value(text.GetData(), text.GetSize());
-		if (cell.check && lstate.cell_specials.In(value)) {
-			return WriteEscapedCell(out, value, bind_data);
-		}
-		return CopyCell(out, value);
-	}
-	case MarkdownCellFormat::BOOLEAN:
-		if (CellValue<bool>(column, idx)) {
-			memcpy(out, "true", 4);
-			return out + 4;
-		}
-		memcpy(out, "false", 5);
-		return out + 5;
-	case MarkdownCellFormat::INT8:
-		return WriteInteger(out, CellValue<int8_t>(column, idx));
-	case MarkdownCellFormat::INT16:
-		return WriteInteger(out, CellValue<int16_t>(column, idx));
-	case MarkdownCellFormat::INT32:
-		return WriteInteger(out, CellValue<int32_t>(column, idx));
-	case MarkdownCellFormat::INT64:
-		return WriteInteger(out, CellValue<int64_t>(column, idx));
-	case MarkdownCellFormat::UINT8:
-		return WriteInteger(out, CellValue<uint8_t>(column, idx));
-	case MarkdownCellFormat::UINT16:
-		return WriteInteger(out, CellValue<uint16_t>(column, idx));
-	case MarkdownCellFormat::UINT32:
-		return WriteInteger(out, CellValue<uint32_t>(column, idx));
-	case MarkdownCellFormat::UINT64:
-		return WriteInteger(out, CellValue<uint64_t>(column, idx));
-	case MarkdownCellFormat::DECIMAL16:
-		return WriteDecimal(out, CellValue<int16_t>(column, idx), cell);
-	case MarkdownCellFormat::DECIMAL32:
-		return WriteDecimal(out, CellValue<int32_t>(column, idx), cell);
-	case MarkdownCellFormat::DECIMAL64:
-		return WriteDecimal(out, CellValue<int64_t>(column, idx), cell);
-	case MarkdownCellFormat::DECIMAL128:
-		return WriteDecimal(out, CellValue<hugeint_t>(column, idx), cell);
-	case MarkdownCellFormat::DATE:
-		return out + DateToStringCast::Write(CellValue<date_t>(column, idx), out);
-	case MarkdownCellFormat::TIME:
-		return out + TimeToStringCast::Write(CellValue<dtime_t>(column, idx), out);
-	case MarkdownCellFormat::TIME_NS:
-		return out + TimeToStringCast::Write(CellValue<dtime_ns_t>(column, idx), out);
-	case MarkdownCellFormat::TIMESTAMP:
-		return out + TimestampToStringCast::Write(CellValue<timestamp_t>(column, idx), out);
-	case MarkdownCellFormat::TIMESTAMP_NS:
-		return out + TimestampToStringCast::Write(CellValue<timestamp_ns_t>(column, idx), out);
-	case MarkdownCellFormat::INTERVAL:
-		return out + IntervalToStringCast::Format(CellValue<interval_t>(column, idx), out);
-	case MarkdownCellFormat::UUID:
-		UUID::ToString(CellValue<hugeint_t>(column, idx), out);
-		return out + UUID::STRING_SIZE;
-	}
-	throw InternalException("Unknown Markdown cell format");
-}
-
-void MarkdownCopyFunction::AppendTableRows(WriteMarkdownLocalState &lstate, const vector<UnifiedVectorFormat> &columns,
-                                           idx_t count, const WriteMarkdownBindData &bind_data) {
-	idx_t bound = count * (2 + 3 * columns.size());
-	for (idx_t col_idx = 0; col_idx < columns.size(); col_idx++) {
-		const auto &column = columns[col_idx];
-		const auto &cell = lstate.cell_columns[col_idx];
-		if (cell.format != MarkdownCellFormat::TEXT) {
-			bound += count * MaxValue(cell.max_length, lstate.escaped_null.size());
-			continue;
-		}
-		const auto values = UnifiedVectorFormat::GetData<string_t>(column);
-		const idx_t growth = cell.check ? MAX_ESCAPED_BYTE : 1;
-		for (idx_t row_idx = 0; row_idx < count; row_idx++) {
-			const auto idx = column.sel->get_index(row_idx);
-			bound += column.validity.RowIsValid(idx) ? values[idx].GetSize() * growth : lstate.escaped_null.size();
-		}
-	}
-	const auto old_size = lstate.buffer.size();
-	lstate.buffer.resize_and_overwrite(old_size + bound, [&](char *data, size_t) {
-		auto out = data + old_size;
-		for (idx_t row_idx = 0; row_idx < count; row_idx++) {
-			*out++ = '|';
-			for (idx_t col_idx = 0; col_idx < columns.size(); col_idx++) {
-				const auto &column = columns[col_idx];
-				const auto idx = column.sel->get_index(row_idx);
-				*out++ = ' ';
-				out = column.validity.RowIsValid(idx)
-				          ? WriteCell(out, lstate.cell_columns[col_idx], column, idx, lstate, bind_data)
-				          : CopyCell(out, lstate.escaped_null);
-				*out++ = ' ';
-				*out++ = '|';
-			}
-			*out++ = '\n';
-		}
-		return static_cast<size_t>(out - data);
+	message::Writer writer(out);
+	writer.Write(total, [&](uint8_t *data) {
+		return lstate.rows.Write(lstate.cell_columns, shape, 0, count, char_ptr_cast(data));
 	});
+	writer.Commit(false);
 }
 
 //===--------------------------------------------------------------------===//
@@ -801,49 +550,36 @@ string MarkdownCopyFunction::RenderFrontmatter(const WriteMarkdownBindData &bind
 	return "---\n" + bind_data.frontmatter + "\n---\n\n";
 }
 
-string MarkdownCopyFunction::RenderSection(int32_t level, const string &title, const string &content,
-                                           const WriteMarkdownBindData &bind_data) {
-	string result;
-
-	// Level 0 is treated as frontmatter content (if frontmatter option not set)
+void MarkdownCopyFunction::WriteSection(message::Writer &writer, int32_t level, std::string_view title,
+                                        std::string_view content, const WriteMarkdownBindData &bind_data) {
 	if (level == 0) {
 		// Level 0 sections output raw content (typically YAML frontmatter)
 		if (!content.empty()) {
-			result = "---\n" + content + "\n---\n\n";
+			writer.Write("---\n");
+			writer.Write(content);
+			writer.Write("\n---\n\n");
 		}
-		return result;
+		return;
 	}
 
-	// Regular heading (level 1-6)
-	if (level > 0 && level <= 6 && !title.empty()) {
-		result = string(level, '#') + " " + title + "\n";
+	if (!title.empty()) {
+		writer.Write(std::string_view("######", NumericCast<size_t>(MinValue(MaxValue(level, 1), 6))));
+		writer.Write(" ");
+		writer.Write(title);
+		writer.Write("\n");
 	}
 
 	// Content
 	if (!content.empty()) {
-		result += "\n" + content + "\n";
+		writer.Write("\n");
+		writer.Write(content);
+		writer.Write("\n");
 	}
 
 	// Blank lines between sections
 	for (int32_t i = 0; i < bind_data.blank_lines; i++) {
-		result += "\n";
+		writer.Write("\n");
 	}
-
-	return result;
 }
-
-// The blocks-mode renderer that lived here -- RenderInlineElement,
-// RenderBlockElement and RenderElement, ~340 lines -- is GONE. It was a second
-// implementation of md_block rendering, and it had drifted: rendering one
-// element at a time, it could not absorb a block's inline run, so a paragraph
-// with NULL content and its inline children came out as separate blocks with
-// spurious blank lines between them. Sink now rebuilds the md_block and
-// Combine calls MdBlockFunctions::RenderMdBlocksToMarkdown -- the same
-// renderer md_blocks_to_md uses.
-//
-// Worth recording what deleting it FOUND: routing this path through the shared
-// renderer immediately failed a test this path had always passed, because the
-// shared renderer deleted the inline run after an `hr`. Two renderers meant each
-// bug was invisible to the tests that would have caught it in the other.
 
 } // namespace duckdb

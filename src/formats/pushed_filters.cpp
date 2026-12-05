@@ -1,34 +1,55 @@
 #include "duckdb/formats/pushed_filters.hpp"
 
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 
 namespace duckdb {
 
-void PushedFilters::Add(ClientContext &context, const TableFilter &filter, idx_t column) {
-	columns.push_back(column);
-	states.push_back(TableFilterState::Initialize(context, filter));
-	adaptive.reset();
+void PushedFilters::Initialize(ClientContext &context, optional_ptr<const TableFilterSet> filters) {
+	columns.clear();
+	states.clear();
+	own_order.reset();
+	order = nullptr;
+	filter_set = filters;
+	if (!filters) {
+		return;
+	}
+	for (auto &entry : *filters) {
+		columns.push_back(entry.GetIndex().GetIndex());
+		states.push_back(TableFilterState::Initialize(context, entry.Filter()));
+	}
 }
 
-idx_t PushedFilters::Apply(SelectionVector &selection, DataChunk &chunk, idx_t count, idx_t approved) {
-	if (columns.size() < 2) {
-		if (!columns.empty() && approved > 0) {
-			ColumnSegment::FilterSelection(selection, chunk.data[columns[0]], *states[0], count, approved);
+AdaptiveFilter &PushedFilters::Order() {
+	if (order) {
+		return *order;
+	}
+	if (!own_order) {
+		own_order = make_uniq<AdaptiveFilter>(*filter_set);
+	}
+	return *own_order;
+}
+
+void PushedFilters::SliceLevels(DataChunk &chunk, idx_t kept) {
+	SelectionVector tail;
+	for (idx_t d = decoded.size(); d-- > 0;) {
+		const auto &level = levels[d];
+		if (level.IsSet()) {
+			if (!tail.IsSet()) {
+				tail.Initialize(level);
+			} else {
+				SelectionVector merged(STANDARD_VECTOR_SIZE);
+				for (idx_t i = 0; i < kept; i++) {
+					merged.set_index(i, level.get_index(tail.get_index(i)));
+				}
+				tail.Initialize(merged);
+			}
 		}
-		return approved;
+		if (tail.IsSet()) {
+			chunk.data[decoded[d]].Slice(tail, kept);
+		}
 	}
-	if (!adaptive) {
-		adaptive = make_uniq<AdaptiveFilter>(columns.size());
-	}
-	const auto state = adaptive->BeginFilter();
-	const auto &order = adaptive->GetPermutation();
-	for (idx_t i = 0; i < order.size() && approved > 0; i++) {
-		const auto filter = order[i];
-		ColumnSegment::FilterSelection(selection, chunk.data[columns[filter]], *states[filter], count, approved);
-	}
-	adaptive->EndFilter(state);
-	return approved;
 }
 
 } // namespace duckdb

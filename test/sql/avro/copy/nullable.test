@@ -327,7 +327,7 @@ statement ok
 COPY (SELECT NULL AS x, 1 AS y, [NULL, NULL] AS l, {'n': NULL, 'v': 2} AS s) TO '{TEST_DIR}/null_typed.avro';
 
 query I
-SELECT value FROM avro_metadata('{TEST_DIR}/null_typed.avro') WHERE key = 'avro.schema';
+SELECT decode(value) FROM avro_metadata('{TEST_DIR}/null_typed.avro') WHERE key = 'avro.schema';
 ----
 {"type":"record","name":"root","fields":[{"name":"x","type":"null"},{"name":"y","type":["null","int"]},{"name":"l","type":["null",{"type":"array","items":"null"}]},{"name":"s","type":["null",{"type":"record","name":"s","fields":[{"name":"n","type":"null"},{"name":"v","type":["null","int"]}]}]}]}
 

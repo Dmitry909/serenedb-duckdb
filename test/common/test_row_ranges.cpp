@@ -10,6 +10,7 @@
 #include "duckdb/formats/row_ranges.hpp"
 #include "duckdb/formats/row_stream.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "test_helpers.hpp"
 
@@ -194,12 +195,18 @@ public:
 		}
 		const idx_t size = MinValue<idx_t>(count, data.size() - offset);
 		memcpy(out, data.data() + offset, size);
+		copied += size;
 		return size;
 	}
 
 	optional_idx End() const override {
 		const absl::MutexLock guard(&lock);
 		return closed ? optional_idx(data.size()) : optional_idx();
+	}
+
+	idx_t Copied() const {
+		const absl::MutexLock guard(&lock);
+		return copied;
 	}
 
 	bool Live() const override {
@@ -222,6 +229,7 @@ private:
 	mutable absl::Mutex lock;
 	mutable idx_t waiting_at = DConstants::INVALID_INDEX;
 	mutable bool read_released = false;
+	mutable idx_t copied = 0;
 	string data;
 	vector<RowView> segments;
 	shared_ptr<LiveSegments> owner;
@@ -230,9 +238,9 @@ private:
 	bool closed = false;
 };
 
-class MemoryRowSource : public RowSource {
+class RecordingRowSource : public RowSource {
 public:
-	explicit MemoryRowSource(const string &data_p) : data(data_p), size(data_p.size()) {
+	explicit RecordingRowSource(const string &data_p) : data(data_p), size(data_p.size()) {
 		data.append(RowWindow::PADDING, '\0');
 	}
 
@@ -1292,6 +1300,56 @@ TEST_CASE("read_avro reads a live host stream whose blocks cross its turns, howe
 	}
 }
 
+TEST_CASE("read_arrow reads a live host stream in place from its receive buffers, however it is split", "[csv]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	const auto written = TestCreatePath("host_stream_source.arrows");
+	REQUIRE_NO_FAIL(con.Query("COPY (SELECT i::BIGINT AS x, (i * 2)::BIGINT AS y FROM range(200000) t(i)) TO '" +
+	                          written + "' (FORMAT ARROWS, ROW_GROUP_SIZE 20000)"));
+	string data;
+	{
+		std::ifstream in(written, std::ios::binary);
+		data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+	}
+	REQUIRE(data.size() > 3200000);
+	const auto path = TestCreatePath("live_row_stream.arrows");
+	{ std::ofstream out(path, std::ios::binary); }
+	std::mt19937_64 rng(11);
+	for (const idx_t threads : {8, 1}) {
+		REQUIRE_NO_FAIL(con.Query("SET threads = " + to_string(threads)));
+		for (idx_t round = 0; round < 12; round++) {
+			auto live = make_shared_ptr<LiveRowStream>(true, 1 + round % 3);
+			con.context->registered_state->Insert(RowStreamKey(path), make_shared_ptr<RowStreamState>(live));
+			std::thread writer([&, seed = rng()]() {
+				std::mt19937_64 writer_rng(seed);
+				if (round == 0) {
+					live->Append(data);
+				}
+				for (idx_t at = round == 0 ? data.size() : 0; at < data.size();) {
+					const idx_t piece = MinValue<idx_t>(1 + writer_rng() % (1 << 18), data.size() - at);
+					live->Append(std::string_view(data).substr(at, piece));
+					at += piece;
+					if (writer_rng() % 8 == 0) {
+						std::this_thread::sleep_for(std::chrono::microseconds(writer_rng() % 2000));
+					}
+				}
+				live->Close();
+			});
+			auto result = con.Query("SELECT count(*), sum(x), sum(y) FROM read_arrow('" + path + "')");
+			writer.join();
+			con.context->registered_state->Remove(RowStreamKey(path));
+			INFO("threads " << threads << " round " << round);
+			REQUIRE_NO_FAIL(*result);
+			REQUIRE(CHECK_COLUMN(result, 0, {Value::BIGINT(200000)}));
+			REQUIRE(CHECK_COLUMN(result, 1, {Value::HUGEINT(19999900000)}));
+			REQUIRE(CHECK_COLUMN(result, 2, {Value::HUGEINT(39999800000)}));
+			if (round == 0) {
+				REQUIRE(live->Copied() < data.size() / 16);
+			}
+		}
+	}
+}
+
 TEST_CASE("read_csv reads the stream the host registers for its path", "[csv]") {
 	DuckDB db(nullptr);
 	Connection con(db);
@@ -1460,6 +1518,57 @@ TEST_CASE("A single-threaded scan of a compressed CSV holds only the buffers it 
 	}
 	REQUIRE(rows == 1000000);
 	REQUIRE(held <= 8 * 1048576);
+}
+
+TEST_CASE("A stream's file row source reads ahead in chunks its readers view in place and starts over where they go "
+          "back",
+          "[csv]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET threads = 1"));
+	const auto path = TestCreatePath("stream_row_source.csv.gz");
+	REQUIRE_NO_FAIL(con.Query("COPY (SELECT i % 1000 FROM range(3000000) t(i)) TO '" + path + "' (HEADER false)"));
+	string expected;
+	for (idx_t i = 0; i < 3000000; i++) {
+		expected += to_string(i % 1000) + "\n";
+	}
+	REQUIRE(expected.size() > 3 * FileRowSource::STREAM_CHUNK_BYTES);
+	CSVReaderOptions options;
+	auto manager = CSVBufferManager::Open(*con.context, options, OpenFileInfo(path));
+	atomic<idx_t> bytes_read {0};
+	RowInput input(*con.context, *manager, path, true, &bytes_read);
+	REQUIRE(input.file);
+	REQUIRE(!input.Rows().Viewable());
+	input.ReadInOrder();
+	auto &rows = input.Rows();
+	REQUIRE(rows.Viewable());
+	string read;
+	vector<RowView> views;
+	for (idx_t at = 0;;) {
+		views.clear();
+		const idx_t got = rows.View(at, 3 << 20, views);
+		if (got == 0) {
+			break;
+		}
+		for (const auto &view : views) {
+			REQUIRE(view.offset == read.size());
+			REQUIRE(view.size <= FileRowSource::STREAM_CHUNK_BYTES);
+			read.append(view.data, view.size);
+		}
+		at += got;
+		REQUIRE(read.size() == at);
+		rows.Release(at);
+	}
+	REQUIRE(read == expected);
+	REQUIRE(rows.End().IsValid());
+	REQUIRE(rows.End().GetIndex() == expected.size());
+	string head(1000, '\0');
+	REQUIRE(rows.Read(&head[0], head.size(), 0) == head.size());
+	REQUIRE(head == expected.substr(0, head.size()));
+	string middle(5000, '\0');
+	const idx_t from = expected.size() / 2 + 3;
+	REQUIRE(rows.Read(&middle[0], middle.size(), from) == middle.size());
+	REQUIRE(middle == expected.substr(from, middle.size()));
 }
 
 TEST_CASE("A sequential CSV buffer manager releases a buffer handed back before the one ahead of it", "[csv]") {
@@ -1803,7 +1912,7 @@ TEST_CASE("Ranges of a file in memory ask for the bytes ahead of their reader an
 	for (idx_t i = 0; i < ROWS; i++) {
 		data += row;
 	}
-	MemoryRowSource source(data);
+	RecordingRowSource source(data);
 	RowLexer lexer(RowDialect::PostgresCsv(',', '"', '"'), 2, 1 << 20, true);
 	const idx_t range_bytes = 3 * 1024 * 1024 + 7;
 	RowRanges ranges(Allocator::DefaultAllocator(), lexer, source, 0, data.size(), range_bytes, true);
@@ -1830,14 +1939,14 @@ TEST_CASE("Ranges of a file in memory ask for the bytes ahead of their reader an
 	for (idx_t i = 0; i < ranges.RangeCount(); i++) {
 		REQUIRE(source.dones[i] == make_pair(ranges.RangeBegin(i), ranges.RangeEnd(i)));
 	}
-	REQUIRE(source.wants.size() <= data.size() / RowWindow::PREFETCH_STEP + 2 * ranges.RangeCount());
+	REQUIRE(source.wants.size() <= data.size() / ROW_PREFETCH_STEP + 2 * ranges.RangeCount());
 	auto wants = source.wants;
 	std::sort(wants.begin(), wants.end());
 	idx_t covered = 0;
 	for (auto &want : wants) {
 		REQUIRE(want.first < want.second);
 		REQUIRE(want.second <= data.size());
-		REQUIRE(want.second - want.first <= RowWindow::PREFETCH_BYTES + RowWindow::PIECE);
+		REQUIRE(want.second - want.first <= ROW_PREFETCH_BYTES + RowWindow::PIECE);
 		REQUIRE(want.first <= covered);
 		covered = MaxValue(covered, want.second);
 	}
@@ -1865,13 +1974,170 @@ TEST_CASE("Ranges of a file in memory ask for the bytes ahead of their reader an
 	REQUIRE(source.reads == vector<pair<idx_t, idx_t>> {{100, 150}});
 }
 
+TEST_CASE("A remote row source's cursor reads the file's bytes in order, after jumps, and past the span it expects",
+          "[csv]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	auto &fs = FileSystem::GetFileSystem(context);
+	const auto path = TestCreatePath("remote_cursor.bin");
+	string bytes(3 * RemoteRowSource::CHUNK_BYTES + 12345, '\0');
+	std::mt19937 random(7);
+	for (auto &byte : bytes) {
+		byte = static_cast<char>(random());
+	}
+	{
+		std::ofstream out(path, std::ios::binary);
+		out << bytes;
+	}
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS);
+	RemoteRowSource source(*handle, bytes.size(), Allocator::DefaultAllocator(), TaskScheduler::GetScheduler(context));
+	REQUIRE(source.End().GetIndex() == bytes.size());
+
+	string whole(bytes.size(), '\0');
+	REQUIRE(source.Read(&whole[0], whole.size() + 10, 0) == bytes.size());
+	REQUIRE(whole == bytes);
+
+	auto cursor = source.Cursor();
+	string streamed;
+	char step[100000];
+	for (idx_t offset = 0;;) {
+		const idx_t got = cursor->Read(step, sizeof(step), offset);
+		if (got == 0) {
+			break;
+		}
+		streamed.append(step, got);
+		offset += got;
+	}
+	REQUIRE(streamed == bytes);
+
+	for (idx_t jump = 0; jump < 50; jump++) {
+		const idx_t begin = random() % bytes.size();
+		const idx_t span = random() % (2 * RemoteRowSource::FIRST_BATCH_BYTES);
+		cursor->Expect(begin, begin + span);
+		const idx_t count = MinValue<idx_t>(span + RemoteRowSource::FIRST_BATCH_BYTES + 77, bytes.size() - begin);
+		string out(count, '\0');
+		for (idx_t done = 0; done < count;) {
+			const idx_t got = cursor->Read(&out[done], MinValue<idx_t>(count - done, 65536), begin + done);
+			REQUIRE(got > 0);
+			done += got;
+		}
+		CAPTURE(begin, span);
+		REQUIRE(out == bytes.substr(begin, count));
+	}
+	REQUIRE(cursor->Read(step, sizeof(step), bytes.size()) == 0);
+}
+
+TEST_CASE("A window that pulls views shows each segment in place and stitches only the rows that cross one", "[csv]") {
+	class Segments : public RowSource {
+	public:
+		explicit Segments(vector<string> pieces) : owner(make_shared_ptr<LiveSegments>(1 << 16)) {
+			idx_t offset = 0;
+			for (auto &piece : pieces) {
+				views.push_back(RowView {owner, owner->Add(piece), offset, piece.size()});
+				offset += piece.size();
+			}
+		}
+
+		idx_t Read(char *out, idx_t count, idx_t offset) const override {
+			return 0;
+		}
+		bool Viewable() const override {
+			return true;
+		}
+		idx_t View(idx_t offset, idx_t want, vector<RowView> &out) const override {
+			pulls++;
+			for (auto &view : views) {
+				if (offset >= view.offset && offset < view.offset + view.size) {
+					const idx_t within = offset - view.offset;
+					out.push_back(RowView {view.owner, view.data + within, offset, view.size - within});
+					return view.size - within;
+				}
+			}
+			return 0;
+		}
+
+		shared_ptr<LiveSegments> owner;
+		vector<RowView> views;
+		mutable idx_t pulls = 0;
+	};
+
+	const vector<string> pieces {"abc\ndefg", "hij\nklmnop\n", "q\n" + string(298, 'r')};
+	const string whole = pieces[0] + pieces[1] + pieces[2];
+	Segments source(pieces);
+	RowRanges ranges(Allocator::DefaultAllocator(), source, 0, NumericLimits<idx_t>::Maximum(),
+	                 DConstants::INVALID_INDEX);
+	RowWindow window(ranges);
+	window.StartViews(2);
+	REQUIRE(window.read_to == 2);
+	window.Read(2);
+	REQUIRE(window.bytes->data == source.views[0].data + 2);
+	REQUIRE(window.read_to == pieces[0].size());
+	REQUIRE(source.pulls == 1);
+
+	window.Read(4);
+	REQUIRE(source.pulls == 2);
+	REQUIRE(window.read_to > pieces[0].size());
+	REQUIRE(window.bytes->offset == 4);
+	REQUIRE(string(window.bytes->data, window.read_to - 4) == whole.substr(4, window.read_to - 4));
+
+	RowWindow shared(ranges);
+	shared.Share(window);
+	REQUIRE(shared.bytes == window.bytes);
+	REQUIRE(shared.read_to == window.read_to);
+
+	const idx_t second_end = pieces[0].size() + pieces[1].size();
+	REQUIRE(window.read_to == second_end);
+	window.Read(pieces[0].size() + 4);
+	REQUIRE(source.pulls == 3);
+	REQUIRE(window.bytes != shared.bytes);
+	REQUIRE(window.read_to > second_end);
+	REQUIRE(window.read_to < whole.size());
+	REQUIRE(string(window.bytes->data, window.read_to - 12) == whole.substr(12, window.read_to - 12));
+	REQUIRE(string(shared.bytes->data, shared.read_to - 4) == whole.substr(4, shared.read_to - 4));
+
+	window.Read(second_end + 1);
+	REQUIRE(window.bytes->data == source.views[2].data + 1);
+	REQUIRE(window.read_to == whole.size());
+	window.Read(whole.size() - 1);
+	REQUIRE(source.pulls == 4);
+	REQUIRE(window.read_to == whole.size());
+}
+
+TEST_CASE("A row source's cursor asks for the bytes ahead of its reader in steps and starts over where it jumps",
+          "[csv]") {
+	const string data(3 * ROW_PREFETCH_BYTES, 'x');
+	RecordingRowSource source(data);
+	auto cursor = source.Cursor();
+	REQUIRE(cursor);
+	cursor->ReadInPlace(0, RowWindow::PIECE);
+	REQUIRE(source.reads == vector<pair<idx_t, idx_t>> {{0, RowWindow::PIECE}});
+	REQUIRE(source.wants == vector<pair<idx_t, idx_t>> {{0, RowWindow::PIECE + ROW_PREFETCH_BYTES}});
+	for (idx_t at = RowWindow::PIECE; at <= ROW_PREFETCH_STEP; at += RowWindow::PIECE) {
+		cursor->ReadInPlace(at, at + RowWindow::PIECE);
+	}
+	REQUIRE(source.wants.size() == 2);
+	REQUIRE(source.wants[1] == make_pair(RowWindow::PIECE + ROW_PREFETCH_BYTES,
+	                                     ROW_PREFETCH_STEP + RowWindow::PIECE + ROW_PREFETCH_BYTES));
+
+	source.wants.clear();
+	const idx_t jump = 2 * ROW_PREFETCH_BYTES + 100;
+	cursor->ReadInPlace(jump, jump + RowWindow::PIECE);
+	REQUIRE(source.wants == vector<pair<idx_t, idx_t>> {{jump, data.size()}});
+	cursor->ReadInPlace(jump + RowWindow::PIECE, data.size());
+	REQUIRE(source.wants.size() == 1);
+
+	char out[16];
+	REQUIRE(cursor->Read(out, sizeof(out), data.size() - 4) == 4);
+}
+
 TEST_CASE("A row source over compressed pieces reads any span of what they decompress to", "[csv]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	auto compressed =
 	    FileSystem::GetFileSystem(*con.context).GetCompressedFileSystem(FileCompressionType::ZSTD, "pieces.zst");
 	REQUIRE(compressed);
-	auto compressor = compressed->CreatePieces()->CreateCompressor();
+	auto compressor = compressed->CreatePieces(nullopt)->CreateCompressor();
 	string expected;
 	string file;
 	for (idx_t piece = 0; piece < 5; piece++) {
@@ -2021,13 +2287,13 @@ TEST_CASE("A small file, a file gone from its path, or one that grew after it wa
 	write(small, rows - 2);
 	auto small_handle = CSVFileHandle::OpenFile(context, OpenFileInfo(small), options, CachingMode::NO_CACHING);
 	REQUIRE(small_handle->FileSize() < MAPPED_FILE_MIN_BYTES);
-	REQUIRE(!MappedRowSource::Open(context, *small_handle, small));
+	REQUIRE(!MappedRowSource::Open(context, small_handle->Handle(), small, small_handle->FileSize()));
 
 	const auto gone = TestCreatePath("gone_after_open.csv");
 	write(gone, rows);
 	auto gone_handle = CSVFileHandle::OpenFile(context, OpenFileInfo(gone), options, CachingMode::NO_CACHING);
 	fs.RemoveFile(gone);
-	REQUIRE(!MappedRowSource::Open(context, *gone_handle, gone));
+	REQUIRE(!MappedRowSource::Open(context, gone_handle->Handle(), gone, gone_handle->FileSize()));
 
 	const auto path = TestCreatePath("grown_after_open.csv");
 	write(path, rows);
@@ -2036,9 +2302,9 @@ TEST_CASE("A small file, a file gone from its path, or one that grew after it wa
 		std::ofstream out(path, std::ios::binary | std::ios::app);
 		out << "3,4\n";
 	}
-	REQUIRE(!MappedRowSource::Open(context, *handle, path));
+	REQUIRE(!MappedRowSource::Open(context, handle->Handle(), path, handle->FileSize()));
 	auto reopened = CSVFileHandle::OpenFile(context, OpenFileInfo(path), options, CachingMode::NO_CACHING);
-	auto mapped = MappedRowSource::Open(context, *reopened, path);
+	auto mapped = MappedRowSource::Open(context, reopened->Handle(), path, reopened->FileSize());
 	REQUIRE(mapped);
 	REQUIRE(mapped->End().GetIndex() == 4 + rows * 4 + 4);
 }
@@ -2071,10 +2337,13 @@ TEST_CASE("A whole file is mapped from its minimum size up and read below it, wi
 		}
 #endif
 		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
-		auto file = WholeFile::Read(context, *handle);
-		const auto data = file->data;
-		REQUIRE(file->size == size);
-		RowBufferHolder holder(std::move(file));
+		auto file = ReadWholeFile(context, *handle, path);
+		REQUIRE(file->End().GetIndex() == size);
+		auto memory = file->Memory();
+		const auto data = memory.data;
+		REQUIRE(data);
+		RowBufferHolder holder(std::move(memory.buffer));
+		file.reset();
 		handle.reset();
 		REQUIRE(string(data, size) == bytes);
 		if (size == 0) {
@@ -2086,6 +2355,28 @@ TEST_CASE("A whole file is mapped from its minimum size up and read below it, wi
 		}
 		REQUIRE((data[0] == '#') == (size >= MAPPED_FILE_MIN_BYTES));
 	}
+}
+
+TEST_CASE("A compressed whole file reads as the bytes it decompresses to, padded for the lexers", "[csv]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	auto &fs = FileSystem::GetFileSystem(context);
+	const auto path = TestCreatePath("whole_file_compressed.csv.gz");
+	REQUIRE_NO_FAIL(con.Query("COPY (SELECT i FROM range(300000) t(i)) TO '" + path + "' (FORMAT csv, HEADER false)"));
+	string expected;
+	for (idx_t i = 0; i < 300000; i++) {
+		expected += to_string(i) + "\n";
+	}
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileCompressionType::AUTO_DETECT);
+	auto file = ReadWholeFile(context, *handle, path);
+	REQUIRE(file->End().GetIndex() == expected.size());
+	const auto memory = file->Memory();
+	REQUIRE(string(memory.data, expected.size()) == expected);
+	REQUIRE(string(memory.data + expected.size(), RowWindow::PADDING) == string(RowWindow::PADDING, '\0'));
+	string piece(100, '\0');
+	REQUIRE(file->Read(&piece[0], piece.size(), expected.size() - 10) == 10);
+	REQUIRE(piece.substr(0, 10) == expected.substr(expected.size() - 10));
 }
 
 TEST_CASE("Range lines count the lines before a range once every range before it finished", "[formats]") {

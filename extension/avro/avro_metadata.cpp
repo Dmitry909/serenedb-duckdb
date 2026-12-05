@@ -24,7 +24,7 @@ unique_ptr<FunctionData> AvroMetadataBind(ClientContext &context, TableFunctionB
 	names.emplace_back("key");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("value");
-	return_types.emplace_back(LogicalType::VARCHAR);
+	return_types.emplace_back(LogicalType::BLOB);
 	return std::move(result);
 }
 
@@ -34,13 +34,9 @@ unique_ptr<GlobalTableFunctionState> AvroMetadataInit(ClientContext &context, Ta
 	AvroSource source(context, OpenFileInfo(bind_data.file_path));
 	result->metadata = std::move(source.header.metadata);
 	for (auto &entry : result->metadata) {
-		if (!Utf8Proc::IsValid(entry.key.c_str(), entry.key.size())) {
+		if (!Utf8Proc::IsValid(entry.key.data(), entry.key.size())) {
 			throw InvalidInputException("Avro file \"%s\" has a metadata key that is not valid UTF-8",
 			                            bind_data.file_path);
-		}
-		if (!Utf8Proc::IsValid(entry.value.c_str(), entry.value.size())) {
-			throw InvalidInputException("Avro file \"%s\" has a metadata value for \"%s\" that is not valid UTF-8",
-			                            bind_data.file_path, entry.key);
 		}
 	}
 	return std::move(result);

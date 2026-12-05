@@ -3,8 +3,11 @@
 #include "duckdb.hpp"
 #include "duckdb/function/copy_function.hpp"
 #include "duckdb/common/file_system.hpp"
-#include "duckdb/formats/copy_file_writer.hpp"
+#include "duckdb/formats/copy_rows_writer.hpp"
 #include "duckdb/formats/csv_encoder.hpp"
+#include "duckdb/formats/value_text.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
+#include "md_block_functions.hpp"
 #include <string>
 #include <vector>
 
@@ -14,7 +17,7 @@ namespace duckdb {
 // Markdown Copy Bind Data
 //===--------------------------------------------------------------------===//
 
-struct WriteMarkdownBindData : public TableFunctionData {
+struct WriteMarkdownBindData final : public CopyRowsBindData {
 	// Mode (explicit, no auto-detect)
 	enum class MarkdownMode { TABLE, DOCUMENT, BLOCKS };
 	MarkdownMode markdown_mode = MarkdownMode::TABLE;
@@ -54,75 +57,43 @@ struct WriteMarkdownBindData : public TableFunctionData {
 	vector<string> alignments; // Per-column alignment for table mode
 	vector<string> column_names;
 	vector<LogicalType> column_types;
+
+	unique_ptr<CopyRowsEncoder> MakeEncoder(ClientContext &context) const final;
+	void WriteHeader(ClientContext &context, message::Buffer &out) const final;
+	FileCompressionType Compression() const final {
+		return compression;
+	}
+	optional<int64_t> CompressionLevel() const final {
+		return compression_level;
+	}
+	bool WholeDocument() const final {
+		return markdown_mode == MarkdownMode::BLOCKS;
+	}
 };
 
 //===--------------------------------------------------------------------===//
 // Markdown Copy Local State
 //===--------------------------------------------------------------------===//
 
-enum class MarkdownCellFormat : uint8_t {
-	TEXT,
-	BOOLEAN,
-	INT8,
-	INT16,
-	INT32,
-	INT64,
-	UINT8,
-	UINT16,
-	UINT32,
-	UINT64,
-	DECIMAL16,
-	DECIMAL32,
-	DECIMAL64,
-	DECIMAL128,
-	DATE,
-	TIME,
-	TIME_NS,
-	TIMESTAMP,
-	TIMESTAMP_NS,
-	INTERVAL,
-	UUID
-};
-
-struct MarkdownCellColumn {
-	MarkdownCellFormat format = MarkdownCellFormat::TEXT;
-	bool check = true;
-	uint8_t width = 0;
-	uint8_t scale = 0;
-	idx_t max_length = 0;
-};
-
-struct WriteMarkdownLocalState : public LocalFunctionData {
-	//! Local buffer for accumulating output
-	string buffer;
-	//! Blocks mode: the elements seen so far, rendered as ONE list in Combine.
-	//! Not rendered per row: a block absorbs the inline run that follows it, and
-	//! a row-at-a-time renderer has already emitted the block's trailing newlines
-	//! before it can see whether inlines follow. Accumulating across the local
-	//! state also keeps a run intact when it spans two DataChunks.
-	vector<Value> elements;
+struct WriteMarkdownLocalState {
+	//! Blocks mode: the elements seen so far, rendered as ONE list when the
+	//! encoder finishes. Not rendered per row: a block absorbs the inline run that
+	//! follows it, and a row-at-a-time renderer has already emitted the block's
+	//! trailing newlines before it can see whether inlines follow. Accumulating
+	//! across chunks also keeps a run intact when it spans two DataChunks.
+	vector<MdBlockView> blocks;
+	ArenaAllocator block_arena {Allocator::DefaultAllocator()};
 	LogicalType block_type;
-	CsvSpecials cell_specials;
-	vector<MarkdownCellColumn> cell_columns;
+	ByteSet cell_specials;
+	vector<ValueTextSource> cell_sources;
+	vector<UnifiedVectorFormat> cell_data;
+	vector<ValueTextColumn> cell_values;
+	vector<TextStringCell> cell_texts;
+	ArenaAllocator cell_arena {Allocator::DefaultAllocator()};
+	vector<TextColumn> cell_columns;
+	TextRows rows;
 	string escaped_null;
-	unique_ptr<PieceCompressor> compressor;
-	unique_ptr<CompressedPiece> piece;
-};
-
-//===--------------------------------------------------------------------===//
-// Markdown Copy Global State
-//===--------------------------------------------------------------------===//
-
-struct WriteMarkdownGlobalState : public GlobalFunctionData {
-	WriteMarkdownGlobalState(ClientContext &context, const string &file_path, const WriteMarkdownBindData &bind_data)
-	    : file(context, file_path, bind_data.compression, string(), bind_data.compression_level) {
-	}
-
-	CopyFileWriter file;
-	mutex local_states_lock;
-	vector<unique_ptr<WriteMarkdownLocalState>> local_states;
-	//! Blocks mode in batches: the rows of every batch flushed so far, in order
-	vector<Value> elements;
+	shared_ptr<const TimestampTzZone> zone;
 };
 
 //===--------------------------------------------------------------------===//
@@ -138,41 +109,13 @@ public:
 	static unique_ptr<FunctionData> Bind(ClientContext &context, CopyFunctionBindInput &input,
 	                                     const vector<Identifier> &names, const vector<LogicalType> &sql_types);
 
-	//! Initialize global state - open file for writing
-	static unique_ptr<GlobalFunctionData> InitializeGlobal(ClientContext &context, FunctionData &bind_data,
-	                                                       const string &file_path);
-
-	//! Initialize local state - create buffer
-	static unique_ptr<LocalFunctionData> InitializeLocal(ExecutionContext &context, FunctionData &bind_data);
-
 	//! Table and document rows are written in parallel unless their order is kept; blocks keep their order
 	static CopyFunctionExecutionMode ExecutionMode(bool preserve_insertion_order, bool supports_batch_index,
 	                                               const FunctionData &bind_data);
 
-	//! Batch mode: render (and compress) a batch on any thread
-	static unique_ptr<PreparedBatchData> PrepareBatch(ClientContext &context, FunctionData &bind_data,
-	                                                  GlobalFunctionData &gstate,
-	                                                  unique_ptr<ColumnDataCollection> collection);
-
-	//! Batch mode: write a prepared batch, in batch order
-	static void FlushBatch(ClientContext &context, FunctionData &bind_data, GlobalFunctionData &gstate,
-	                       PreparedBatchData &batch);
-
-	//! Sink function - write data chunks
-	static void Sink(ExecutionContext &context, FunctionData &bind_data, GlobalFunctionData &gstate,
-	                 LocalFunctionData &lstate, DataChunk &input);
-
-	//! Combine function - flush local buffers to global
-	static void Combine(ExecutionContext &context, FunctionData &bind_data, GlobalFunctionData &gstate,
-	                    LocalFunctionData &lstate);
-
-	//! Finalize function - close file
-	static void Finalize(ClientContext &context, FunctionData &bind_data, GlobalFunctionData &gstate);
-
 	//! Copy options registration
 	static void CopyOptions(ClientContext &context, CopyOptionsInput &input);
 
-private:
 	//===--------------------------------------------------------------------===//
 	// Table Mode Helpers
 	//===--------------------------------------------------------------------===//
@@ -180,20 +123,17 @@ private:
 	//! Detect alignment based on column type
 	static string DetectAlignment(const LogicalType &type);
 
-	//! Render the header row for table mode
+	//! Render the header row and the separator row with alignment indicators
 	static string RenderTableHeader(const WriteMarkdownBindData &bind_data);
 
-	//! Render the separator row with alignment indicators
-	static string RenderTableSeparator(const WriteMarkdownBindData &bind_data);
+	static void AppendTableRows(WriteMarkdownLocalState &lstate, idx_t count, message::Buffer &out);
 
-	static void AppendTableRows(WriteMarkdownLocalState &lstate, const vector<UnifiedVectorFormat> &columns,
-	                            idx_t count, const WriteMarkdownBindData &bind_data);
+	static void InitializeLocalState(const WriteMarkdownBindData &bind_data, WriteMarkdownLocalState &lstate);
 
-	static void WriteBuffer(WriteMarkdownGlobalState &gstate, WriteMarkdownLocalState &lstate);
+	static void RenderChunk(const WriteMarkdownBindData &bind_data, WriteMarkdownLocalState &lstate, DataChunk &input,
+	                        message::Buffer &out);
 
-	static unique_ptr<WriteMarkdownLocalState> CreateLocalState(const WriteMarkdownBindData &bind_data);
-
-	static void RenderChunk(const WriteMarkdownBindData &bind_data, WriteMarkdownLocalState &lstate, DataChunk &input);
+	static void RenderBlocks(WriteMarkdownLocalState &lstate, message::Buffer &out);
 
 	//===--------------------------------------------------------------------===//
 	// Document Mode Helpers
@@ -203,16 +143,8 @@ private:
 	static string RenderFrontmatter(const WriteMarkdownBindData &bind_data);
 
 	//! Render a section heading and content
-	static string RenderSection(int32_t level, const string &title, const string &content,
-	                            const WriteMarkdownBindData &bind_data);
-
-	//===--------------------------------------------------------------------===//
-	// Blocks Mode
-	//
-	// No render helpers here: blocks mode uses the SHARED md_block renderer
-	// (MdBlockFunctions::RenderMdBlocksToMarkdown), called once per local
-	// state in Combine, or once over every batch's rows in Finalize. Sink only
-	// rebuilds each row into a md_block struct.
+	static void WriteSection(message::Writer &writer, int32_t level, std::string_view title, std::string_view content,
+	                         const WriteMarkdownBindData &bind_data);
 };
 
 } // namespace duckdb
