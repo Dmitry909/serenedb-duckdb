@@ -67,6 +67,9 @@ struct JSONCheckVisitor {
 	simdjson::error_code on_null() {
 		return simdjson::SUCCESS;
 	}
+	simdjson::error_code on_big_integer(const char *) {
+		return simdjson::SUCCESS;
+	}
 };
 
 inline simdjson::error_code ValidateJSONValue(simdjson::ondemand::value &value) {
@@ -112,6 +115,7 @@ struct JSONSource {
 	const char *input = nullptr;
 	const char *original = nullptr;
 	const vector<idx_t> *commas = nullptr;
+	bool checked = false;
 };
 
 class JSONReader {
@@ -140,9 +144,10 @@ public:
 	                                  const JSONPathTree &tree,
 	                                  JSONPathMatches<typename JSONPathValue<OUTPUT>::T> &matches);
 
-private:
 	static simdjson::error_code Open(JSONTreeParser &parser, const char *data, idx_t len, bool first,
 	                                 simdjson::ondemand::document &document, JSONSource &source);
+
+private:
 	static bool Recover(JSONTreeParser &parser, const char *data, idx_t len, bool first, simdjson::error_code code,
 	                    JSONParseError &error);
 };
