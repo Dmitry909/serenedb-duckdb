@@ -1,4 +1,6 @@
 #include "duckdb/common/enums/file_compression_type.hpp"
+#include "duckdb/common/file_name_extensions.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/exception.hpp"
 
@@ -58,17 +60,37 @@ string CompressionExtensionFromType(const FileCompressionType &type) {
 	throw NotImplementedException("Compression Extension of file compression type is not implemented");
 }
 
+std::string_view FilePathWithoutQuery(std::string_view path) {
+	if (Path::IsRemote(path) || path.starts_with("file:/")) {
+		return path.substr(0, path.find_first_of("?#"));
+	}
+	return path;
+}
+
+FileNameExtensions ParseFileNameExtensions(std::string_view path) {
+	path = FilePathWithoutQuery(path);
+	auto authority = path.find("://");
+	if (authority != string::npos && (Path::IsRemote(path) || path.starts_with("file://")) &&
+	    path.find('/', authority + 3) == string::npos) {
+		return {};
+	}
+	auto name = path.substr(path.find_last_of("/\\") + 1);
+	auto dot = name.rfind('.');
+	if (dot == string::npos) {
+		return {};
+	}
+	auto extension = StringUtil::Lower(name.substr(dot + 1));
+	if (extension != "gz" && extension != "zst") {
+		return {std::move(extension), FileCompressionType::UNCOMPRESSED};
+	}
+	auto compression = extension == "gz" ? FileCompressionType::GZIP : FileCompressionType::ZSTD;
+	name = name.substr(0, dot);
+	dot = name.rfind('.');
+	return {dot == string::npos ? string() : StringUtil::Lower(name.substr(dot + 1)), std::move(compression)};
+}
+
 bool IsFileCompressed(string path, const FileCompressionType &type) {
-	auto extension = CompressionExtensionFromType(type);
-	std::size_t question_mark_pos = std::string::npos;
-	if (!StringUtil::StartsWith(path, "\\\\?\\")) {
-		question_mark_pos = path.find('?');
-	}
-	path = path.substr(0, question_mark_pos);
-	if (StringUtil::EndsWith(path, extension)) {
-		return true;
-	}
-	return false;
+	return type.IsCompressed() && ParseFileNameExtensions(path).compression == type;
 }
 
 void AppendCompressionExtension(string &extension, const FileCompressionType &type) {

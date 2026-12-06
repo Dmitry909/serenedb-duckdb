@@ -2,6 +2,7 @@
 #include "duckdb/common/compressed_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/file_buffer.hpp"
+#include "duckdb/common/file_name_extensions.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/fstream.hpp"
 #include "duckdb/common/gzip_file_system.hpp"
@@ -19,6 +20,7 @@
 #include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/database_file_opener.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "test_helpers.hpp"
 #if (!defined(_WIN32) && !defined(WIN32))
 #define TEST_HAVE_SYMLINK
@@ -33,6 +35,21 @@
 #include <thread>
 
 using namespace duckdb;
+
+TEST_CASE("File format and compression come from the last path component", "[filesystem]") {
+	for (auto path : {"https://host/x.CsV.Gz?sig=a.zst", R"(\\?\C:\dir\x.CsV.Gz)", "part/x.CsV.Gz"}) {
+		auto extensions = ParseFileNameExtensions(path);
+		REQUIRE(extensions.format == "csv");
+		REQUIRE(extensions.compression == FileCompressionType::GZIP);
+	}
+	REQUIRE(ParseFileNameExtensions("local.csv?x.parquet").format == "parquet");
+	REQUIRE(ParseFileNameExtensions("local.csv?x").format == "csv?x");
+	REQUIRE(ParseFileNameExtensions("https://host.csv?sig=x.parquet").format.empty());
+	REQUIRE(ParseFileNameExtensions("file://host.parquet").format.empty());
+	REQUIRE(ParseFileNameExtensions("dir.csv/part").format.empty());
+	REQUIRE(ParseFileNameExtensions("data.").format.empty());
+	REQUIRE(ParseFileNameExtensions(".zst").compression == FileCompressionType::ZSTD);
+}
 
 namespace {
 
