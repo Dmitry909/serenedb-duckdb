@@ -264,8 +264,11 @@ CsvOptionValue ParsePostgresWriteOption(const Identifier &key, const vector<Valu
 
 CsvOptionValue ParsePostgresOption(const CopyDialect &dialect, const Identifier &key, const vector<Value> &values) {
 	if (dialect.from && key == "file_compression") {
+		if (values.size() != 1) {
+			throw BinderException("file_compression requires one codec");
+		}
 		auto option = Option(CopyOptionId::COMPRESSION);
-		option.compression = FileCompressionType::ParseReadOption(OptionText(values));
+		option.compression = ParseFileCompressionOption(values[0]);
 		return option;
 	}
 	const bool csv = dialect.format == CopyFormat::CSV;
@@ -479,8 +482,8 @@ bool ParseDuckDBBaseOption(const CopyDialect &dialect, const Identifier &key, co
 		option.texts = DuckDBNulls(dialect, value, key);
 	} else if (key == "compression" || (dialect.from && key == "file_compression")) {
 		option.id = CopyOptionId::COMPRESSION;
-		auto name = CopyOptionString(value, key);
-		option.compression = dialect.from ? FileCompressionType::ParseReadOption(name) : FileCompressionType(name);
+		option.compression =
+		    dialect.from ? ParseFileCompressionOption(value) : FileCompressionType(CopyOptionString(value, key));
 	} else if (key == "strict_mode") {
 		option.id = CopyOptionId::STRICT_MODE;
 		option.flag = CopyOptionBool(value, key);
@@ -823,6 +826,13 @@ bool CopyOptionBool(const vector<Value> &values, const Identifier &key) {
 		throw BinderException("%s expects a single argument as a boolean value (e.g. TRUE or 1)", key);
 	}
 	return CopyOptionBool(values[0], key);
+}
+
+FileCompressionType ParseFileCompressionOption(const Value &value) {
+	if (value.IsNull()) {
+		throw BinderException("file_compression requires a non-NULL codec");
+	}
+	return FileCompressionType::ParseReadOption(CopyOptionString(value, "file_compression"));
 }
 
 string CopyOptionString(const Value &value, const Identifier &key) {

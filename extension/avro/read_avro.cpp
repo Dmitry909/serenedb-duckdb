@@ -1,4 +1,5 @@
 #include "read_avro.hpp"
+#include "duckdb/formats/copy_options.hpp"
 
 #include "avro_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
@@ -63,7 +64,7 @@ unique_ptr<FunctionData> ReadSingleAvroFileBind(ClientContext &context, TableFun
 	result->file = TableFunctionFileBindInput::GetFile(context, input);
 	auto compression = input.named_parameters.find("file_compression");
 	if (compression != input.named_parameters.end()) {
-		result->compression = FileCompressionType::ParseReadOption(StringValue::Get(compression->second));
+		result->compression = ParseFileCompressionOption(compression->second);
 	}
 	auto utf8_validation = input.named_parameters.find("utf8_validation");
 	if (utf8_validation != input.named_parameters.end() && !utf8_validation->second.IsNull()) {
