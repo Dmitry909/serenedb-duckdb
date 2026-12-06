@@ -2036,12 +2036,17 @@ unique_ptr<ParsedExpression> PEGTransformerFactory::TransformAnonymousParameter(
 }
 
 static int64_t TransformParameterNumber(const ParsedExpression &number_literal, const char *sigil) {
-	auto &literal = number_literal.Cast<ConstantExpression>().GetLiteral();
-	if (literal.text.find_first_not_of("0123456789") != string::npos) {
-		throw ParserException(number_literal, "trailing junk after parameter at or near \"%s%s\"", sigil, literal.text);
+	auto &text = number_literal.Cast<ConstantExpression>().GetLiteral().text;
+	int64_t param_number = 0;
+	bool overflow = false;
+	for (const char c : text) {
+		if (!StringUtil::CharacterIsDigit(c)) {
+			throw ParserException(number_literal, "trailing junk after parameter at or near \"%s%s\"", sigil, text);
+		}
+		overflow |= __builtin_mul_overflow(param_number, 10, &param_number) ||
+		            __builtin_add_overflow(param_number, c - '0', &param_number);
 	}
-	int64_t param_number;
-	if (!literal.TryGetInt64(param_number) || param_number <= 0) {
+	if (overflow || param_number <= 0) {
 		throw ParserException("Parameter numbers must be greater than 0");
 	}
 	return param_number;
