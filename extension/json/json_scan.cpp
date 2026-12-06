@@ -76,7 +76,8 @@ void JSONScan::TableFunctionDefaults(TableFunction &table_function) {
 		    .Add("utf8_validation", LogicalType::VARCHAR)
 		    .Add("rendering", LogicalType::VARCHAR)
 		    .Add("format", LogicalType::VARCHAR)
-		    .Add("compression", LogicalType::VARCHAR);
+		    .Add("compression", LogicalType::VARCHAR)
+		    .Add("file_compression", LogicalType::VARCHAR);
 	});
 
 	table_function.serialize = Serialize;
@@ -158,8 +159,9 @@ bool JSONScan::ParseOption(ClientContext &context, const Identifier &key, const 
 		options.format_specified = true;
 		return true;
 	}
-	if (key == "compression") {
-		options.compression = FileCompressionType(StringValue::Get(value));
+	if (key == "compression" || key == "file_compression") {
+		options.compression.SetReadOption(FileCompressionType::ParseReadOption(StringValue::Get(value)),
+		                                  options.compression_specified);
 		return true;
 	}
 	if (key == "array") {

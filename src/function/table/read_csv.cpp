@@ -77,6 +77,7 @@ void ReadCSVTableFunction::ReadCSVAddNamedParameters(TableFunction &table_functi
 		    .Add("timestampformat", LogicalType::VARCHAR)
 		    .Add("normalize_names", LogicalType::BOOLEAN)
 		    .Add("compression", LogicalType::VARCHAR)
+		    .Add("file_compression", LogicalType::VARCHAR)
 		    .Add("skip", LogicalType::BIGINT)
 		    .Add("max_line_size", LogicalType::BIGINT)
 		    .Add("maximum_line_size", LogicalType::BIGINT)

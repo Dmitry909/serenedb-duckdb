@@ -31,5 +31,6 @@ struct FileNameExtensions {
 
 DUCKDB_API std::string_view FilePathWithoutQuery(std::string_view path);
 DUCKDB_API FileNameExtensions ParseFileNameExtensions(std::string_view path);
+DUCKDB_API FileCompressionType DetectFileCompression(std::string_view prefix, bool at_eof = true);
 
 } // namespace duckdb
