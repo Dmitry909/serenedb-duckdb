@@ -54,6 +54,9 @@ TEST_CASE("Automatic file compression preserves a short sequential prefix and in
 	};
 	auto read = [&](FileOpenFlags flags) {
 		auto file = fs.OpenFile(path, flags);
+		REQUIRE_FALSE(file->CanSeek());
+		REQUIRE_THROWS(file->Seek(0));
+		REQUIRE_THROWS(file->SeekPosition());
 		string result;
 		char buf[16];
 		while (auto count = file->Read(buf, sizeof(buf))) {
