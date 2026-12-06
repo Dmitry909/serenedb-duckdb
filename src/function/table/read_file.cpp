@@ -1,4 +1,5 @@
 #include "duckdb/function/table/read_file.hpp"
+#include "duckdb/formats/copy_options.hpp"
 #include "duckdb/function/table/direct_file_reader.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
@@ -72,7 +73,7 @@ template <class OP>
 bool DirectMultiFileInfo<OP>::ParseOption(ClientContext &context, const Identifier &key, const Value &val,
                                           MultiFileOptions &file_options, BaseFileReaderOptions &options) {
 	if (key == "file_compression") {
-		options.Cast<ReadFileOptions>().compression = FileCompressionType::ParseReadOption(StringValue::Get(val));
+		options.Cast<ReadFileOptions>().compression = ParseFileCompressionOption(val);
 	}
 	return true;
 }
