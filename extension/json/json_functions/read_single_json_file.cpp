@@ -1,3 +1,4 @@
+#include "duckdb/common/file_name_extensions.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
@@ -355,10 +356,9 @@ bool ReadSingleJSONFileSupportsLookup(optional_ptr<const FunctionData> bind_data
 	}
 	auto &json_data = bind_data->Cast<ReadSingleJSONFileData>();
 	auto &compression = json_data.options.compression;
-	const auto path = StringUtil::Lower(json_data.file.path);
-	const bool compressed = compression.IsCompressed() ||
-	                        (compression.IsAutoDetect() && (IsFileCompressed(path, FileCompressionType::GZIP) ||
-	                                                        IsFileCompressed(path, FileCompressionType::ZSTD)));
+	const bool compressed =
+	    compression.IsCompressed() ||
+	    (compression.IsAutoDetect() && ParseFileNameExtensions(json_data.file.path).compression.IsCompressed());
 	return json_data.feature_columns.empty() && !compressed;
 }
 

@@ -2,6 +2,7 @@
 
 #include "duckdb/common/compressed_file_system.hpp"
 #include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_name_extensions.hpp"
 #include "duckdb/common/memory_mapped_file.hpp"
 #include "duckdb/common/gzip_file_system.hpp"
 #include "duckdb/common/pipe_file_system.hpp"
@@ -61,7 +62,7 @@ optional_ptr<CompressedFileSystem> VirtualFileSystem::FindCompressionFileSystem(
 	auto resolved = compression;
 	// For auto-detection, check whether any registered compression filesystem can handle this file.
 	if (resolved.IsAutoDetect()) {
-		auto lower_path = StringUtil::Lower(filepath);
+		auto lower_path = StringUtil::Lower(FilePathWithoutQuery(filepath));
 		if (StringUtil::EndsWith(lower_path, ".tmp")) {
 			// strip .tmp
 			lower_path = lower_path.substr(0, lower_path.length() - 4);
