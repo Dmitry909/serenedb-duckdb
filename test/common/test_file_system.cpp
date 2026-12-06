@@ -36,6 +36,41 @@
 
 using namespace duckdb;
 
+TEST_CASE("Automatic file compression preserves a short sequential prefix and internal raw reads", "[filesystem]") {
+	class ShortReadFileSystem : public LocalFileSystem {
+	public:
+		bool CanSeek(FileHandle &) override {
+			return false;
+		}
+		int64_t Read(FileHandle &handle, void *buffer, int64_t count) override {
+			return LocalFileSystem::Read(handle, buffer, MinValue<int64_t>(1, count));
+		}
+	};
+	VirtualFileSystem fs(make_uniq<ShortReadFileSystem>());
+	auto path = TestCreatePath("short-stream.gz");
+	auto write = [&](const string &bytes) {
+		auto file = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+		file->Write(const_cast<char *>(bytes.data()), bytes.size());
+	};
+	auto read = [&](FileOpenFlags flags) {
+		auto file = fs.OpenFile(path, flags);
+		string result;
+		char buf[16];
+		while (auto count = file->Read(buf, sizeof(buf))) {
+			result.append(buf, NumericCast<idx_t>(count));
+		}
+		return result;
+	};
+	for (const string &plain : {string(), string("\x1f"), string("abcde")}) {
+		write(plain);
+		REQUIRE(read(FileFlags::FILE_FLAGS_READ | FileCompressionType::AUTO_DETECT) == plain);
+	}
+	string truncated("\x1f\x8b\x08", 3);
+	write(truncated);
+	REQUIRE(read(FileFlags::FILE_FLAGS_READ) == truncated);
+	REQUIRE_THROWS(read(FileFlags::FILE_FLAGS_READ | FileCompressionType::AUTO_DETECT));
+}
+
 TEST_CASE("File format and compression come from the last path component", "[filesystem]") {
 	for (auto path : {"https://host/x.CsV.Gz?sig=a.zst", R"(\\?\C:\dir\x.CsV.Gz)", "part/x.CsV.Gz"}) {
 		auto extensions = ParseFileNameExtensions(path);

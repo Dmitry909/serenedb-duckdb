@@ -73,6 +73,9 @@ identifier_map_t<CopyOption> Binder::GetFullCopyOptionsList(const CopyFunction &
 	identifier_map_t<CopyOption> copy_options;
 	CopyOptionsInput input(copy_options);
 	function.copy_options(context, input);
+	if (function.copy_from_bind) {
+		copy_options["file_compression"] = CopyOption(LogicalType::VARCHAR, CopyOptionMode::READ_ONLY);
+	}
 
 	// first erase all options that don't match this type
 	if (mode != CopyOptionMode::READ_WRITE) {

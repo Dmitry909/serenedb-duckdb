@@ -26,6 +26,22 @@ FileCompressionType::FileCompressionType(string compression_p) : compression(std
 	}
 }
 
+FileCompressionType FileCompressionType::ParseReadOption(string value) {
+	FileCompressionType type(std::move(value));
+	if (type.IsCompressed() && type != GZIP && type != ZSTD) {
+		throw BinderException("Unknown file_compression '%s'. Expected auto, none, gzip or zstd", type.ToString());
+	}
+	return type;
+}
+
+void FileCompressionType::SetReadOption(const FileCompressionType &value, bool &specified) {
+	if (specified && *this != value) {
+		throw BinderException("compression and file_compression must specify the same codec");
+	}
+	*this = value;
+	specified = true;
+}
+
 bool FileCompressionType::operator==(const FileCompressionType &other) const {
 	return compression == other.compression;
 }
@@ -87,6 +103,24 @@ FileNameExtensions ParseFileNameExtensions(std::string_view path) {
 	name = name.substr(0, dot);
 	dot = name.rfind('.');
 	return {dot == string::npos ? string() : StringUtil::Lower(name.substr(dot + 1)), std::move(compression)};
+}
+
+FileCompressionType DetectFileCompression(std::string_view prefix, bool at_eof) {
+	constexpr std::string_view gzip = "\x1f\x8b";
+	constexpr std::string_view zstd = "\x28\xb5\x2f\xfd";
+	constexpr std::string_view skippable_tail = "\x2a\x4d\x18";
+	const bool skippable = !prefix.empty() && (static_cast<uint8_t>(prefix[0]) & 0xf0) == 0x50;
+	if (prefix.starts_with(gzip)) {
+		return FileCompressionType::GZIP;
+	}
+	if (prefix.starts_with(zstd) || (skippable && prefix.substr(1).starts_with(skippable_tail))) {
+		return FileCompressionType::ZSTD;
+	}
+	if (!at_eof && (gzip.starts_with(prefix) || zstd.starts_with(prefix) ||
+	                (skippable && skippable_tail.starts_with(prefix.substr(1))))) {
+		return FileCompressionType::AUTO_DETECT;
+	}
+	return FileCompressionType::UNCOMPRESSED;
 }
 
 bool IsFileCompressed(string path, const FileCompressionType &type) {
