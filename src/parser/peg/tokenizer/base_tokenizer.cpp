@@ -1,5 +1,6 @@
 #include "duckdb/common/array.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/parser/peg/tokenizer/tokenizer.hpp"
 #include "duckdb/parser/peg/keyword_helper.hpp"
 #include "duckdb/parser/peg/matcher/string_literal_matcher.hpp"
@@ -172,25 +173,21 @@ bool Tokenizer::IsUnterminatedState(TokenizeState state) {
 	}
 }
 
-bool Tokenizer::IsValidPrefixedInteger(std::string_view text) {
-	const auto prefix = StringUtil::CharacterToLower(text[1]);
-	idx_t i = 2;
-	do {
-		if (i < text.size() && text[i] == '_') {
-			i++;
+idx_t Tokenizer::PrefixedIntegerLength(std::string_view text) {
+	const auto prefix = text[1] | 0x20;
+	const uint32_t base = prefix == 'x' ? 16 : prefix == 'o' ? 8 : 2;
+	idx_t length = 2;
+	while (length < text.size()) {
+		idx_t digit = length;
+		if (text[digit] == '_') {
+			digit++;
 		}
-		if (i == text.size()) {
-			return false;
+		if (digit == text.size() || static_cast<uint32_t>(Blob::HexValue(text[digit])) >= base) {
+			break;
 		}
-		const char c = text[i];
-		const bool digit = prefix == 'x'   ? StringUtil::CharacterIsHex(c)
-		                   : prefix == 'o' ? c >= '0' && c <= '7'
-		                                   : c == '0' || c == '1';
-		if (!digit) {
-			return false;
-		}
-	} while (++i < text.size());
-	return true;
+		length = digit + 1;
+	}
+	return length == 2 ? 0 : length;
 }
 
 bool Tokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
@@ -387,11 +384,12 @@ bool Tokenizer::TokenizeInputInternal(TokenizerBehavior &behavior) const {
 			break;
 		case TokenizeState::NUMERIC:
 			if (i == last_pos + 1 && sql[last_pos] == '0' && CharacterIsIntegerPrefix(c)) {
-				i++;
-				while (i < sql.size() && CharacterIsIdentifierPart(sql[i])) {
-					i++;
-				}
-				if (!IsValidPrefixedInteger(sql.substr(last_pos, i - last_pos))) {
+				const auto length = PrefixedIntegerLength(sql.substr(last_pos));
+				i = last_pos + MaxValue<idx_t>(length, 2);
+				if (length == 0 || (i < sql.size() && CharacterIsIdentifierPart(sql[i]))) {
+					while (i < sql.size() && CharacterIsIdentifierPart(sql[i])) {
+						i++;
+					}
 					behavior.OnInvalidPrefixedInteger(last_pos, i);
 				}
 				if (i == sql.size()) {

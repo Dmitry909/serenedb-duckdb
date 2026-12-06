@@ -144,7 +144,7 @@ public:
 	static bool CharacterIsIdentifierPart(char c) {
 		return StringUtil::CharacterIsAlphaNumeric(c) || c == '_' || c == '$' || static_cast<uint8_t>(c) >= 0x80;
 	}
-	static bool IsValidPrefixedInteger(std::string_view text);
+	static idx_t PrefixedIntegerLength(std::string_view text);
 	static bool CharacterIsControlFlow(char c) {
 		switch (c) {
 		case '\'':

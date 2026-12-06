@@ -57,7 +57,7 @@ private:
 			return false;
 		}
 		if (token_text.size() >= 2 && token_text[0] == '0' && Tokenizer::CharacterIsIntegerPrefix(token_text[1])) {
-			if (!Tokenizer::IsValidPrefixedInteger(token_text)) {
+			if (Tokenizer::PrefixedIntegerLength(token_text) != token_text.size()) {
 				return false;
 			}
 			state.token_iterator.Advance();
