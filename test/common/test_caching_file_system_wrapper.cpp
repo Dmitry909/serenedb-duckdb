@@ -215,6 +215,9 @@ TEST_CASE("Caching wrapper preserves the seek capability of each opened handle",
 			auto pipe = wrapper->OpenFile(path(stream), FileFlags::FILE_FLAGS_READ);
 			REQUIRE(file->CanSeek());
 			REQUIRE_FALSE(pipe->CanSeek());
+			file->Seek(1);
+			REQUIRE(file->SeekPosition() == 1);
+			REQUIRE_THROWS(pipe->Seek(1));
 			char byte = 0;
 			file->Read(&byte, 1, 2);
 			REQUIRE(byte == 'c');
