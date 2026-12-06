@@ -1774,10 +1774,17 @@ Mismatch on row 1, column 1
         self.assertFalse(any(line.startswith("--- raw unittest") for line in stripped_lines))
 
     def test_generic_failure_merges_query_diagnostics_with_assertion_failure(self):
-        remote_optimizer_path = REPO_ROOT / "test" / "extension" / "test_remote_optimizer.cpp"
         query = "SELECT first_name FROM PARQUET_SCAN('data/parquet-testing/userdata1.parquet') GROUP BY first_name"
-        source_lines = remote_optimizer_path.read_text().splitlines()
-        line = next(number for number, text in enumerate(source_lines, 1) if query in text)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        remote_optimizer_path = Path(directory.name) / "test_remote_optimizer.cpp"
+        remote_optimizer_path.write_text(
+            "}\n\nREQUIRE_NO_FAIL(con1.Query(\n"
+            f'    "{query}"));\n\n'
+            "if (kill(pid, SIGKILL) != 0) {\n    FAIL();\n}\n",
+            encoding="utf8",
+        )
+        line = 4
         batch = ["Test using a remote optimizer pass in case thats important to someone"]
         stdout = """
 Filters: Test using a remote optimizer pass in case thats important to someone
@@ -1789,7 +1796,7 @@ Run with -? for options
 -------------------------------------------------------------------------------
 Test using a remote optimizer pass in case thats important to someone
 -------------------------------------------------------------------------------
-{remote_optimizer_path}:29
+{remote_optimizer_path}:1
 ...............................................................................
 
 {remote_optimizer_path}:{line}: FAILED:
