@@ -142,14 +142,13 @@ static Value PrefixedIntegerToValue(const string &text, uint32_t digit_bits) {
 }
 
 Literal Literal::Number(string text) {
-	if (PrefixedIntegerDigitBits(text) == 0) {
-		for (auto c : text) {
-			if (c == '.' || c == 'e' || c == 'E') {
-				return Literal(LiteralKind::NUMERIC, std::move(text));
-			}
-		}
+	const std::string_view view(text);
+	idx_t pos = 0;
+	while (pos < view.size() && view[pos] != '.' && view[pos] != 'e' && view[pos] != 'E') {
+		pos++;
 	}
-	return Literal(LiteralKind::INTEGER, std::move(text));
+	const bool numeric = pos < view.size() && PrefixedIntegerDigitBits(text) == 0;
+	return Literal(numeric ? LiteralKind::NUMERIC : LiteralKind::INTEGER, std::move(text));
 }
 
 Literal Literal::String(string text) {
