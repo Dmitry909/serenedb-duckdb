@@ -1,7 +1,7 @@
-# Verifies that every extension with patches also passes APPLY_PATCHES.
+# Verifies that extensions fetched from Git use their patches.
 #
 # Patches under .github/patches/extensions/<name> are only used when the matching
-# duckdb_extension_load() call passes APPLY_PATCHES. Without it the patches are
+# Git fetch passes APPLY_PATCHES. Without it the patches are
 # silently ignored, which is how the mysql_scanner, postgres_scanner,
 # sqlite_scanner and sqlsmith patches went unapplied after their GIT_TAGs were
 # bumped.
@@ -31,10 +31,19 @@ set(EXTENSION_CONFIG_BASE_DIR "${CONFIG_DIR}/extensions")
 
 # Record the extensions that ask for their patches to be applied.
 set(APPLYING "")
+set(LOCAL_SOURCES "")
+set(FETCHING_UNPATCHED "")
 macro(duckdb_extension_load NAME)
-    cmake_parse_arguments(EXT "APPLY_PATCHES;DONT_BUILD;LOAD_TESTS" "GIT_URL;GIT_TAG" "" ${ARGN})
+    cmake_parse_arguments(EXT "APPLY_PATCHES;DONT_BUILD;LOAD_TESTS" "GIT_URL;GIT_TAG;SOURCE_DIR" "" ${ARGN})
     if(EXT_APPLY_PATCHES)
+        if(NOT EXT_GIT_URL OR EXT_DONT_BUILD)
+            message(FATAL_ERROR "${NAME}: APPLY_PATCHES requires a Git fetch")
+        endif()
         list(APPEND APPLYING "${NAME}")
+    elseif(EXT_GIT_URL AND NOT EXT_DONT_BUILD)
+        list(APPEND FETCHING_UNPATCHED "${NAME}")
+    elseif(EXT_SOURCE_DIR AND NOT EXT_DONT_BUILD)
+        list(APPEND LOCAL_SOURCES "${NAME}")
     endif()
 endmacro()
 # What gets linked does not matter for patches.
@@ -77,7 +86,8 @@ list(SORT HAVING)
 
 set(ERRORS "")
 foreach(name ${HAVING})
-    if(NOT "${name}" IN_LIST APPLYING)
+    if("${name}" IN_LIST FETCHING_UNPATCHED OR
+       (NOT "${name}" IN_LIST APPLYING AND NOT "${name}" IN_LIST LOCAL_SOURCES))
         list(LENGTH PATCHES_${name} count)
         if(count EQUAL 1)
             set(text "${name}: 1 patch exists, no APPLY_PATCHES")
