@@ -48,19 +48,26 @@ void BlockCopyStore::Load(idx_t limit) {
 	};
 	vector<Found> found;
 	vector<string> strays;
-	fs.ListFiles(directory, [&](const string &file_name, bool is_dir) {
-		if (is_dir) {
+	fs.ListFiles(directory, [&](OpenFileInfo &info) {
+		if (FileSystem::IsDirectory(info)) {
 			return;
 		}
-		const auto path = fs.JoinPath(directory, file_name);
-		BlockCopyName name;
-		const auto stats = BlockCopyName::TryParse(file_name, name) && !name.OfRun() ? fs.GetStatsIfExists(path)
-		                                                                             : optional<FileMetadata>();
-		if (!stats || stats->file_size < int64_t(sizeof(CopyHeader))) {
-			strays.push_back(path);
+		auto path = fs.JoinPath(directory, info.path);
+		const auto &listed = info.extended_info;
+		Found copy;
+		if (!BlockCopyName::TryParse(info.path, copy.name) || copy.name.OfRun()) {
+			copy.size = 0;
+		} else if (!listed || !listed->TryGetOption("file_size", copy.size) ||
+		           !listed->TryGetOption("last_modified", copy.modified)) {
+			const auto stats = fs.GetStatsIfExists(path);
+			copy.size = stats && stats->file_size > 0 ? idx_t(stats->file_size) : 0;
+			copy.modified = stats ? stats->last_modification_time : timestamp_t();
+		}
+		if (copy.size < sizeof(CopyHeader)) {
+			strays.push_back(std::move(path));
 			return;
 		}
-		found.push_back({name, NumericCast<idx_t>(stats->file_size), stats->last_modification_time});
+		found.push_back(copy);
 	});
 	std::sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.modified < b.modified; });
 	idx_t total = 0;
