@@ -343,6 +343,7 @@ TEST_CASE("Reading the progress of an interrupted scan of two globs leaves the s
           "[progress-bar]") {
 	DuckDB db(nullptr);
 	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET GLOBAL threads=2"));
 	std::mutex mu;
 	std::condition_variable cv;
 	bool entered = false;
