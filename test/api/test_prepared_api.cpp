@@ -1,5 +1,7 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 
 using namespace duckdb;
 
@@ -612,4 +614,42 @@ TEST_CASE("Test prepared statements with extension that can request a rebind", "
 
 	// SetVariableStatement
 	REQUIRE_NO_FAIL(con.Prepare("SET VARIABLE test_var = ?")->Execute(42));
+}
+
+TEST_CASE("A RETURNING list hands its statement the databases and functions it binds", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	ScalarFunction unsafe("unsafe_identity", {LogicalType::INTEGER}, LogicalType::INTEGER,
+	                      [](DataChunk &args, ExpressionState &, Vector &result) { result.Reference(args.data[0]); });
+	unsafe.SetParallelUnsafe(true);
+	ExtensionLoader(*db.instance, "returning_properties").RegisterFunction(unsafe);
+	REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS other"));
+	REQUIRE_NO_FAIL(con.Query("CREATE SEQUENCE other.seq"));
+	REQUIRE_NO_FAIL(con.Query("SELECT nextval('other.seq')"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE triggered(i INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE fired(i INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TRIGGER fire BEFORE INSERT ON triggered FOR EACH STATEMENT "
+	                          "INSERT INTO fired VALUES (1)"));
+
+	for (const string table : {"t", "triggered"}) {
+		REQUIRE_NO_FAIL(con.Query("SET VARIABLE returned = 1"));
+		auto reads = con.Prepare("INSERT INTO " + table +
+		                         " VALUES (1) RETURNING unsafe_identity(i), currval('other.seq'), "
+		                         "getvariable('returned')");
+		REQUIRE(!reads->HasError());
+		REQUIRE(reads->GetStatementProperties().parallel_unsafe);
+		REQUIRE(reads->GetStatementProperties().read_databases.count(Identifier("other")));
+		auto result = reads->Execute();
+		REQUIRE(CHECK_COLUMN(result, 0, {1}));
+		REQUIRE(CHECK_COLUMN(result, 1, {1}));
+		REQUIRE(CHECK_COLUMN(result, 2, {1}));
+		REQUIRE_NO_FAIL(con.Query("SET VARIABLE returned = 2"));
+		result = reads->Execute();
+		REQUIRE(CHECK_COLUMN(result, 2, {2}));
+
+		auto writes = con.Prepare("INSERT INTO " + table + " VALUES (2) RETURNING nextval('other.seq')");
+		REQUIRE(!writes->HasError());
+		REQUIRE(writes->GetStatementProperties().modified_databases.count(Identifier("other")));
+	}
 }

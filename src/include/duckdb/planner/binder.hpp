@@ -580,6 +580,7 @@ public:
 	void SetCanContainNulls(bool can_contain_nulls);
 	bool CanContainNulls() const;
 	void SetAlwaysRequireRebind();
+	void AdoptStatementProperties(Binder &other);
 	void SetInsideSubquery();
 	bool IsInsideSubquery() const;
 

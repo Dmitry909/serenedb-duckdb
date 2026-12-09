@@ -552,6 +552,7 @@ BoundStatement Binder::ExpandTriggers(QueryNode &node, TableCatalogEntry &table,
 	properties.result_eagerness = ResultEagerness::FORCED;
 	properties.return_type = StatementReturnType::QUERY_RESULT;
 	AdoptPrivilegeChecks(*returning_binder_owner);
+	AdoptStatementProperties(*returning_binder_owner);
 	return result;
 }
 

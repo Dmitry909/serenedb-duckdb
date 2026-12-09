@@ -455,6 +455,23 @@ void Binder::SetAlwaysRequireRebind() {
 	properties.always_require_rebind = true;
 }
 
+void Binder::AdoptStatementProperties(Binder &other) {
+	auto &properties = GetStatementProperties();
+	auto &source = other.GetStatementProperties();
+	D_ASSERT(&source != &properties);
+	for (auto &[name, identity] : source.read_databases) {
+		auto entry = properties.read_databases.emplace(name, identity);
+		D_ASSERT(entry.first->second == identity);
+	}
+	for (auto &[name, modification] : source.modified_databases) {
+		auto entry = properties.modified_databases.emplace(name, modification);
+		D_ASSERT(entry.first->second.identity == modification.identity);
+		entry.first->second.modifications |= modification.modifications;
+	}
+	properties.parallel_unsafe |= source.parallel_unsafe;
+	properties.always_require_rebind |= source.always_require_rebind;
+}
+
 void Binder::AddTableName(string table_name) {
 	global_binder_state->table_names.insert(std::move(table_name));
 }
@@ -686,6 +703,7 @@ BoundStatement Binder::BindReturning(QueryNode &node, vector<unique_ptr<ParsedEx
 	properties.result_eagerness = ResultEagerness::FORCED;
 	properties.return_type = StatementReturnType::QUERY_RESULT;
 	AdoptPrivilegeChecks(*binder);
+	AdoptStatementProperties(*binder);
 	return result;
 }
 
