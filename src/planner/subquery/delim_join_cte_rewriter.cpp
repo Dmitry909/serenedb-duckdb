@@ -946,6 +946,56 @@ static void ReplaceOperatorBindings(LogicalOperator &op, const vector<ColumnBind
 	replacer.VisitOperator(op);
 }
 
+static bool CapturesThrowingReplacement(const Expression &expr, const vector<ColumnBinding> &bindings,
+                                        const vector<unique_ptr<Expression>> &expressions) {
+	if (!ExpressionIterator::CapturesErrors(expr)) {
+		return false;
+	}
+	bool captures = false;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expr, [&](const BoundColumnRefExpression &colref) {
+		if (captures || colref.Depth() != 0) {
+			return;
+		}
+		auto index = FindBindingIndex(bindings, colref.Binding());
+		captures = index.IsValid() && expressions[index.GetIndex()]->CanThrow();
+	});
+	return captures;
+}
+
+static bool CapturesThrowingReplacement(const LogicalOperator &op, const LogicalOperator &rewritten,
+                                        const vector<ColumnBinding> &bindings,
+                                        const vector<unique_ptr<Expression>> &expressions) {
+	if (&op == &rewritten) {
+		return false;
+	}
+	bool captures = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expr) {
+		captures = captures || CapturesThrowingReplacement(**expr, bindings, expressions);
+	});
+	return captures ||
+	       std::any_of(op.children.begin(), op.children.end(), [&](const unique_ptr<LogicalOperator> &child) {
+		       return CapturesThrowingReplacement(*child, rewritten, bindings, expressions);
+	       });
+}
+
+static bool RewriteCapturesErrors(const LogicalOperator &root, const LogicalOperator &rewritten,
+                                  const vector<ColumnBinding> &bindings,
+                                  const vector<unique_ptr<Expression>> &expressions) {
+	return std::any_of(expressions.begin(), expressions.end(),
+	                   [](const unique_ptr<Expression> &expr) { return expr->CanThrow(); }) &&
+	       CapturesThrowingReplacement(root, rewritten, bindings, expressions);
+}
+
+static unique_ptr<Expression> ComposeExpression(const Expression &expr, const vector<ColumnBinding> &bindings,
+                                                const vector<unique_ptr<Expression>> &expressions) {
+	if (CapturesThrowingReplacement(expr, bindings, expressions)) {
+		return nullptr;
+	}
+	auto result = expr.Copy();
+	ReplaceExpressionBindings(result, bindings, expressions);
+	return result;
+}
+
 class GeneratedDedupRefEliminator {
 public:
 	GeneratedDedupRefEliminator(ClientContext &context, unique_ptr<LogicalOperator> &delim_join_op,
@@ -1024,8 +1074,10 @@ unique_ptr<GeneratedDedupRef> GeneratedDedupRefEliminator::GetGeneratedDedupRef(
 		}
 		if (collect_filters) {
 			for (auto &expr : filter.expressions) {
-				auto filter_expr = expr->Copy();
-				ReplaceExpressionBindings(filter_expr, result->output_bindings, result->output_expressions);
+				auto filter_expr = ComposeExpression(*expr, result->output_bindings, result->output_expressions);
+				if (!filter_expr) {
+					return nullptr;
+				}
 				result->filters.push_back(std::move(filter_expr));
 			}
 		}
@@ -1047,8 +1099,10 @@ unique_ptr<GeneratedDedupRef> GeneratedDedupRefEliminator::GetGeneratedDedupRef(
 		result->output_expressions.clear();
 		result->output_expressions.reserve(projection.expressions.size());
 		for (auto &expr : projection.expressions) {
-			auto rewritten_expr = expr->Copy();
-			ReplaceExpressionBindings(rewritten_expr, child_bindings, child_expressions);
+			auto rewritten_expr = ComposeExpression(*expr, child_bindings, child_expressions);
+			if (!rewritten_expr) {
+				return nullptr;
+			}
 			result->output_expressions.push_back(std::move(rewritten_expr));
 		}
 		result->has_projection = true;
@@ -1418,6 +1472,9 @@ bool GeneratedDedupRefEliminator::PreserveJoinAsSemi(unique_ptr<LogicalOperator>
 		}
 		generated_output_replacements.push_back(std::move(rewritten_expr));
 	}
+	if (RewriteCapturesErrors(rewrite_root, *join, dedup_ref->output_bindings, generated_output_replacements)) {
+		return false;
+	}
 
 	if (dedup_idx == 0) {
 		std::swap(comparison_join.children[0], comparison_join.children[1]);
@@ -1532,6 +1589,9 @@ bool GeneratedDedupRefEliminator::PreserveFilterCrossProductAsSemi(unique_ptr<Lo
 		}
 		generated_output_replacements.push_back(std::move(rewritten_expr));
 	}
+	if (RewriteCapturesErrors(rewrite_root, *filter_op, dedup_ref->output_bindings, generated_output_replacements)) {
+		return false;
+	}
 
 	auto semi_join = make_uniq<LogicalComparisonJoin>(JoinType::SEMI);
 	semi_join->conditions = std::move(semi_conditions);
@@ -1644,6 +1704,9 @@ bool GeneratedDedupRefEliminator::RemoveJoin(unique_ptr<LogicalOperator> &join, 
 			return false;
 		}
 		generated_output_replacements.push_back(std::move(rewritten_expr));
+	}
+	if (RewriteCapturesErrors(rewrite_root, *join, dedup_ref->output_bindings, generated_output_replacements)) {
+		return false;
 	}
 
 	vector<unique_ptr<Expression>> filter_expressions;
@@ -1982,8 +2045,10 @@ unique_ptr<GeneratedDedupRef> GeneratedDomainJoinEliminator::GetGeneratedDedupRe
 		}
 		if (collect_filters) {
 			for (auto &expr : filter.expressions) {
-				auto filter_expr = expr->Copy();
-				ReplaceExpressionBindings(filter_expr, result->output_bindings, result->output_expressions);
+				auto filter_expr = ComposeExpression(*expr, result->output_bindings, result->output_expressions);
+				if (!filter_expr) {
+					return nullptr;
+				}
 				result->filters.push_back(std::move(filter_expr));
 			}
 		}
@@ -2005,8 +2070,10 @@ unique_ptr<GeneratedDedupRef> GeneratedDomainJoinEliminator::GetGeneratedDedupRe
 		result->output_expressions.clear();
 		result->output_expressions.reserve(projection.expressions.size());
 		for (auto &expr : projection.expressions) {
-			auto rewritten_expr = expr->Copy();
-			ReplaceExpressionBindings(rewritten_expr, child_bindings, child_expressions);
+			auto rewritten_expr = ComposeExpression(*expr, child_bindings, child_expressions);
+			if (!rewritten_expr) {
+				return nullptr;
+			}
 			result->output_expressions.push_back(std::move(rewritten_expr));
 		}
 		result->has_projection = true;
@@ -2042,8 +2109,10 @@ unique_ptr<GeneratedDomainRef> GeneratedDomainJoinEliminator::GetGeneratedDomain
 			return nullptr;
 		}
 		for (auto &expr : filter.expressions) {
-			auto filter_expr = expr->Copy();
-			ReplaceExpressionBindings(filter_expr, result->output_bindings, result->output_expressions);
+			auto filter_expr = ComposeExpression(*expr, result->output_bindings, result->output_expressions);
+			if (!filter_expr) {
+				return nullptr;
+			}
 			result->filters.push_back(std::move(filter_expr));
 		}
 		return result;
@@ -2064,8 +2133,10 @@ unique_ptr<GeneratedDomainRef> GeneratedDomainJoinEliminator::GetGeneratedDomain
 		result->output_expressions.clear();
 		result->output_expressions.reserve(projection.expressions.size());
 		for (auto &expr : projection.expressions) {
-			auto rewritten_expr = expr->Copy();
-			ReplaceExpressionBindings(rewritten_expr, child_bindings, child_expressions);
+			auto rewritten_expr = ComposeExpression(*expr, child_bindings, child_expressions);
+			if (!rewritten_expr) {
+				return nullptr;
+			}
 			result->output_expressions.push_back(std::move(rewritten_expr));
 		}
 		return result;
@@ -2111,8 +2182,10 @@ unique_ptr<GeneratedDomainRef> GeneratedDomainJoinEliminator::GetGeneratedDomain
 		}
 		if (collect_filters) {
 			for (auto &expr : filter.expressions) {
-				auto filter_expr = expr->Copy();
-				ReplaceExpressionBindings(filter_expr, result->output_bindings, result->output_expressions);
+				auto filter_expr = ComposeExpression(*expr, result->output_bindings, result->output_expressions);
+				if (!filter_expr) {
+					return nullptr;
+				}
 				result->filters.push_back(std::move(filter_expr));
 			}
 		}
@@ -2134,8 +2207,10 @@ unique_ptr<GeneratedDomainRef> GeneratedDomainJoinEliminator::GetGeneratedDomain
 		result->output_expressions.clear();
 		result->output_expressions.reserve(projection.expressions.size());
 		for (auto &expr : projection.expressions) {
-			auto rewritten_expr = expr->Copy();
-			ReplaceExpressionBindings(rewritten_expr, child_bindings, child_expressions);
+			auto rewritten_expr = ComposeExpression(*expr, child_bindings, child_expressions);
+			if (!rewritten_expr) {
+				return nullptr;
+			}
 			result->output_expressions.push_back(std::move(rewritten_expr));
 		}
 		return result;
@@ -2258,6 +2333,9 @@ bool GeneratedDomainJoinEliminator::RemoveGeneratedDedupJoin(unique_ptr<LogicalO
 			return false;
 		}
 		generated_output_replacements.push_back(std::move(rewritten_expr));
+	}
+	if (RewriteCapturesErrors(*rewrite_root, *join, dedup_ref->output_bindings, generated_output_replacements)) {
+		return false;
 	}
 
 	vector<unique_ptr<Expression>> filter_expressions;
@@ -2385,6 +2463,9 @@ bool GeneratedDomainJoinEliminator::RemoveGeneratedDomainJoin(unique_ptr<Logical
 			return false;
 		}
 		domain_output_replacements.push_back(std::move(rewritten_expr));
+	}
+	if (RewriteCapturesErrors(*rewrite_root, *join, domain_ref->output_bindings, domain_output_replacements)) {
+		return false;
 	}
 
 	vector<unique_ptr<Expression>> filter_expressions;

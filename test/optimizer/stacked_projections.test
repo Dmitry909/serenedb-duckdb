@@ -145,6 +145,39 @@ SELECT count(*) FROM sp_secure WHERE (TRY(a) + v::VARCHAR::INTEGER) IS NOT NULL
 ----
 Conversion Error
 
+# a flattened correlated subquery keeps a column that can throw below a TRY that reads it
+statement error
+SELECT v, (SELECT TRY(s.y) FROM (SELECT ('x' || r.v)::INTEGER AS y, r.v AS k) s JOIN sp AS o ON o.v = s.k) FROM sp AS r
+----
+Conversion Error
+
+statement error
+SELECT r.v, l.y FROM sp AS r, LATERAL (SELECT TRY(s.y) AS y FROM (SELECT ('x' || r.v)::INTEGER AS y, r.v AS k) s JOIN sp AS o ON o.v = s.k) l
+----
+Conversion Error
+
+statement error
+SELECT v, (SELECT z FROM (SELECT TRY(y) AS z, k FROM (SELECT ('x' || r.v)::INTEGER AS y, r.v AS k) s) s2 JOIN sp AS o ON o.v = s2.k) FROM sp AS r
+----
+Conversion Error
+
+statement error
+SELECT v, (SELECT count(*) FROM (SELECT * FROM (SELECT ('x' || r.v)::INTEGER AS y, r.v AS k) s WHERE TRY(y) IS NULL) s2 JOIN sp AS o ON o.v = s2.k) FROM sp AS r
+----
+Conversion Error
+
+query II
+SELECT v, (SELECT TRY(('x' || s.k)::INTEGER) FROM (SELECT r.v AS k) s JOIN sp AS o ON o.v = s.k) AS y FROM sp AS r ORDER BY v LIMIT 2
+----
+0	NULL
+1	NULL
+
+query II
+SELECT v, (SELECT TRY(s.y) FROM (SELECT r.v + 1 AS y, r.v AS k) s JOIN sp AS o ON o.v = s.k) AS y FROM sp AS r ORDER BY v LIMIT 2
+----
+0	1
+1	2
+
 statement ok
 SET disabled_optimizers TO ''
 
