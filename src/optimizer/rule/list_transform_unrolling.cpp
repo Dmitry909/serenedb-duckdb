@@ -8,6 +8,9 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 
@@ -44,6 +47,14 @@ unique_ptr<Expression> ListTransformUnrollingRule::Apply(LogicalOperator &op, ve
 	auto &elements = list.GetChildrenMutable();
 	if (list.Function().GetName() != "list_value" || elements.empty() ||
 	    (elements.size() != 1 && !IsConstantExtract(rewriter.CurrentParent()))) {
+		return nullptr;
+	}
+	const auto can_throw = [](const unique_ptr<Expression> &argument) {
+		return argument->CanThrow();
+	};
+	if (ExpressionIterator::CapturesErrors(*children[1]->Cast<BoundLambdaExpression>().LambdaExpr()) &&
+	    (std::any_of(elements.begin(), elements.end(), can_throw) ||
+	     std::any_of(children.begin() + 2, children.end(), can_throw))) {
 		return nullptr;
 	}
 	auto &bind_data = transform.BindInfo()->Cast<ListLambdaBindData>();

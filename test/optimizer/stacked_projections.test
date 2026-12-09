@@ -98,6 +98,23 @@ SELECT TRY(a || 'x') AS b FROM (SELECT v::VARCHAR AS a, w FROM sp) WHERE w = 1 O
 100x
 103x
 
+# list_transform is not unrolled into its lambda when the lambda's TRY would take in an element that can throw
+statement error
+SELECT list_transform([('x' || v)::INTEGER], lambda x: TRY(x)) FROM sp
+----
+Conversion Error
+
+statement error
+SELECT count(*) FROM (SELECT list_transform([('x' || v)::INTEGER], lambda x: TRY(x)) AS l FROM sp) WHERE l[1] IS NOT NULL
+----
+Conversion Error
+
+query I
+SELECT list_transform([v], lambda x: TRY(('x' || x)::INTEGER)) AS l FROM sp ORDER BY v LIMIT 2
+----
+[NULL]
+[NULL]
+
 # partial aggregate pushdown keeps the projections between an aggregate that captures errors and its join
 statement error
 SELECT w, sum(TRY(a + 1)) AS s FROM (SELECT sp.w, ('x' || sp.v)::INTEGER AS a FROM sp JOIN sp AS other ON sp.v = other.v) GROUP BY w
