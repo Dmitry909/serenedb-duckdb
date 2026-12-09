@@ -152,26 +152,21 @@ BoundStatement Binder::Bind(ExecuteStatement &stmt) {
 		prepared_planner.parameter_type_hints = stored.parameter_type_hints;
 		prepared = prepared_planner.PrepareSQLStatement(stored.unbound_statement->Copy());
 		rebound_plan = std::move(prepared_planner.plan);
-		if (prepared->types != stored.types && prepared->types.size() == stored.types.size() &&
-		    ResultTypesAreFixed(stored, bind_values)) {
-			auto declared = stored.types;
-			if (!stored.IsCurrent(context)) {
-				Planner generic_planner(context);
-				generic_planner.parameter_type_hints = stored.parameter_type_hints;
-				auto generic = generic_planner.PrepareSQLStatement(stored.unbound_statement->Copy());
-				auto &current = generic->properties.bound_all_parameters ? *generic : *prepared;
-				VerifyResultTypes(stmt, stored, current, bind_values);
-				declared = current.types;
+		auto planned_by = prepared_planner.binder;
+		if (prepared->types != stored.types && ResultTypesAreFixed(stored, bind_values)) {
+			Planner generic_planner(context);
+			generic_planner.parameter_type_hints = stored.parameter_type_hints;
+			auto generic = generic_planner.PrepareSQLStatement(stored.unbound_statement->Copy());
+			if (generic->properties.bound_all_parameters) {
+				prepared = std::move(generic);
+				rebound_plan = std::move(generic_planner.plan);
+				planned_by = generic_planner.binder;
 			}
-			rebound_plan =
-			    prepared_planner.binder->CastLogicalOperatorToTypes(prepared->types, declared, std::move(rebound_plan));
-			prepared->types = std::move(declared);
-		} else {
-			VerifyResultTypes(stmt, stored, *prepared, bind_values);
 		}
+		VerifyResultTypes(stmt, stored, *prepared, bind_values);
 		prepared->parameter_type_hints = stored.parameter_type_hints;
 		D_ASSERT(prepared->properties.bound_all_parameters);
-		global_binder_state->bound_tables = prepared_planner.binder->global_binder_state->bound_tables;
+		global_binder_state->bound_tables = planned_by->global_binder_state->bound_tables;
 	}
 	// copy the properties of the prepared statement into the planner
 	auto &properties = GetStatementProperties();
