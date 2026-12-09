@@ -660,9 +660,11 @@ TEST_CASE("Cached Parquet metadata is that of one file size although the validat
 	FileSystem::GetFileSystem(*db.instance).RegisterSubSystem(make_uniq<UnchangedValidatorsFileSystem>(has_tag));
 	Connection con(db);
 	REQUIRE_NO_FAIL(con.Query("SET parquet_metadata_cache = true"));
-	const auto path = TestCreatePath("test_efc_unchanged_validators_1.parquet");
-	const auto other = TestCreatePath("test_efc_unchanged_validators_2.parquet");
+	const auto first = TestCreatePath("test_efc_unchanged_validators_1.parquet");
+	const auto second = TestCreatePath("test_efc_unchanged_validators_2.parquet");
 	const auto both = TestCreatePath("test_efc_unchanged_validators_*.parquet");
+	const auto &path = listed ? second : first;
+	const auto &other = listed ? first : second;
 	REQUIRE_NO_FAIL(con.Query("COPY (SELECT 42 AS i) TO '" + other + "' (FORMAT parquet)"));
 	for (const int64_t rows : {10, 5000, 1000}) {
 		FileSystem::CreateLocal()->TryRemoveFile(path);
@@ -677,8 +679,8 @@ TEST_CASE("Cached Parquet metadata is that of one file size although the validat
 			REQUIRE(CHECK_COLUMN(result, 1, {Value::BIGINT(rows - 1)}));
 		}
 	}
-	FileSystem::CreateLocal()->TryRemoveFile(path);
-	FileSystem::CreateLocal()->TryRemoveFile(other);
+	FileSystem::CreateLocal()->TryRemoveFile(first);
+	FileSystem::CreateLocal()->TryRemoveFile(second);
 }
 
 TEST_CASE("Long-lived handle does not use cache after the freshness deadline", "[external_file_cache]") {
