@@ -851,7 +851,7 @@ TEST_CASE("V2 table: progress callback reports scan progress", "[capi_v2][table_
 	hook_probe = HookProbe {};
 
 	// Single-threaded so all execution happens in our steps, and the progress
-	// bar enabled so the engine polls the scan for progress at all.
+	// bar enabled so a progress read polls the scan at all.
 	for (const char *setup_sql :
 	     {"SET GLOBAL threads=1", "SET enable_progress_bar=true", "SET enable_progress_bar_print=false"}) {
 		ExecSQL(fx.conn, setup_sql);
@@ -872,8 +872,9 @@ TEST_CASE("V2 table: progress callback reports scan progress", "[capi_v2][table_
 	duckdb_v2_result_handle r = nullptr;
 	REQUIRE(Query(fx.conn, "SELECT * FROM my_progress(1000000)", &r, nullptr) == DUCKDB_V2_ERROR_NONE);
 
-	// The round count is timing-dependent, so the loop latches instead of asserting.
+	// The round count is timing-dependent, so both the step and the read latch instead of asserting.
 	auto step_rc = DUCKDB_V2_ERROR_NONE;
+	bool progress_reads_ok = true;
 	idx_t rows = 0;
 	while (true) {
 		duckdb_v2_data_chunk_handle chunk = nullptr;
@@ -882,6 +883,9 @@ TEST_CASE("V2 table: progress callback reports scan progress", "[capi_v2][table_
 		if (step_rc != DUCKDB_V2_ERROR_NONE) {
 			break;
 		}
+		bool read_ok = false;
+		ReadProgress(fx.conn, &read_ok);
+		progress_reads_ok = progress_reads_ok && read_ok;
 		if (chunk) {
 			idx_t size = 0;
 			duckdb_v2_data_chunk_get_size(chunk, &size, nullptr);
@@ -893,6 +897,7 @@ TEST_CASE("V2 table: progress callback reports scan progress", "[capi_v2][table_
 		}
 	}
 	REQUIRE(step_rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(progress_reads_ok);
 	REQUIRE(rows == 1000000);
 	REQUIRE(hook_probe.progress_calls >= 1);
 	REQUIRE(hook_probe.progress_saw_global_state);
