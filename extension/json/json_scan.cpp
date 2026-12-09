@@ -1,4 +1,5 @@
 #include "json_scan.hpp"
+#include "duckdb/common/file_name_extensions.hpp"
 #include "duckdb/formats/copy_options.hpp"
 #include "duckdb/common/bind_helpers.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -160,8 +161,7 @@ bool JSONScan::ParseOption(ClientContext &context, const Identifier &key, const 
 		return true;
 	}
 	if (key == "compression" || key == "file_compression") {
-		options.compression.SetReadOption(FileCompressionType::ParseReadOption(StringValue::Get(value)),
-		                                  options.compression_specified);
+		options.compression.SetReadOption(FileCompressionType(StringValue::Get(value)), options.compression_specified);
 		return true;
 	}
 	if (key == "array") {
@@ -322,9 +322,8 @@ void JSONScan::BindSchema(ClientContext &context, JSONScanData &json_data, Multi
 
 	// Reading GeoJSON is opt-in, but a .geojson / .geojsonl file name is opt-in enough
 	if (!options.geojson.has_value()) {
-		const auto first_file = files.GetFirstFile().path;
-		options.geojson =
-		    StringUtil::CIEndsWith(first_file, ".geojson") || StringUtil::CIEndsWith(first_file, ".geojsonl");
+		const auto format = ParseFileNameExtensions(files.GetFirstFile().path).format;
+		options.geojson = format == "geojson" || format == "geojsonl";
 	}
 	// COPY ... FROM hardcodes RECORDS because it takes its columns from the target table. For GeoJSON we still
 	// need to know whether those columns live in a Feature's "properties", so let the structure decide.
