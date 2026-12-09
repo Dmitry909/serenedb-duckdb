@@ -3,11 +3,15 @@
 #include "catch.hpp"
 #include "duckdb/common/progress_bar/display/terminal_progress_bar_display.hpp"
 #include "duckdb/common/progress_bar/progress_bar.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "test_helpers.hpp"
 
+#include <condition_variable>
 #include <duckdb/execution/executor.hpp>
 #include <future>
+#include <mutex>
 #include <thread>
 
 using namespace duckdb;
@@ -333,5 +337,51 @@ TEST_CASE("Test Progress Bar read while only the workers run the query", "[progr
 	result->Complete();
 	REQUIRE_FALSE(result->HasError());
 	REQUIRE(result->Collection().GetRows().GetValue(0, 0).ToString() == "49999995000000");
+}
+
+TEST_CASE("Reading the progress of an interrupted scan of two globs leaves the second glob to the scan",
+          "[progress-bar]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	std::mutex mu;
+	std::condition_variable cv;
+	bool entered = false;
+	bool open = false;
+	ExtensionLoader(*db.instance, "progress_gate")
+	    .RegisterFunction(ScalarFunction("gate", {LogicalType::BIGINT}, LogicalType::BIGINT,
+	                                     [&](DataChunk &args, ExpressionState &, Vector &result) {
+		                                     std::unique_lock<std::mutex> lock(mu);
+		                                     entered = true;
+		                                     cv.notify_all();
+		                                     cv.wait(lock, [&] { return open; });
+		                                     result.Reference(args.data[0]);
+	                                     }));
+	const auto first = TestCreatePath("progress_glob_a.csv");
+	const auto second = TestCreatePath("progress_glob_b.csv");
+	REQUIRE_NO_FAIL(con.Query("COPY (SELECT range AS i FROM range(1000)) TO '" + first + "'"));
+	REQUIRE_NO_FAIL(con.Query("COPY (SELECT range AS i FROM range(1000)) TO '" + second + "'"));
+	REQUIRE_NO_FAIL(con.Query("PRAGMA enable_progress_bar"));
+	REQUIRE_NO_FAIL(con.Query("PRAGMA disable_print_progress_bar"));
+
+	auto result = con.Submit("SELECT sum(gate(i)) FROM read_csv(['" + TestCreatePath("progress_glob_a*.csv") + "', '" +
+	                         TestCreatePath("progress_glob_b*.csv") + "'])");
+	REQUIRE_FALSE(result->HasError());
+	{
+		std::unique_lock<std::mutex> lock(mu);
+		cv.wait(lock, [&] { return entered; });
+	}
+	con.Interrupt();
+	QueryProgress progress;
+	REQUIRE_NOTHROW(progress = con.context->GetQueryProgress());
+	REQUIRE(progress.GetPercentage() <= 100);
+	{
+		std::lock_guard<std::mutex> lock(mu);
+		open = true;
+	}
+	cv.notify_all();
+	result->Complete();
+	REQUIRE(result->HasError());
+	con.context->ClearInterrupt();
+	REQUIRE_NO_FAIL(con.Query("SELECT 42"));
 }
 #endif

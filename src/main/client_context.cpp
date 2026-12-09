@@ -388,8 +388,12 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatement(ClientC
 QueryProgress ClientContext::GetQueryProgress() {
 	lock_guard<mutex> guard(query_progress_lock);
 	if (read_progress_bar) {
-		read_progress_bar->Update(false);
-		query_progress = read_progress_bar->GetDetailedQueryProgress();
+		try {
+			read_progress_bar->Update(false);
+			query_progress = read_progress_bar->GetDetailedQueryProgress();
+		} catch (std::exception &) {
+			query_progress.Initialize();
+		}
 	}
 	return query_progress;
 }

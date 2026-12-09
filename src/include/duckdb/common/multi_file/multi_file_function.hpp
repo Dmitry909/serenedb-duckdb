@@ -1882,24 +1882,10 @@ public:
 			return 100.0 * static_cast<double>(gstate.planned_claim) / static_cast<double>(gstate.planned_files.size());
 		}
 
-		// get the file count - for >100 files we allow a lower bound to be given instead
-		auto count_info = gstate.file_list.GetFileCount(100);
-		while (count_info.type != FileExpansionType::ALL_FILES_EXPANDED) {
-			// the entire glob has not yet been expanded - we don't know how many files there are exactly
-			// we try to postpone expanding the glob by only expanding it once we have scanned 1% of the files
-			// check if we have reached AT LEAST 1% of progress
-			idx_t one_percent_min = count_info.count / 100;
-			if (gstate.completed_file_index < one_percent_min) {
-				// we have not - just report 0%
-				return 0.0;
-			}
-			// we have reached 1% given the currently known (incomplete) list of files
-			// retrieve more files to scan
-			count_info = gstate.file_list.GetFileCount(count_info.count + 1);
-		}
+		auto count_info = gstate.file_list.GetFileCount();
 		auto total_count = count_info.count;
 		if (total_count == 0) {
-			return 100.0;
+			return count_info.type == FileExpansionType::ALL_FILES_EXPANDED ? 100.0 : 0.0;
 		}
 		unique_lock<mutex> parallel_lock(gstate.lock);
 		double total_progress = 100.0 * static_cast<double>(gstate.completed_file_index);
