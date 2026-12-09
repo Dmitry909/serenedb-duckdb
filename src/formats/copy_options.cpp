@@ -482,8 +482,10 @@ bool ParseDuckDBBaseOption(const CopyDialect &dialect, const Identifier &key, co
 		option.texts = DuckDBNulls(dialect, value, key);
 	} else if (key == "compression" || (dialect.from && key == "file_compression")) {
 		option.id = CopyOptionId::COMPRESSION;
-		option.compression =
-		    dialect.from ? ParseFileCompressionOption(value) : FileCompressionType(CopyOptionString(value, key));
+		if (dialect.from && value.IsNull()) {
+			throw BinderException("file_compression requires a non-NULL codec");
+		}
+		option.compression = FileCompressionType(CopyOptionString(value, key));
 	} else if (key == "strict_mode") {
 		option.id = CopyOptionId::STRICT_MODE;
 		option.flag = CopyOptionBool(value, key);

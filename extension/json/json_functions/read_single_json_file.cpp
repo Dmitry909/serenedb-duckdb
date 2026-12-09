@@ -26,11 +26,13 @@ struct ReadSingleJSONFileData : public JSONScanData {
 		return std::move(bind_source);
 	}
 
-	void SetBindSource(shared_ptr<JsonSource> source) {
+	void SetBindSource(shared_ptr<JsonSource> source, bool schema_only = false) {
 		lock_guard<mutex> guard(bind_source_lock);
 		seekable = !source->Stream();
 		file_size = source->FileSize();
-		bind_source = std::move(source);
+		if (!schema_only || source->Stream()) {
+			bind_source = std::move(source);
+		}
 	}
 
 private:
@@ -146,8 +148,8 @@ static unique_ptr<FunctionData> ReadSingleJSONFileBind(ClientContext &context, T
 	JSONScan::FinalizeBind(*result, names);
 	result->types = return_types;
 	if (!sampled_sources.empty() && sampled_sources[0]) {
-		result->SetBindSource(std::move(sampled_sources[0]));
-	} else {
+		result->SetBindSource(std::move(sampled_sources[0]), file_input.schema_only);
+	} else if (!file_input.schema_only || !file_input.multi_file_scan) {
 		result->SetBindSource(make_shared_ptr<JsonSource>(context, result->file, options.compression));
 	}
 	return std::move(result);

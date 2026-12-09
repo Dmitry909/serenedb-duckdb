@@ -2220,6 +2220,38 @@ TEST_CASE("Test long paths on Windows", "[file_system]") {
 }
 #endif // _WIN32
 
+TEST_CASE("CSV and JSON read explicitly registered file compression", "[file_system]") {
+	class RegisteredGzip : public GZipFileSystem {
+	public:
+		FileCompressionType GetCompressionType() override {
+			return FileCompressionType("registered_gzip");
+		}
+	};
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &fs = FileSystem::GetFileSystem(*db.instance);
+	fs.RegisterCompressionFilesystem(make_uniq<RegisteredGzip>());
+	for (const string format : {"csv", "json"}) {
+		const auto path = TestCreatePath("registered." + format + ".gz");
+		auto writer = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW |
+		                                    FileCompressionType::GZIP);
+		string input = format == "csv" ? "id\n42\n" : "{\"id\":42}\n";
+		writer->Write(input.data(), input.size());
+		writer->Close();
+		for (const string option : {"compression", "file_compression"}) {
+			auto rows =
+			    con.Query("SELECT id FROM read_" + format + "('" + path + "', " + option + "='registered_gzip')");
+			if (rows->HasError()) {
+				FAIL(rows->GetError());
+			}
+			auto chunk = rows->Fetch();
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() == 1);
+			REQUIRE(chunk->GetValue(0, 0).GetValue<int64_t>() == 42);
+		}
+	}
+}
+
 TEST_CASE("compression filesystem registration and lookup", "[file_system]") {
 	// Create a local file which pretends to be fake-compressed.
 	auto filepath = TestCreatePath("fake_compression_file.compress");
