@@ -222,26 +222,30 @@ bool ICUDateFunc::TryGetTimeTZOffset(Calendar *calendar, int32_t &offset) {
 	return offset >= dtime_tz_t::MIN_OFFSET && offset <= dtime_tz_t::MAX_OFFSET;
 }
 
-bool ICUDateFunc::TryGetTimeTZInputOffset(const TimeZone &zone, std::string_view name,
-                                          const optional<timestamp_t> &local, int64_t now, int32_t &offset) {
+bool ICUDateFunc::TryGetTimeTZInputOffset(const TimeZone &zone, std::string_view name, timestamp_t local, bool dated,
+                                          int32_t &offset) {
+	datetime::TimeZoneTransition transition;
+	if (!dated && !name.empty() && !TimeZoneNames::FindAbbreviation(name) &&
+	    zone.GetNextTransition(NumericLimits<int64_t>::Minimum(), true, transition)) {
+		return false;
+	}
+	auto millis = local.value / Interval::MICROS_PER_MSEC;
+	if (local.value % Interval::MICROS_PER_MSEC < 0) {
+		--millis;
+	}
 	int32_t raw_offset;
 	int32_t dst_offset;
-	if (local) {
-		auto millis = local->value / Interval::MICROS_PER_MSEC;
-		if (local->value % Interval::MICROS_PER_MSEC < 0) {
-			--millis;
-		}
-		zone.GetOffsetFromLocal(millis, LocalOption::FORMER, LocalOption::LATTER, raw_offset, dst_offset);
-	} else {
-		datetime::TimeZoneTransition transition;
-		if (!name.empty() && !TimeZoneNames::FindAbbreviation(name) &&
-		    zone.GetNextTransition(NumericLimits<int64_t>::Minimum(), true, transition)) {
-			return false;
-		}
-		zone.GetOffset(now, raw_offset, dst_offset);
-	}
+	zone.GetOffsetFromLocal(millis, LocalOption::FORMER, LocalOption::LATTER, raw_offset, dst_offset);
 	offset = (raw_offset + dst_offset) / Interval::MSECS_PER_SEC;
 	return true;
+}
+
+timestamp_t ICUDateFunc::LocalToday(const TimeZone &zone, int64_t now) {
+	int32_t raw_offset;
+	int32_t dst_offset;
+	zone.GetOffset(now, raw_offset, dst_offset);
+	const auto local = (now + raw_offset + dst_offset) * Interval::MICROS_PER_MSEC;
+	return timestamp_t(local - local % Interval::MICROS_PER_DAY);
 }
 
 int32_t ICUDateFunc::GetTimeTZOffset(Calendar *calendar) {

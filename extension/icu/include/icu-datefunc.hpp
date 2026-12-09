@@ -116,8 +116,9 @@ struct ICUDateFunc {
 	static int32_t ExtractField(Calendar *calendar, CalendarField field);
 	//! Extracts the UTC offset (in seconds) of the calendar, returns false if a TIMETZ cannot represent it
 	static bool TryGetTimeTZOffset(Calendar *calendar, int32_t &offset);
-	static bool TryGetTimeTZInputOffset(const TimeZone &zone, std::string_view name, const optional<timestamp_t> &local,
-	                                    int64_t now, int32_t &offset);
+	static bool TryGetTimeTZInputOffset(const TimeZone &zone, std::string_view name, timestamp_t local, bool dated,
+	                                    int32_t &offset);
+	static timestamp_t LocalToday(const TimeZone &zone, int64_t now);
 	//! Extracts the UTC offset (in seconds) of the calendar, throws if a TIMETZ cannot represent it
 	static int32_t GetTimeTZOffset(Calendar *calendar);
 	static string TimeTZOffsetError(int32_t offset);

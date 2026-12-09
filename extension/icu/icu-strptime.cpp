@@ -475,7 +475,7 @@ struct ICUStrptime : public ICUDateFunc {
 		auto &cache = parameters.local_state->Cast<CalendarCacheState>();
 		CalendarPtr cal(info.calendar->Copy());
 		const auto &session_zone = cal->GetTimeZone();
-		const auto now = cal->GetTime();
+		const auto today = LocalToday(session_zone, cal->GetTime());
 
 		bool all_converted = true;
 		UnaryExecutor::Execute<string_t, dtime_tz_t>(
@@ -496,8 +496,9 @@ struct ICUStrptime : public ICUDateFunc {
 				    return result;
 			    }
 			    const auto tz = zone.GetSize() ? cache.TryGetTimeZone(zone) : &session_zone;
+			    const auto at = local ? *local : timestamp_t(today.value + result.time().value);
 			    int32_t offset;
-			    if (!tz || !TryGetTimeTZInputOffset(*tz, zone.AsView(), local, now, offset)) {
+			    if (!tz || !TryGetTimeTZInputOffset(*tz, zone.AsView(), at, local.has_value(), offset)) {
 				    HandleCastError::AssignError(Time::ConversionError(string(str, len)), parameters);
 				    all_converted = false;
 				    return nullopt;
