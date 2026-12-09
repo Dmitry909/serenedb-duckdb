@@ -653,3 +653,26 @@ TEST_CASE("A RETURNING list hands its statement the databases and functions it b
 		REQUIRE(writes->GetStatementProperties().modified_databases.count(Identifier("other")));
 	}
 }
+
+TEST_CASE("A USING KEY aggregate hands its statement the databases and functions it binds", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	ScalarFunction unsafe("unsafe_identity", {LogicalType::INTEGER}, LogicalType::INTEGER,
+	                      [](DataChunk &args, ExpressionState &, Vector &result) { result.Reference(args.data[0]); });
+	unsafe.SetParallelUnsafe(true);
+	ExtensionLoader(*db.instance, "using_key_properties").RegisterFunction(unsafe);
+	REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS other"));
+	REQUIRE_NO_FAIL(con.Query("CREATE SEQUENCE other.seq"));
+	REQUIRE_NO_FAIL(con.Query("SELECT nextval('other.seq')"));
+	REQUIRE_NO_FAIL(con.Query("SET VARIABLE keyed = 1"));
+	auto keyed = con.Prepare("WITH RECURSIVE t(k, v) USING KEY (k, max(unsafe_identity(v) + currval('other.seq') + "
+	                         "getvariable('keyed')) AS v) AS (SELECT 1, 0 UNION SELECT k, v + 1 FROM t WHERE v < 3) "
+	                         "SELECT k FROM t");
+	REQUIRE(!keyed->HasError());
+	auto &properties = keyed->GetStatementProperties();
+	REQUIRE(properties.parallel_unsafe);
+	REQUIRE(properties.always_require_rebind);
+	REQUIRE(properties.read_databases.count(Identifier("other")));
+	auto result = keyed->Execute();
+	REQUIRE(CHECK_COLUMN(result, 0, {1}));
+}

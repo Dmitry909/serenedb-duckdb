@@ -183,6 +183,8 @@ BoundStatement Binder::BindNode(RecursiveCTENode &statement) {
 			    expr->ToString());
 		}
 	}
+	AdoptPrivilegeChecks(*aggregate_binder);
+	AdoptStatementProperties(*aggregate_binder);
 
 	if (key_targets.empty() && !payload_references.empty()) {
 		throw BinderException("USING KEY clause requires at least one key column.");
