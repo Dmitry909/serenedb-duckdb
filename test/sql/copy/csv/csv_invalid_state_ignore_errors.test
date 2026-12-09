@@ -56,3 +56,14 @@ SELECT a, replace(replace(b, chr(10), '<LF>'), chr(13), '<CR>') AS b, replace(re
 12	p	x	16
 13	b	x	17
 14	b	x	18
+
+# a value that doesn't decode is its row's error, not the parser's: ignore_errors skips that row
+query II
+SELECT a, b FROM read_csv('{DATA_DIR}/csv/bad_escape.tsv', delim := chr(9), quote := '', escape := '\', escape_sequences := true, header := false, auto_detect := false, columns := {'a': 'INTEGER', 'b': 'VARCHAR'}, ignore_errors := true)
+----
+2	ok
+
+statement error
+SELECT a, b FROM read_csv('{DATA_DIR}/csv/bad_escape.tsv', delim := chr(9), quote := '', escape := '\', escape_sequences := true, header := false, auto_detect := false, columns := {'a': 'INTEGER', 'b': 'VARCHAR'})
+----
+invalid byte sequence

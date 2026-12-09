@@ -99,6 +99,7 @@ struct CsvRowError {
 	bool has_value = false;
 	bool line_value = false;
 	bool line_error = false;
+	bool from_lexer = false;
 };
 
 struct CsvScanSource {

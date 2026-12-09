@@ -1332,12 +1332,18 @@ void CsvScan::ReportRow(idx_t row_idx, const CsvRow &row, vector<CsvRowError> &e
 			csv_error = CSVError::LineSizeError(options, lines, line, row_position, path);
 			break;
 		case CSVErrorType::INVALID_STATE:
-			csv_error = CSVError::InvalidState(options, error.column, lines, line, row_position, error_position, path);
+			if (error.from_lexer) {
+				csv_error =
+				    CSVError::InvalidState(options, error.column, lines, line, row_position, error_position, path);
+			} else {
+				csv_error = CSVError(error.message, CSVErrorType::INVALID_STATE, error.column, line, lines,
+				                     row_position, error_position, options, string(), path);
+			}
 			break;
 		default:
 			throw InvalidInputException("CSV Error not allowed when inserting row");
 		}
-		const bool force = error.type == CSVErrorType::INVALID_STATE ||
+		const bool force = (error.from_lexer && error.type == CSVErrorType::INVALID_STATE) ||
 		                   (source.sniffing && error.type == CSVErrorType::INVALID_ENCODING);
 		Report(row_idx, csv_error, force);
 	}
@@ -1876,7 +1882,7 @@ void CsvScan::LeanReport(idx_t first, idx_t count) {
 		rows_failed = true;
 		const bool fails_read =
 		    !source.sniffing && std::any_of(row_errors.begin(), row_errors.end(), [](const CsvRowError &error) {
-			    return error.type == CSVErrorType::INVALID_STATE;
+			    return error.from_lexer && error.type == CSVErrorType::INVALID_STATE;
 		    });
 		if (!global.ignore_errors || global.protocol || fails_read) {
 			auto csv_row = LeanRow(row);
@@ -1901,13 +1907,16 @@ CSVErrorType CsvScan::EventType(const RowEvent &event) const {
 CsvRowError CsvScan::EventError(const RowEvent &event) const {
 	const idx_t position = cursor.anchor + event.position;
 	if (!event.line_end) {
-		return {EventType(event), event.column, position, string()};
+		CsvRowError error {EventType(event), event.column, position, string()};
+		error.from_lexer = true;
+		return error;
 	}
 	const bool text = global.copy && global.copy->options.format == CopyFormat::TEXT;
 	const bool carriage = event.line_end == '\r';
 	CsvRowError error {CSVErrorType::INVALID_STATE, event.column, position,
 	                   string(text ? "literal " : "unquoted ") + (carriage ? "carriage return" : "newline") +
 	                       " found in data"};
+	error.from_lexer = true;
 	error.sqlstate = "22P04";
 	if (text) {
 		error.hint = carriage ? "Use \"\\r\" to represent carriage return." : "Use \"\\n\" to represent newline.";
