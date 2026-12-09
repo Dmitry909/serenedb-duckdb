@@ -4,6 +4,7 @@
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/geometry.hpp"
 #include "duckdb/common/types/string_type.hpp"
 #include "duckdb/common/types/vector.hpp"
@@ -1016,7 +1017,7 @@ void ConvertWKB(WKBReader &reader, FixedSizeBlobWriter &writer) {
 namespace duckdb {
 constexpr const idx_t Geometry::MAX_RECURSION_DEPTH;
 
-bool Geometry::FromBinary(const string_t &wkb, string_t &result, StringHeap &heap, bool strict) {
+static bool ReadWKB(const string_t &wkb, string_t &result, StringHeap &heap, bool strict, bool wkb_in_heap) {
 	WKBReader reader(wkb.GetData(), static_cast<uint32_t>(wkb.GetSize()));
 
 	WKBAnalysis analysis;
@@ -1055,8 +1056,12 @@ bool Geometry::FromBinary(const string_t &wkb, string_t &result, StringHeap &hea
 	}
 
 	// Copy the WKB as-is
-	result = heap.AddBlob(wkb.GetData(), wkb.GetSize());
+	result = wkb_in_heap ? wkb : heap.AddBlob(wkb.GetData(), wkb.GetSize());
 	return true;
+}
+
+bool Geometry::FromBinary(const string_t &wkb, string_t &result, StringHeap &heap, bool strict) {
+	return ReadWKB(wkb, result, heap, strict, false);
 }
 
 bool Geometry::FromBinary(const Vector &source, Vector &result, idx_t count, bool strict) {
@@ -1104,10 +1109,38 @@ static bool TryParseWKT(TextReader &reader, string_t &result, StringHeap &heap, 
 	return true;
 }
 
+static bool TryParseHexWKB(const string_t &text, string_t &result, StringHeap &heap) {
+	if (text.GetSize() % 2 != 0) {
+		return false;
+	}
+	auto wkb = heap.EmptyString(text.GetSize() / 2);
+	const auto hex = text.GetData();
+	const auto out = wkb.GetDataWriteable();
+	for (idx_t i = 0; i < wkb.GetSize(); i++) {
+		const auto high = Blob::HexValue(hex[2 * i]);
+		const auto low = Blob::HexValue(hex[2 * i + 1]);
+		if (high < 0 || low < 0) {
+			return false;
+		}
+		out[i] = static_cast<char>(high << 4 | low);
+	}
+	wkb.Finalize();
+	return ReadWKB(wkb, result, heap, false, true);
+}
+
+static bool TryParseText(const string_t &text, TextReader &reader, string_t &result, StringHeap &heap,
+                         bool &trailing_text) {
+	if (text.GetSize() > 0 && text.GetData()[0] == '0') {
+		trailing_text = false;
+		return TryParseHexWKB(text, result, heap) || reader.SetError("Invalid hexadecimal WKB");
+	}
+	return TryParseWKT(reader, result, heap, trailing_text);
+}
+
 bool Geometry::TryFromString(const string_t &wkt_text, string_t &result, StringHeap &heap, string &error_message) {
 	TextReader reader(wkt_text.GetData(), static_cast<uint32_t>(wkt_text.GetSize()));
 	bool trailing_text;
-	if (!TryParseWKT(reader, result, heap, trailing_text)) {
+	if (!TryParseText(wkt_text, reader, result, heap, trailing_text)) {
 		error_message = reader.GetErrorMessage();
 		return false;
 	}
@@ -1119,7 +1152,7 @@ bool Geometry::FromString(const string_t &wkt_text, string_t &result, StringHeap
 	TextReader reader(wkt_text.GetData(), static_cast<uint32_t>(wkt_text.GetSize()));
 	reader.SetQueryLocation(query_location);
 	bool trailing_text;
-	if (TryParseWKT(reader, result, heap, trailing_text)) {
+	if (TryParseText(wkt_text, reader, result, heap, trailing_text)) {
 		return true;
 	}
 	if (trailing_text && !strict) {
